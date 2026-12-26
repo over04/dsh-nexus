@@ -1,0 +1,150 @@
+// Isolated DSH host only. No CUA application or MCP connection is opened.
+import assert from 'node:assert/strict'
+import { SessionSettings } from '../src/client/store.ts'
+import { allowedCoordinatorTools } from '../src/policy.ts'
+
+const names = entries => entries.map(t => t.name).sort()
+const base = allowedCoordinatorTools(false).sort()
+const multi = allowedCoordinatorTools(true).sort()
+const cua = 'cua_run_code'
+const direct = 'mcp__fixture__search'
+const late = 'mcp__fixture__late'
+const independent = 'fixture_schema_only'
+const schema = name => ({ name, description: 'offline fixture', parameters: { type: 'object', properties: {}, additionalProperties: false } })
+
+export async function verifyToolScope({ ctx, adapter, load, createSession, createUserMessage, route, route2, version }) {
+  const { createScope } = await load('dsh-scope')
+  const { PtcToolRegistry } = await load('dsh-tool-registry-ptc')
+  const { NativeToolRegistry } = await load('dsh-tools/pipeline')
+  const executed = []
+  const definition = name => ({
+    ...schema(name), host: 'independent',
+    output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'ok' }] },
+    isConcurrencySafe: () => true,
+    execute: async () => { executed.push(name); return 'ok' },
+  })
+  // Match the CUA plugin: a named PTC entry included from a scope for the same Agent.
+  const include = agent => {
+    const scope = createScope(agent.ctx, agent)
+    const programs = new PtcToolRegistry(scope.ctx, { name: cua })
+    scope.ctx.tools.include(programs)
+    scope.ctx.tools.register(definition(direct))
+    const extra = new NativeToolRegistry()
+    scope.ctx.tools.include(extra)
+    return extra
+  }
+  const requests = []
+  adapter.respond = request => {
+    requests.push(request)
+    return { type: 'text', text: 'OK' }
+  }
+  const send = async agent => {
+    const start = requests.length
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect tools' }] }))
+    await agent.whenIdle()
+    const calls = requests.slice(start).filter(r => r.sessionId === agent.id)
+    assert.equal(calls.length, 1)
+    const request = calls[0]
+    assert.deepEqual(names(agent.session.requestHeader().tools), names(request.tools))
+    assert(request.messages.some(m => m.source?.kind === 'user' && m.content[0]?.text === 'Inspect tools'))
+    return names(request.tools)
+  }
+  const assertScope = async (agent, expected) => {
+    assert.deepEqual(names(ctx.tools.getAll(agent)), expected)
+    for (const name of expected) assert(ctx.tools.get(name, agent))
+    for (const name of [cua, direct, late]) assert.equal(ctx.tools.get(name, agent), undefined)
+    assert.deepEqual(await send(agent), expected)
+    const request = requests.at(-1)
+    assert(request.messages.some(m => m.role === 'system' && m.content.some(b => b.text?.includes('You are Nexus'))))
+    for (const tool of request.tools) {
+      const native = ctx.tools.get(tool.name, agent)
+      assert.equal(tool.description, native.description)
+      assert.deepEqual(tool.parameters, structuredClone(native.parameters))
+    }
+  }
+  const execute = async (agent, name) => {
+    const { results } = await ctx.tools.execute({
+      agent, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: `verify-${name}`, name, arguments: '{}' }],
+    })
+    return results[0].result
+  }
+
+  // Synthetic declarations bypass the native registry. A global one must remain
+  // visible to the control and worker, but not to any Nexus model request.
+  ctx.systemPrompt.tools(() => ({ schemas: [schema(independent)] }))
+  const handle = await createSession(ctx, 'nexus-scope', 'nexus')
+  const { agent } = handle
+  const fetch = ctx.connection.createSharedFetchHandler('/api')
+  const store = new SessionSettings(agent.id, (path, init) => fetch.fetch(new Request(new URL(path, 'http://localhost'), init), ctx.connection.browserPeer))
+  try {
+    await store.load()
+    const included = include(agent)
+    await assertScope(agent, base)
+    included.register(definition(late))
+    agent.ctx.tools.register(definition('late_direct'))
+    ctx.tools.register(definition('late_global'))
+    agent.ctx.systemPrompt.tools(() => ({ schemas: [schema('subagent'), schema('list_subagent_models'), schema(cua)] }))
+    const raw = await ctx.systemPrompt.assemble({ scope: agent })
+    assert(raw.tools.some(t => t.name === independent))
+    assert.equal(raw.tools.filter(t => t.name === 'subagent').length, 2)
+    await store.load({ models: [route] })
+    await assertScope(agent, base)
+    assert.equal((await execute(agent, 'list_subagent_models')).isError, true)
+    for (const name of [cua, direct, late, 'late_direct']) {
+      const result = await execute(agent, name)
+      assert.equal(result.isError, true, name)
+      assert.equal(result.error.info?.code, 'UNKNOWN_TOOL', name)
+    }
+    assert.deepEqual(executed, [])
+    await store.load({ models: [route, route2] })
+    await assertScope(agent, multi)
+    assert.deepEqual(JSON.parse((await execute(agent, 'list_subagent_models')).value), [route, route2])
+    await store.load({ models: [route] })
+    await assertScope(agent, base)
+    assert.equal((await execute(agent, 'list_subagent_models')).isError, true)
+    assert.deepEqual(JSON.parse((await execute(agent, 'get_subagent_result')).value), [])
+
+    // The worker has its own preset root; the parent can still receive its native notice.
+    const end = Promise.withResolvers()
+    ctx.on('subagent/start', info => { if (info.parentSessionId === agent.id) include(ctx.agents.get(info.id)) })
+    ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) end.resolve(info) })
+    await ctx.nexusDispatch.start(agent, {
+      name: 'scope-worker', description: 'Inspect scoped tools', mode: 'write', prompt: 'Reply OK',
+    }, new AbortController().signal)
+    const child = await end.promise
+    await agent.whenIdle()
+    assert.equal(child.stopReason, 'completed')
+    const childTools = names(requests.find(r => r.sessionId === child.id).tools)
+    for (const name of [cua, direct, 'read', 'write', independent]) assert(childTools.includes(name), name)
+    assert(!childTools.includes('get_subagent_result'))
+    assert.equal(requests.at(-1).sessionId, agent.id)
+    assert.deepEqual(names(requests.at(-1).tools), base)
+    assert(requests.at(-1).messages.some(m => m.source?.kind === 'subagent-settled'))
+    assert.equal(requests.at(-1).messages.filter(m => m.source?.kind === 'runtime-context').length, 1)
+    assert.equal((await execute(agent, independent)).isError, true)
+    await assertScope(agent, base)
+  } finally {
+    store.dispose()
+    await handle.dispose()
+  }
+
+  const control = await createSession(ctx, 'standard-scope', 'standard')
+  try {
+    const other = control.agent
+    const nativeStep = other.step
+    const included = include(other)
+    included.register(definition(late))
+    const normal = names(ctx.tools.getAll(other))
+    for (const name of [cua, direct, late, 'late_global', 'read', 'write']) assert(normal.includes(name), name)
+    await ctx.agentPresets.select(other, 'nexus')
+    assert.notEqual(other.step, nativeStep)
+    assert.deepEqual(names(ctx.tools.getAll(other)), base)
+    await ctx.agentPresets.select(other, 'standard')
+    assert.equal(other.step, nativeStep)
+    assert.deepEqual(await send(other), [...normal, independent].sort())
+    assert.equal((await execute(other, direct)).isError, false)
+    assert.deepEqual(executed, [direct])
+  } finally { await control.dispose() }
+  console.log(`DSH ${version}: actual Nexus requests and headers 5 -> 5 -> 6 -> 5. PTC, late tools, independent and duplicate schemas excluded. Worker, wake and standard control OK.`)
+}

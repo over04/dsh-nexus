@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Nexus · Coordinator",
+    "description": "Coordinator agent for conversation and delegation; workers run with the chosen preset under read-only/write boundaries. Pick worker preset, models, and reasoning effort from the top bar."
+  }
+}

@@ -1,0 +1,128 @@
+// Exercise Nexus through the Desktop distribution's real loopback WebServer and Connection.
+// No user profile, persistent listener, real account, credentials or upstream adapter.
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { SessionSettings, settingsTransport } from '../src/client/store.ts'
+import { modelGroups, targetFor, effortOptions } from '../src/client/models.ts'
+
+const id = 'session-' + randomUUID()
+const account = { provider: 'deepseek-account', model: 'deepseek-v4-pro' }
+const official = { provider: 'deepseek-official', model: account.model }
+const levels = { defaultEffort: 'high', efforts: [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] }
+const calls = []
+
+async function open({ ctx, adapter, load }) {
+  const { WebServer } = await load('dsh-host-webserver')
+  const nonce = randomUUID()
+  ctx.connection.authentication.register({
+    authenticate: request => request.headers['x-nexus-fixture'] === nonce ? ctx.connection.browserPeer : undefined,
+  })
+  await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0, compression: 'gzip', compressionLevel: 1, compressionThresholdBytes: 1 })
+  const origin = ctx.webServer.getOrigin()
+  const send = settingsTransport({ fetch: async (path, init) => {
+    assert.match(path, /^api\/nexus\/dispatch(?:\?|$)/)
+    assert.equal(init.cache, 'no-store')
+    const url = new URL(path, origin)
+    assert.equal(url.origin, origin)
+    const response = await fetch(url, { ...init, headers: { ...init.headers, origin, 'x-nexus-fixture': nonce } })
+    calls.push([init.method, response.status])
+    return response
+  } })
+  const listed = adapter.listModels.bind(adapter)
+  const resolve = adapter.resolveModel.bind(adapter)
+  let hide = false, offline = false
+  adapter.listModels = async provider => provider === 'offline' ? listed(provider)
+    : hide && provider === account.provider ? [] : [{ provider, id: account.model, name: 'DeepSeek V4 Pro' }]
+  adapter.resolveModel = async (provider, model) => {
+    if (provider === 'offline') return resolve(provider, model)
+    if (offline) throw new Error('offline fixture')
+    return { provider, id: model, name: 'DeepSeek V4 Pro', reasoning: levels }
+  }
+  ctx.llm.registerAdapter([official.provider, account.provider], adapter)
+  adapter.respond = async request => ({ type: 'text', text: request.model + ' OK' })
+  const catalog = { ...await ctx.modelController.catalog(), status: 'ready' }
+  assert.deepEqual(catalog.failures, [])
+  assert.deepEqual(ctx.subagentModelSelection.allowedRoutes() ?? [], [])
+  const options = modelGroups(catalog, 'v4', String, 'DeepSeek 账号').flatMap(g => g.models)
+  assert.deepEqual(options.map(r => r.route), [account, official])
+  const entry = store => targetFor(store, store.snapshot().data, catalog, String, false)
+  return { send, catalog, entry, hideAccount(value) { hide = value }, setOffline(value) { offline = value } }
+}
+
+export async function verifyModelHttp({ withHost, createSession, load, route, version }) {
+  await withHost(async (ctx, adapter) => {
+    const { send, entry, catalog, hideAccount, setOffline } = await open({ ctx, adapter, load })
+    const handle = await createSession(ctx, id, 'standard')
+    const { agent } = handle
+    const store = new SessionSettings(id, send)
+    const peer = new SessionSettings(id, send)
+    try {
+      await ctx.agentPresets.select(agent, 'nexus')
+      const parent = agent.model.current()
+      const closeHeader = store.mount(false)
+      const closePane = store.mount(false)
+      await store.load()
+      assert.deepEqual(store.snapshot().data?.models, [], JSON.stringify(calls))
+      const header = () => entry(store)
+      const pane = () => entry(store)
+      const toggle = route => ({ kind: 'toggle', route })
+      assert.equal(await header().change(toggle(account)), undefined, JSON.stringify(calls))
+      assert.deepEqual(pane().models, [account])
+      assert.equal(await pane().change(toggle(official)), undefined)
+      assert.deepEqual(header().models, [account, official])
+      assert.deepEqual(effortOptions(store.snapshot().data, catalog, String), [])
+      assert.equal(await header().change(toggle(account)), undefined)
+      assert.equal(await pane().change({ kind: 'effort', effort: 'max' }), undefined)
+      closeHeader(); closePane()
+      const closeReopened = store.mount(false)
+      await store.load()
+      assert.deepEqual(header().models, [official])
+      assert.equal(store.snapshot().data.reasoningEffort, 'max')
+      assert.deepEqual(agent.model.current(), parent)
+      await peer.load()
+      await peer.load({ models: [], followParent: true })
+      assert.equal(peer.snapshot().error, undefined)
+      assert.equal(await header().change(toggle(account)), 'stale', JSON.stringify(calls))
+      assert.deepEqual(pane().models, [])
+      hideAccount(true)
+      assert.equal(await pane().change(toggle(account)), 'removed')
+      assert.deepEqual(header().models, [])
+      hideAccount(false)
+      setOffline(true)
+      assert.equal(await header().change(toggle(account)), 'unavailable')
+      assert.deepEqual(pane().models, [])
+      setOffline(false)
+      assert.equal(await pane().change(toggle(official)), undefined)
+      assert.equal(await header().change({ kind: 'effort', effort: 'max' }), undefined)
+      assert.deepEqual(agent.model.current(), parent)
+      closeReopened()
+    } finally { store.dispose(); peer.dispose(); await handle.dispose() }
+  })
+  await withHost(async (ctx, adapter) => {
+    const { send, entry } = await open({ ctx, adapter, load })
+    const restored = await ctx.agents.resume({
+      resumeSessionId: id, agentOptions: { provider: route.provider, model: 'coordinator' },
+      setup: async scope => { await ctx.agentPresets.mount(scope, 'nexus') },
+    })
+    const store = new SessionSettings(id, send)
+    try {
+      await store.load()
+      assert.deepEqual(entry(store).models, [official])
+      assert.equal(store.snapshot().data.reasoningEffort, 'max')
+      let worker
+      const settled = Promise.withResolvers()
+      ctx.on('subagent/start', info => { if (info.parentSessionId === id) worker = ctx.agents.get(info.id).model.current() })
+      ctx.on('subagent/end', info => { if (info.parentSessionId === id) settled.resolve(info.stopReason) })
+      await ctx.nexusDispatch.start(restored.agent, { description: 'Check model', prompt: 'Offline', name: 'reader' }, new AbortController().signal)
+      assert.equal(await settled.promise, 'completed')
+      await restored.agent.whenIdle()
+      assert.deepEqual(worker, { ...official, reasoningEffort: 'max' })
+      assert.equal(restored.agent.model.current().model, 'coordinator')
+    } finally { store.dispose(); await restored.dispose() }
+  })
+  assert(calls.some(([method, status]) => method === 'POST' && status === 409))
+  assert(calls.some(([method, status]) => method === 'POST' && status === 422))
+  assert(calls.some(([method, status]) => method === 'POST' && status === 503))
+  for (const [i, [method]] of calls.entries()) if (method === 'POST') assert.deepEqual(calls[i + 1], ['GET', 200])
+  console.log(`DSH ${version}: real HTTP ${JSON.stringify(calls)}; DeepSeek namesakes, reopen, conflict recovery, no grants, cold worker and unchanged parent OK`)
+}

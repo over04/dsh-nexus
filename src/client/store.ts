@@ -1,0 +1,210 @@
+import { path, sameRoute, sameSingle } from '../shared.ts'
+import type { Choice, Snapshot, Route, Preset } from '../shared.ts'
+
+export type Change = Partial<Pick<Choice, 'preset' | 'models' | 'reasoningEffort' | 'followParent'>>
+export type SettingsError = 'retry' | 'stale' | 'locked' | 'unavailable' | 'session' | 'models' | 'effort' | 'preset'
+  | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed'
+type LoadState = { data?: Snapshot; busy: boolean; pending?: Change; error?: SettingsError }
+type Outcome = { data: Snapshot; error?: never } | { error: SettingsError; data?: never }
+export type Transport = (input: string, init: RequestInit) => Promise<Response>
+
+// Like DSH's Web transport, keep the URL relative to the document or carrier base.
+export function settingsTransport(carrier: { __DSH_TRANSPORT__?: { fetch?: Transport }; fetch: Transport }): Transport {
+  return (url, init) => {
+    const route = url.slice(1)
+    return carrier.__DSH_TRANSPORT__?.fetch?.(route, init) ?? carrier.fetch(route, init)
+  }
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+function route(value: unknown): value is Route {
+  return record(value) && typeof value.provider === 'string' && !!value.provider && typeof value.model === 'string' && !!value.model
+}
+function preset(value: unknown): value is Preset {
+  return record(value) && typeof value.id === 'string' && (value.name === undefined || typeof value.name === 'string')
+    && (value.description === undefined || typeof value.description === 'string')
+}
+function valid(value: unknown): value is Snapshot {
+  return record(value) && typeof value.preset === 'string' && typeof value.revision === 'number'
+    && Number.isSafeInteger(value.revision) && value.revision >= 0 && typeof value.locked === 'boolean'
+    && Array.isArray(value.models) && value.models.every(route)
+    && value.models.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)
+    && (!value.followParent || !value.models.length) && (!value.reasoningEffort || value.models.length === 1)
+    && Array.isArray(value.presets) && value.presets.every(preset)
+    && (value.defaultModel === undefined || route(value.defaultModel))
+    && (value.followParent === undefined || typeof value.followParent === 'boolean')
+    && (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string')
+    && (value.activeWorkers === undefined || Number.isSafeInteger(value.activeWorkers))
+}
+
+function problem(status: number, value: unknown): SettingsError {
+  const code = record(value) ? value.error : undefined
+  if (status === 401 || status === 403) return 'access'
+  if (status === 409 && (code === 'locked' || code === 'stale' || code === 'session')) return code
+  if (status === 422 && (code === 'models' || code === 'effort' || code === 'preset')) return code
+  if (status === 400 || status === 415 || status === 422) return 'invalid'
+  if (status === 503 && code === 'storage') return 'storage'
+  return 'unavailable'
+}
+
+// A revision increase alone is not an acknowledgement: both the route order and the exact
+// provider matter, including when two providers publish identical names and model IDs.
+function confirms(before: Snapshot, change: Change, after: Snapshot, revision = before.revision + 1) {
+  const models = change.models ?? before.models
+  const parent = change.models === undefined ? before.followParent : change.followParent
+  const effort = change.reasoningEffort?.trim() ?? (sameSingle(before.models, models) ? before.reasoningEffort : undefined)
+  return after.revision === revision && after.preset === (change.preset ?? before.preset)
+    && after.models.length === models.length && models.every((route, i) => sameRoute(route, after.models[i]))
+    && !!after.followParent === (!models.length && !!parent) && after.reasoningEffort === (effort || undefined)
+}
+
+function mergeChange(base: Change | undefined, next: Change): Change {
+  if (next.models !== undefined) {
+    // A newer route selection supersedes any pending effort for the previous target.
+    return { ...(base?.preset === undefined ? {} : { preset: base.preset }), ...next }
+  }
+  return { ...base, ...next }
+}
+
+// A store belongs to one session, shared between the hero row, header utilities, and the model menu.
+export class SessionSettings {
+  private current: LoadState = { busy: false }
+  private listeners = new Set<() => void>()
+  private abort?: AbortController
+  private queued?: Change
+  private queuedReload = false
+  private activeLoop?: Promise<void>
+  private owners = 0
+  private started = false
+  readonly id: string
+  private readonly send: Transport
+  constructor(id: string, send: Transport) { this.id = id; this.send = send }
+  snapshot = () => this.current
+  getSnapshot = this.snapshot
+  // Several slots can mount together. Only the first visible owner reads the session.
+  mount(started: boolean) {
+    const transition = started && !this.started
+    this.started ||= started
+    const first = this.owners++ === 0
+    if (transition && !this.current.data?.locked) void this.refresh()
+    else if (first && !this.current.busy) void this.load()
+    return () => { this.owners-- }
+  }
+  refresh() { return this.load(undefined, true) }
+  subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn) } }
+  get subscribers() { return this.listeners.size }
+  private set(state: LoadState) { this.current = state; this.listeners.forEach(fn => fn()) }
+  // Cache only against the exact host directory generation shared by the two mounted entries.
+  private readonly images = new WeakMap<object, Promise<Route[]>>()
+  private readonly lifetime = new AbortController()
+  imageRoutes(groups: object) {
+    const prior = this.images.get(groups)
+    if (prior) return prior
+    const task = this.send(path + '?view=images&sessionId=' + encodeURIComponent(this.id), {
+      method: 'GET', cache: 'no-store', signal: this.lifetime.signal,
+    }).then(async response => {
+      const body: unknown = response.ok ? await response.json() : undefined
+      if (!Array.isArray(body) || !body.every(route)) throw new Error('Invalid input capability metadata')
+      return body
+    }).catch(() => { this.images.delete(groups); return [] })
+    this.images.set(groups, task)
+    return task
+  }
+  dispose() {
+    this.queued = undefined; this.queuedReload = false; this.abort?.abort(); this.lifetime.abort(); this.listeners.clear()
+  }
+  load(change?: Change, invalidate = false): Promise<void> {
+    if (change && !this.current.data) return this.activeLoop ?? Promise.resolve()
+    if (this.current.busy && this.activeLoop) {
+      if (change) {
+        this.queued = mergeChange(this.queued, change)
+        this.set({ ...this.current, pending: mergeChange(this.current.pending, change) })
+      } else if (invalidate || this.current.pending) {
+        this.queuedReload = true
+      }
+      return this.activeLoop
+    }
+    // Assign activeLoop before drain() notifies subscribers synchronously so re-entrant load() calls join it.
+    let resolve!: () => void
+    const promise = new Promise<void>(r => { resolve = r })
+    this.activeLoop = promise
+    void this.drain(change).finally(() => {
+      if (this.activeLoop === promise) this.activeLoop = undefined
+      resolve()
+    })
+    return promise
+  }
+
+  private async request(signal: AbortSignal, change?: Change, revision?: number): Promise<Outcome> {
+    try {
+      const response = await this.send(change ? path : path + '?sessionId=' + encodeURIComponent(this.id), {
+        method: change ? 'POST' : 'GET', signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), cache: 'no-store',
+        ...(change ? { headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: this.id, revision, ...change }) } : {}),
+      })
+      const value: unknown = await response.json().catch(() => undefined)
+      if (!response.ok) return { error: problem(response.status, value) }
+      return valid(value) ? { data: value } : { error: 'response' }
+    } catch {
+      return { error: 'retry' }
+    }
+  }
+
+  private async drain(change?: Change): Promise<void> {
+    const controller = new AbortController()
+    const { signal } = controller
+    this.abort = controller
+    let data = this.current.data
+    while (!signal.aborted) {
+      this.set({ data, busy: true, pending: change })
+      let error: SettingsError | undefined
+      if (change && data) {
+        const outcome = await this.request(signal, change, data.revision)
+        if (signal.aborted) return
+        const ack = outcome.data && confirms(data, change, outcome.data)
+        // A queued write is conditional on the preceding, fully matched acknowledgement.
+        // Verify the final write in the batch against a separate, uncached read.
+        if (ack && this.queued) {
+          data = outcome.data
+          change = this.queued
+          this.queued = undefined
+          continue
+        }
+        error = outcome.error ?? (ack ? undefined : 'unconfirmed')
+        if (error === 'locked' && change.preset !== undefined) {
+          // The first turn can lock the preset while saving. Only drop the locked field.
+          const { preset: _locked, ...remaining } = mergeChange(change, this.queued ?? {})
+          this.queued = Object.keys(remaining).length ? remaining : undefined
+          change = undefined
+          error = undefined
+        }
+      }
+
+      // Read after a rejection too: a stale revision or a lost response must not poison the
+      // next click. Never resend a POST implicitly, especially after a connection reset.
+      let read: Outcome
+      do {
+        this.queuedReload = false
+        read = await this.request(signal)
+        if (signal.aborted) return
+      } while (this.queuedReload)
+      const fresh = read.data && (!data || read.data.revision > data.revision || confirms(data, {}, read.data, data.revision))
+        ? read.data : undefined
+      if (change && data) {
+        const verified = fresh && confirms(data, change, fresh)
+        if (verified && (error === 'retry' || error === 'response' || error === 'unconfirmed')) error = undefined
+        if (!verified) error ??= read.error ?? (fresh && fresh.revision > data.revision + 1 ? 'stale' : 'unconfirmed')
+      } else if (!fresh) error = read.error ?? 'stale'
+      data = fresh ?? data
+      if (error || !this.queued) {
+        this.queued = undefined
+        this.set({ data, busy: false, ...(error ? { error } : {}) })
+        return
+      }
+      change = this.queued
+      this.queued = undefined
+    }
+  }
+}

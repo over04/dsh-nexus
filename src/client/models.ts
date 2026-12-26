@@ -1,0 +1,138 @@
+import type { Route, Snapshot } from '../shared.ts'
+import { contains, sameRoute } from '../shared.ts'
+import type { Label } from './locale.ts'
+import type { Change, SessionSettings, SettingsError } from './store.ts'
+
+export const errorLabel = {
+  retry: 'network', stale: 'stale', locked: 'locked', unavailable: 'unavailable', session: 'session',
+  models: 'removed', effort: 'unsupported', preset: 'missing', invalid: 'invalid', response: 'response',
+  storage: 'storage', access: 'access', unconfirmed: 'unconfirmed',
+} as const satisfies Record<SettingsError, Label>
+
+export interface Source<T> {
+  getSnapshot(): T
+  subscribe(listener: () => void): () => void
+}
+export interface CatalogModel {
+  id: string; name: string; description?: string
+  badge?: { text: string | Record<string, string>; tone: 'neutral' | 'info' | 'success' | 'warning' }
+  reasoning?: { efforts: readonly { id: string; name: string }[]; defaultEffort?: string }
+  inputModalities?: readonly string[]
+}
+export interface DirectoryState {
+  status: string
+  groups: readonly { id: string; name: string; models: readonly CatalogModel[] }[]
+  failures?: readonly { id: string; name: string }[]
+}
+// Deliberately read-only: directory.select() would change the main conversation.
+export interface Directory { store: Source<DirectoryState>; load(): Promise<unknown> }
+export type Translate = (key: Label) => string
+export type Edit = { kind: 'toggle'; route: Route } | { kind: 'effort'; effort?: string } | { kind: 'parent' | 'default' }
+export interface PreferenceTarget {
+  locked: boolean; models: readonly Route[]
+  resets: { id: 'default' | 'parent'; label: string; selected: boolean }[]
+  change(edit: Edit): Promise<string | undefined>
+}
+
+export function modelOf(state: DirectoryState, route: Route) {
+  return state.groups.find(group => group.id === route.provider)?.models.find(model => model.id === route.model)
+}
+
+function ready(state: DirectoryState) {
+  return state.status === 'ready' || state.status === 'selecting'
+}
+
+export function effortOptions(data: Snapshot, state: DirectoryState, t: Translate) {
+  if (!ready(state) || data.models.length !== 1) return []
+  const route = data.models[0]
+  const reasoning = modelOf(state, route)?.reasoning
+  if (!reasoning?.efforts.length) return []
+  const hideOff = route.provider === 'deepseek-account' || route.provider === 'deepseek-official'
+  const offered = reasoning.efforts.filter(e => !hideOff || e.id !== 'off' || e.id === reasoning.defaultEffort)
+  const active = offered.find(e => e.id === data.reasoningEffort)?.id ?? reasoning.defaultEffort
+  const rows: { id?: string; name: string; selected: boolean }[] = offered.map(e => ({ ...e, selected: e.id === active }))
+  if (reasoning.defaultEffort === undefined) rows.unshift({ name: t('effortDefault'), selected: active === undefined })
+  return rows
+}
+
+export function modelLabel(data: Snapshot, state: DirectoryState, t: Translate): { name: string; effort?: string } {
+  const [first] = data.models
+  if (!first) {
+    if (data.followParent || !data.defaultModel) return { name: t('follow') }
+    return { name: modelOf(state, data.defaultModel)?.name ?? t('nativeDefault') }
+  }
+  const model = modelOf(state, first)
+  const name = model?.name ?? t(ready(state) || state.status === 'error' ? 'removed' : 'loading')
+  if (data.models.length > 1) return { name: `${name} +${data.models.length - 1}` }
+  const effort = effortOptions(data, state, t).find(row => row.selected)
+  return { name, effort: effort?.id ? effort.name : undefined }
+}
+
+export function modelSummary(data: Snapshot, state: DirectoryState, t: Translate) {
+  const { name, effort } = modelLabel(data, state, t)
+  return effort ? `${name} · ${effort}` : name
+}
+
+function providerRank(id: string) { return id === 'deepseek-account' ? 0 : id === 'deepseek-official' ? 1 : 2 }
+
+// Order results within each provider: exact, prefix, substring, then ordered subsequence.
+function score(value: string, query: string) {
+  const text = value.toLowerCase()
+  if (text === query) return 0
+  if (text.startsWith(query)) return 1
+  if (text.includes(query)) return 2
+  let start = 0
+  for (const c of query) {
+    const index = text.indexOf(c, start)
+    if (index < 0) return Infinity
+    start = index + 1
+  }
+  return 3
+}
+
+export function modelGroups(state: DirectoryState, search: string, resolveText: (text: NonNullable<CatalogModel['badge']>['text']) => string, accountName: string) {
+  const query = search.trim().toLowerCase()
+  return [...state.groups].sort((a, b) => providerRank(a.id) - providerRank(b.id)).map(group => {
+    const name = group.id === 'deepseek-account' ? accountName : group.name
+    const wholeGroup = name.toLowerCase().includes(query) || group.id.toLowerCase().includes(query)
+    const models = group.models.flatMap(model => {
+      const badge = model.badge ? resolveText(model.badge.text) : ''
+      const rank = wholeGroup ? 0 : Math.min(score(model.name, query), score(model.id, query),
+        `${model.description ?? ''} ${badge}`.toLowerCase().includes(query) ? 4 : Infinity)
+      return Number.isFinite(rank) ? [{ model, badge, route: { provider: group.id, model: model.id }, rank }] : []
+    }).sort((a, b) => a.rank - b.rank)
+    return { id: group.id, name, models }
+  }).filter(g => g.models.length)
+}
+
+export function targetFor(store: SessionSettings, data: Snapshot, state: DirectoryState, t: Translate, locked: boolean): PreferenceTarget {
+  const { models, followParent, defaultModel } = data
+  const options = effortOptions(data, state, t)
+  const resets: PreferenceTarget['resets'] = []
+  if (defaultModel) resets.push({ id: 'default', label: t('nativeDefault'), selected: !models.length && !followParent })
+  resets.push({ id: 'parent', label: t('follow'), selected: !models.length && (!defaultModel || !!followParent) })
+  return {
+    models, locked, resets,
+    async change(edit) {
+      // Reopening a pane refreshes the store. Wait for that GET, but never overwrite a newer revision.
+      if (store.snapshot().busy && !store.snapshot().pending) await store.load()
+      const live = store.snapshot()
+      if (locked || live.busy || live.data?.revision !== data.revision) return t('stale')
+      let change: Change
+      if (edit.kind === 'toggle') {
+        const route = { provider: edit.route.provider, model: edit.route.model }
+        const checked = contains(models, route)
+        if (!checked && !modelOf(state, route)) return t('removed')
+        change = { models: checked ? models.filter(r => !sameRoute(r, route)) : [...models, route] }
+      } else if (edit.kind === 'effort') {
+        if (!options.some(row => row.id === edit.effort)) return t('removed')
+        change = { reasoningEffort: edit.effort ?? '' }
+      } else {
+        change = { models: [], followParent: edit.kind === 'parent' }
+      }
+      await store.load(change)
+      const { error } = store.snapshot()
+      return error && t(errorLabel[error])
+    },
+  }
+}
