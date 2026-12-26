@@ -1,8 +1,10 @@
 import type { ZodType } from 'zod'
-import type { Choice, Preset, Route, WorkerIsolation, WorkerMode } from './shared'
+import type { Choice, Preset, Route } from './shared'
 import type { Admission, contextWindows } from './runtime-context'
 import type { Template, ReplyCard } from './reply'
 import type { MonitorHost } from './monitor'
+import type { Activity } from './activity'
+import type { TaskBook } from './tasks'
 
 // Structural subset shared by the supported DSH distributions. No second copy of Cordis.
 export interface Agent {
@@ -10,15 +12,19 @@ export interface Agent {
   inject(message: { role: 'user'; id: string; source: { kind: string; form: 'notice'; summary: string }; content: { type: 'text'; text: string }[] }): void
   readonly status: 'running' | 'idle'
   readonly runtimeContext?: unknown
+  readonly inbox?: {
+    readonly nextStep: readonly { source?: { kind?: string } }[]
+    readonly nextTurn: readonly { source?: { kind?: string } }[]
+  }
   readonly options?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string }
   readonly model?: { current?(): { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | undefined }
   readonly session: {
     readonly id?: string
-    readonly header?: { readonly cwd?: string; readonly parentSession?: string }
-    append?(type: string, data: unknown): void
+    readonly header?: { readonly parentSession?: string; readonly origin?: string; readonly cwd?: string }
   }
   readonly ctx: {
     tools: {
+      register: PresetContext['tools']['register']
       restrict(filter: { allow?: string[]; deny?: string[] }): () => void
       guard(check: (run: ToolRun & { name: string }) => string | undefined): () => void
     }
@@ -38,8 +44,7 @@ export interface Assignment {
   verification?: string
   persistentTests?: 'update' | 'none'
   name?: string
-  mode?: WorkerMode
-  isolation?: WorkerIsolation
+  taskId?: string
   provider?: string
   model?: string
   reasoningEffort?: string
@@ -49,10 +54,6 @@ export interface Activation {
   kind: 'activation'
   name: string
   remaining?: number
-  mode: WorkerMode
-  isolation: WorkerIsolation
-  branch?: string
-  cwd?: string
 }
 
 export interface Dispatch {
@@ -63,9 +64,8 @@ export interface Dispatch {
   budget(sessionId: string): { limit?: number; used: number }
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
   models(agent: Agent): Promise<(Route & { scenario?: string })[]>
-  result(agent: Agent, name?: string): Promise<unknown>
+  tasks(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
   allowedTools?(agent: Agent): string[]
-  checkToolCall?(run: ToolRun & { name: string }): string | undefined
 }
 
 export interface ToolRun {
@@ -75,17 +75,28 @@ export interface ToolRun {
   arguments?: unknown
 }
 
-interface Domain {
+interface Tables {
+  sessions: Choice
+  boards: TaskBook
+  activities: Activity
+  decisions: string
+}
+
+export interface Domain {
   global: { get(): string | null; set(value: string): Promise<void> }
-  table(name: 'sessions'): {
-    get(id: string): Choice | undefined
-    put(id: string, value: Choice): Promise<void>
-    entries?(): IterableIterator<[string, Choice]>
+  table<K extends keyof Tables>(name: K): {
+    get(id: string): Tables[K] | undefined
+    put(id: string, value: Tables[K]): Promise<void>
+    entries?(): IterableIterator<[string, Tables[K]]>
+    delete(id: string): Promise<boolean>
   }
   close(): Promise<void>
 }
 
+export type Serial = <T>(id: string, run: () => Promise<T>) => Promise<T>
+
 export interface SubagentRunEvent {
+  readonly runId: string
   readonly id: string
   readonly parentSessionId: string
   readonly local?: boolean
@@ -111,30 +122,27 @@ interface NexusHost {
     resolveMaxDepth(): number | undefined
     startActivation(options: {
       provider: 'spawn'; parent: Agent; agentPreset: string; signal: AbortSignal; label: string; name?: string
-      childId?: string; cwd?: string
+      childId: string
       delivery: 'parent'; maxDepth?: number; agentOptions?: Partial<Route> & { reasoningEffort?: string }; prompt: { type: 'text'; text: string }[]
-    }): Promise<{ childId?: string; name: string }>
+    }): Promise<{ childId: string; name: string }>
   }
   get(key: 'sessionController'): { resolveAgent(id: string): Promise<{ agent?: Agent }> } | undefined
+  get(key: 'workspaceRegistry'): {
+    resolveBySession(sessionId: string): { id: string; sessionIds: readonly string[] } | undefined
+    readonly archivedSessionIds: readonly string[]
+  } | undefined
+  get(key: 'sessionTitle'): { get(session: object): { title: string } | undefined } | undefined
   get(key: 'jobs'): ReturnType<NonNullable<MonitorHost['get']>>
   get(key: 'subagentModelSelection'): { defaultRoute?(): Route | undefined } | undefined
-  get(key: 'workingDirectory'): {
-    get(session: object): string
-    host?(session: object): { readonly id: string; readonly cwd: string } | undefined
-  } | undefined
   get(key: 'llm'): {
     listProviders(): readonly { id: string }[]
     listModels(provider: string): Promise<readonly { id: string; inputModalities?: readonly string[] }[]>
     isModelInCatalog?(provider: string, model: string): Promise<boolean>
     resolveCallConfig(config: { provider: string; model: string; reasoningEffort?: string }, signal?: AbortSignal): Promise<unknown>
   } | undefined
-  get(key: 'sandboxPolicy'): {
-    resolve?(request?: { session?: object }): { readonly mode: string }
-    overrideOf?(session: object): string | undefined
-  } | undefined
   sessionProjections: { register(definition: typeof contextWindows): Promise<Admission> }
   storageDomain: { open(spec: {
-    name: string; version: number; tables: { sessions: { valueSchema: ZodType<Choice> } }
+    name: string; version: number; tables: { [K in keyof Tables]: { valueSchema: ZodType<Tables[K]> } }
     global: { schema: ZodType<string>; initial: string }
   }): Promise<Domain> }
   connection: { fetch: { register(route: {
@@ -146,6 +154,8 @@ interface NexusHost {
   on(key: 'agent/turn-stopping', fn: (event: { agent: Agent; turn: number; signal: AbortSignal }) => void): void
   on(key: 'agent/status', fn: (event: { agent: Agent; status: 'running' | 'idle' }) => void): void
   on(key: 'agent-preset/selected', fn: (id: string, preset: string) => void): void
+  on(key: 'domain/changed', fn: (change: { domain: string }) => void): void
+  on(key: 'workspace/session-deleted', fn: (request: { sessionIds: readonly string[] }) => void): void
   on(key: 'tools/change', fn: () => void): void
   on(key: 'tools/execute', fn: (run: ToolRun, next: () => Promise<unknown>) => Promise<unknown>): void
   on(key: 'subagent/start', fn: (info: SubagentRunEvent) => void): void

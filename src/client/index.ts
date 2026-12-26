@@ -9,6 +9,7 @@ import { SessionSettings, settingsTransport } from './store'
 import type { Transport } from './store'
 import { css } from './style'
 import { createSurfaces } from './surfaces'
+import { createTimelinePanel } from './timeline.ts'
 import type { SurfaceServices } from './surfaces'
 import { createEditor, css as editorCss } from './editor'
 import { css as cardsCss } from './cards'
@@ -167,6 +168,7 @@ window.__ModuleLoader__.load({
         })
       })
 
+      const enterSession = createTimelinePanel(ctx)
       function toolbar(header: boolean) {
         return function NexusBar(props: SlotProps) {
           const { sessionId, t } = props
@@ -175,10 +177,15 @@ window.__ModuleLoader__.load({
           const hostId = props.useProjection('workingDirectoryHost')?.id
           const open = React.useSyncExternalStore(subscribe, () => navigate)
           const session = props.useSessions(s => s.byId[sessionId])
+          const preset = selected ?? session?.projectionValues?.agentPreset
+          const main = !!session && session.origin !== 'subagent'
+          React.useEffect(() => {
+            if (main && typeof preset === 'string') enterSession(sessionId, preset === presetId)
+          }, [sessionId, main, preset])
           const started = selectable == null ? session?.blank === false : selectable === false || selectable === 'started'
           const inHeader = session?.blank === false || started
           const Portal = props.useDocumentPortal?.() ?? LegacyPortal
-          if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId || header !== inHeader) return null
+          if (session?.origin === 'subagent' || preset !== presetId || header !== inHeader) return null
           const store = getStore(sessionId)
           return h(Bar, { key: sessionId, t, started, store, Portal, open: open && (() => open(sessionId)) },
             h(TemplateBar, { store, t, Portal }), h(BoardEntry, { sessionId, hostId, t, Portal }))

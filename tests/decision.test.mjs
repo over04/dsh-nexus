@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
 import { test } from 'node:test'
 import { createDecisions, registerDecision } from '../src/decision.ts'
-import { isDecision, maxDecisionNote } from '../src/decision-types.ts'
+import { isDecision, isDecisionAnswer, maxDecisionNote, maxRelated } from '../src/decision-types.ts'
+import { templateFor } from '../src/templates.ts'
+import { emptyTaskBook, runTaskCommand, taskScopeVersion } from '../src/tasks.ts'
 
 const main = id => ({ id, session: { id }, status: 'running' })
 const question = () => ({
@@ -23,12 +25,17 @@ test('工具只发起决策，不接受预填答案，也不会替用户选择�
   assert.equal(tool.isConcurrencySafe(), false)
   assert.equal(tool.parameters.additionalProperties, false)
   assert.deepEqual(tool.parameters.required, ['question', 'context', 'options'])
+  assert.equal(tool.parameters.properties.related.items.additionalProperties, false)
+  assert.equal(tool.parameters.properties.related.maxItems, maxRelated)
+  assert.match(tool.description, /Never request system permissions/)
   const { signal } = new AbortController()
   const run = { signal, agent: main('a') }
   await assert.rejects(tool.execute(question(), { signal }), /live main session/)
   await assert.rejects(tool.execute(question(), { signal, agent: { id: 'worker', session: { header: { parentSession: 'a' } } } }), /main session/)
   await assert.rejects(tool.execute({ ...question(), id: 'preset' }, run), /Unexpected decision field/)
   await assert.rejects(tool.execute({ ...question(), index: 0 }, run), /Unexpected decision field/)
+  await assert.rejects(tool.execute({ ...question(), template: templateFor('decision') }, run), /Unexpected decision field/)
+  await assert.rejects(tool.execute({ ...question(), authorization: true }, run), /Unexpected decision field/)
   const input = question()
   const pending = tool.execute(input, run)
   const shown = decisions.pending('a')
@@ -36,9 +43,9 @@ test('工具只发起决策，不接受预填答案，也不会替用户选择�
   assert.equal(getEventListeners(signal, 'abort').length, 1)
   input.options[1].label = '已改写'
   shown.options[2].excluded = undefined
-  assert.equal(decisions.answer('a', { id: shown.id, index: 2 }), false)
-  assert.equal(decisions.answer('a', { id: shown.id, index: 1, note: '  下个版本移除  ' }), true)
-  assert.equal(decisions.answer('a', { id: shown.id, index: 0 }), false)
+  assert.equal(await decisions.answer('a', { id: shown.id, index: 2 }), false)
+  assert.equal(await decisions.answer('a', { id: shown.id, index: 1, note: '  下个版本移除  ' }), true)
+  assert.equal(await decisions.answer('a', { id: shown.id, index: 0 }), false)
   assert.equal(decisions.pending('a'), undefined)
   assert.equal(getEventListeners(signal, 'abort').length, 0)
   const result = await pending
@@ -62,6 +69,10 @@ test('主机和客户端共同拒绝空内容、无效选项、冲突标记和�
     [{ options: [b, { ...c, recommended: true }] }, /cannot be recommended/],
     [{ options: [a, { ...c, excluded: '' }] }, /excluded/],
     [{ options: [{ ...b, excluded: '不保留兼容层' }, c] }, /selectable/],
+    [{ options: [a, c] }, /selectable/], [{ options: [a, { ...a, label: '同一效果', recommended: false }] }, /distinct effects/],
+    [{ taskId: ' ' }, /taskId/], [{ related: [valid] }, /duplicate/], [{ related: [] }, /related/],
+    [{ related: Array(maxRelated + 1).fill(valid) }, /related/], [{ related: [{ ...valid, index: 0 }] }, /Unexpected/],
+    [{ related: [{ ...valid, related: [valid] }] }, /Unexpected/],
     [{ options: [a, { ...b, selected: true }] }, /Unexpected/],
   ]
   for (const [patch, reason] of cases) {
@@ -81,20 +92,23 @@ test('同会话只等待一次，跨端重复、跨会话、过期及无效答�
   await assert.rejects(decisions.ask(main('a'), question(), signal), /already pending/)
   const { id } = decisions.pending('a')
   const prior = { id, index: 0 }
-  assert.equal(decisions.answer('b', prior), false)
+  assert.equal(await decisions.answer('b', prior), false)
   for (const bad of [null, {}, { index: 1 }, { id }, { id, index: '1' }, { id, index: -1 }, { id, index: 0.5 },
     { id, index: 3 }, { ...prior, label: '伪造结果' }, { ...prior, note: 123 }, { ...prior, note: '多行\n备注' },
     { ...prior, note: 'a'.repeat(maxDecisionNote + 1) }]) {
-    assert.equal(decisions.answer('a', bad), false)
+    assert.equal(await decisions.answer('a', bad), false)
   }
-  assert.equal(decisions.answer('a', prior), true)
+  assert.equal(await decisions.answer('a', prior), true)
   assert.deepEqual(JSON.parse(await first), { index: 0, label: '迁移' })
-  const next = decisions.ask(main('a'), question(), signal)
+  const again = decisions.ask(main('a'), question(), signal)
+  assert.equal(decisions.pending('a'), undefined)
+  assert.deepEqual(JSON.parse(await again), { index: 0, label: '迁移' })
+  const next = decisions.ask(main('a'), { ...question(), question: '历史备份使用哪一种方式？' }, signal)
   const fresh = decisions.pending('a').id
   assert.notEqual(fresh, id)
-  assert.equal(decisions.answer('a', prior), false)
-  assert.equal(decisions.answer('a', { id: fresh, index: 1 }), true)
-  assert.equal(decisions.answer('b', { id: decisions.pending('b').id, index: 0 }), true)
+  assert.equal(await decisions.answer('a', prior), false)
+  assert.equal(await decisions.answer('a', { id: fresh, index: 1 }), true)
+  assert.equal(await decisions.answer('b', { id: decisions.pending('b').id, index: 0 }), true)
   assert.deepEqual((await Promise.all([next, other])).map(text => JSON.parse(text).index), [1, 0])
   assert.equal(getEventListeners(signal, 'abort').length, 0)
 })
@@ -106,7 +120,7 @@ test('中止、会话关闭和卸载立即释放监听器，旧信号不影响�
   const aborted = decisions.ask(main('a'), question(), first.signal)
   const id = decisions.pending('a').id
   first.abort(reason)
-  assert.equal(decisions.answer('a', { id, index: 1 }), false)
+  assert.equal(await decisions.answer('a', { id, index: 1 }), false)
   await assert.rejects(aborted, error => error === reason)
   await assert.rejects(decisions.ask(main('a'), question(), first.signal), error => error === reason)
   assert.equal(getEventListeners(first.signal, 'abort').length, 0)
@@ -126,4 +140,164 @@ test('中止、会话关闭和卸载立即释放监听器，旧信号不影响�
   assert.equal(decisions.pending('b'), undefined)
   assert.equal(getEventListeners(signal, 'abort').length, 0)
   await assert.rejects(decisions.ask(main('a'), question(), signal), /unavailable/)
+})
+
+const another = () => ({ ...question(), question: '备份数据采用哪种处理方式？' })
+
+test('组内每道题均按发问时的表单校验，一次提交，不接受越权选项或额外字段', async () => {
+  const form = structuredClone(templateFor('decision'))
+  form.ui.find(node => node.bind === 'note').required = true
+  form.ui.splice(-1, 0,
+    { id: 'check', type: 'checkbox', bind: 'checked', event: 'check', required: true },
+    { id: 'choose', type: 'multi', field: 'affected', bind: 'options', event: 'select', required: true },
+    { id: 'details', type: 'textarea', field: 'details', event: 'note' },
+    { id: 'copy', type: 'checkbox', field: 'copy', event: 'check' })
+  const decisions = createDecisions({ template: () => form })
+  const { signal } = new AbortController()
+  const second = another()
+  second.options[0].label = '单独迁移'
+  const pending = decisions.ask(main('a'), { ...question(), related: [second] }, signal)
+  const shown = decisions.pending('a')
+  assert.ok(isDecision(shown))
+  assert.equal(shown.related[0].options[0].label, '单独迁移')
+  assert.deepEqual(shown.template, form)
+  const { id } = shown
+  form.ui.length = shown.template.ui.length = 0
+  const first = { index: 0, note: '  保留  ', checked: true, fields: { affected: ['迁移'], copy: false, details: 'A\nB' } }
+  const extra = { index: 1, note: '等一个版本。', checked: true, fields: { affected: ['单独迁移'] } }
+  const good = { id, ...first, related: [extra] }
+  assert.ok(isDecisionAnswer(good))
+  for (const invalid of [
+    { id, ...first }, { ...good, related: [extra, extra] }, { ...good, checked: false }, { ...good, note: '  ' },
+    { ...good, fields: { affected: ['清空'] } }, { ...good, fields: { affected: ['迁移'], permission: true } },
+    ...[{ checked: 'yes' }, { checked: false }, { note: ' ' }, { index: 2 }, { id }, { label: '迁移' },
+      { fields: { affected: ['迁移'] } }, { fields: { affected: ['清空'] } }, { fields: { affected: ['单独迁移', '单独迁移'] } },
+      { fields: { affected: ['单独迁移'], details: 'x'.repeat(2049) } }, { fields: { affected: ['单独迁移'], copy: 'yes' } },
+    ].map(patch => ({ ...good, related: [{ ...extra, ...patch }] })),
+  ]) assert.equal(await decisions.answer('a', invalid), false)
+  assert.equal(decisions.pending('a').id, id)
+  assert.equal(await decisions.answer('a', good), true)
+  assert.deepEqual(JSON.parse(await pending), { ...first, note: '保留', label: '迁移', related: [{ ...extra, label: '保留双读' }] })
+  assert.equal(await decisions.answer('a', good), false)
+  await assert.rejects(decisions.ask(main('a'), question(), signal), /template/)
+})
+
+test('重启后按会话、任务实质范围和选项复用，组内只重问变化的题目并按原顺序返回', async () => {
+  const session = main('a')
+  const { signal } = new AbortController()
+  const data = new Map()
+  let book = emptyTaskBook('a')
+  const edit = command => {
+    book = runTaskCommand(book, { sessionId: 'a', agentId: 'a', turn: 1 }, { revision: book.revision, ...command }).book
+  }
+  edit({ action: 'create', title: '数据' }); edit({ action: 'create', title: '备份' })
+  const [one, two] = book.tasks.map(task => task.id)
+  const host = {
+    read: id => data.get(id), write: (id, value) => data.set(id, value),
+    scope: (_, taskId) => taskScopeVersion(book, taskId),
+  }
+  let decisions = createDecisions(host)
+  const group = { ...question(), taskId: one, related: [{ ...another(), taskId: two }] }
+  const first = decisions.ask(session, group, signal)
+  const { id } = decisions.pending('a')
+  assert.equal(await decisions.answer('a', { id, index: 0, related: [{ index: 1, note: '跨版本' }] }), true)
+  const initial = JSON.parse(await first)
+  assert.deepEqual(initial, { index: 0, label: '迁移', taskId: one, related: [{ index: 1, label: '保留双读', taskId: two, note: '跨版本' }] })
+  decisions.dispose()
+  decisions = createDecisions(host)
+  edit({ action: 'update', id: one, progress: 60, note: '进行中' })
+  edit({ action: 'create', title: '另一个独立任务' })
+  const again = decisions.ask(session, group, signal)
+  assert.equal(decisions.pending('a'), undefined)
+  assert.deepEqual(JSON.parse(await again), initial)
+  group.options.reverse()
+  group.context = '已完成初步评估。'
+  assert.deepEqual(JSON.parse(await decisions.ask(session, group, signal)), { ...initial, index: 2 })
+  edit({ action: 'update', id: two, title: '归档备份' })
+  const next = decisions.ask(session, group, signal)
+  const updated = decisions.pending('a')
+  assert.equal(updated.taskId, two)
+  assert.equal(updated.related, undefined)
+  assert.equal(await decisions.answer('a', { id, index: 1 }), false)
+  assert.equal(await decisions.answer('a', { id: updated.id, index: 0 }), true)
+  assert.deepEqual(JSON.parse(await next), { ...initial, index: 2, related: [{ index: 0, label: '迁移', taskId: two }] })
+  group.options[2].description = '转换前创建副本。'
+  const changed = decisions.ask(session, group, signal)
+  assert.equal(decisions.pending('a').taskId, one)
+  decisions.cancel('a')
+  await assert.rejects(changed, { name: 'AbortError' })
+  data.set('b', data.get('a'))
+  const copied = decisions.ask(main('b'), { ...another(), taskId: two }, signal)
+  assert.ok(decisions.pending('b'))
+  decisions.cancel('b')
+  await assert.rejects(copied, { name: 'AbortError' })
+  await assert.rejects(decisions.ask(session, { ...question(), taskId: 'foreign' }, signal), /Unknown task/)
+})
+
+test('派生会话、同名替换实例、断开和过时任务范围不能复核旧请求', async () => {
+  const agent = main('a')
+  const { signal } = new AbortController()
+  let current = agent, scope = 0
+  const decisions = createDecisions({ current: () => current, scope: (_, taskId) => taskId === 'child' ? scope : 0 })
+  await assert.rejects(decisions.ask(main('a'), question(), signal), /main session/)
+  const child = { ...main('a'), session: { id: 'a', header: { origin: 'subagent' } } }
+  current = child
+  await assert.rejects(decisions.ask(child, question(), signal), /main session/)
+  for (const change of [() => { scope++ }, () => { current = main('a') }, () => { current = undefined }]) {
+    current = agent
+    const request = decisions.ask(agent, { ...question(), related: [{ ...another(), taskId: 'child' }] }, signal)
+    const { id } = decisions.pending('a')
+    change()
+    decisions.refresh('a')
+    await assert.rejects(request, { name: 'AbortError' })
+    assert.equal(decisions.pending('a'), undefined)
+    assert.equal(await decisions.answer('a', { id, index: 1, related: [{ index: 0 }] }), false)
+    assert.equal(getEventListeners(signal, 'abort').length, 0)
+  }
+})
+
+test('保存期间排斥重复答复，失败后保留原问题；写入途中中止不复用未生效的选择', async () => {
+  const gate = Promise.withResolvers()
+  let data = 'not json', attempts = 0
+  const host = {
+    read: () => data,
+    async write(_, value) {
+      attempts++
+      if (attempts === 1) throw new Error('write failed')
+      if (attempts === 2) await gate.promise
+      data = value
+    },
+  }
+  const decisions = createDecisions(host)
+  const controller = new AbortController()
+  const request = decisions.ask(main('a'), question(), controller.signal)
+  const answer = { id: decisions.pending('a').id, index: 1 }
+  await assert.rejects(decisions.answer('a', answer), /write failed/)
+  assert.equal(decisions.pending('a').id, answer.id)
+  const claim = decisions.answer('a', answer)
+  assert.equal(await decisions.answer('a', answer), false)
+  controller.abort()
+  await assert.rejects(request, { name: 'AbortError' })
+  gate.resolve()
+  assert.equal(await claim, false)
+  const retry = decisions.ask(main('a'), question(), new AbortController().signal)
+  const id = decisions.pending('a').id
+  assert.notEqual(id, answer.id)
+  assert.equal(await decisions.answer('a', { id, index: 0 }), true)
+  assert.deepEqual(JSON.parse(await retry), { index: 0, label: '迁移' })
+})
+
+test('后续无关确认不会淘汰先前已确认且边界未变的选项', async () => {
+  const decisions = createDecisions()
+  const session = main('many'), { signal } = new AbortController()
+  const issue = i => ({ ...question(), question: `数据集 ${i} 如何处理？` })
+  for (let i = 0; i < 65; i++) {
+    const answer = decisions.ask(session, issue(i), signal)
+    const { id } = decisions.pending(session.id)
+    assert.equal(await decisions.answer(session.id, { id, index: i % 2 }), true)
+    await answer
+  }
+  const old = decisions.ask(session, issue(0), signal)
+  assert.equal(decisions.pending(session.id), undefined)
+  assert.deepEqual(JSON.parse(await old), { index: 0, label: '迁移' })
 })

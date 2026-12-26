@@ -31,9 +31,15 @@ if (host.id !== name || host.name !== name || preset.id !== 'preset-nexus' ||
     !['/dispatch', '/tools'].every(suffix => preset.config.plugins.some((row: { name: string }) => row.name === name + suffix))) {
   fail('DSH003', patch, 'expected Nexus host, preset, scoped tool provider and dispatch plugin')
 }
+const plugins = preset.config.plugins
+const instructions = plugins.find((row: { id: string }) => row.id === 'persona')?.config?.prefix
+if (!plugins.some((row: { name: string }) => row.name === '@deepseek-ai/dsh-tool-subagent-control') ||
+    typeof instructions !== 'string' || !['nexus_tasks', 'task_id', 'nexus_decide', 'nexus_deliver'].every(key => instructions.includes(key))) {
+  fail('DSH003', patch, 'expected native agent controls and task, decision and delivery instructions')
+}
 for (const lang of ['zh', 'en']) {
   const meta = JSON.parse(load('locale/' + lang + '.json')).meta
-  if (!meta.title || !meta.description) fail('DSH008', lang, 'missing metadata')
+  if (![meta?.title, meta?.description].every(value => typeof value === 'string' && value.trim())) fail('DSH008', lang, 'missing metadata')
 }
 if (!JSON.parse(load('tsconfig.json')).compilerOptions?.strict) fail('DSH004', 'tsconfig.json', 'enable strict TypeScript')
 if (!manifest.scripts?.test) fail('DSH005', 'package.json', 'add npm test')

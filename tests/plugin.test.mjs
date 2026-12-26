@@ -1,19 +1,15 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { apply, name } from '../lib/index.js'
-import { apply as register } from '../lib/dispatch.js'
+import { apply, name } from '../src/index.ts'
+import { apply as register } from '../src/dispatch.ts'
 import { SessionSettings } from '../src/client/store.ts'
 import { parse } from 'yaml'
-import { allowedCoordinatorTools, coreCoordinatorTools, deniedWorkerTools } from '../src/policy.ts'
+import { allowedCoordinatorTools, coreCoordinatorTools, coordinatorOnlyTools } from '../src/policy.ts'
 import {
   availablePresets, initialChoice, parseGlobalDefaults,
   resolveRoute, serializeGlobalDefaults, validWorkerName,
 } from '../src/shared.ts'
-import { removeWorkerWorktree } from '../src/worktree.ts'
 
 const a = { provider: 'one', model: 'shared' }
 const b = { provider: 'two', model: 'shared' }
@@ -28,32 +24,21 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   const roots = plugins.filter(provider)
   assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
   const { prefix } = plugins.find(row => row.id === 'persona').config
-  assert.match(prefix, /delegate read-only investigation first, then assign work from findings/i)
-  assert.match(prefix, /ask the user only via nexus_decide/i)
+  assert.match(prefix, /nexus_tasks.*task_id/i)
+  assert.match(prefix, /nexus_decide.*group related questions.*never ask again/i)
+  assert.match(prefix, /end your turn.*completion notices.*do not poll/i)
   assert.match(prefix, /nexus_deliver alone/)
 })
 
 test('主代理开放协调、决策和交付工具，条件选模不变，子代理不参与用户决策', () => {
-  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result', 'nexus_decide', 'nexus_deliver']
+  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'nexus_tasks', 'nexus_decide', 'nexus_deliver']
   assert.deepEqual([...coreCoordinatorTools], base)
   assert.deepEqual(allowedCoordinatorTools(false), base)
   assert.deepEqual(allowedCoordinatorTools(true), [...base, 'list_subagent_models'])
-  for (const tool of ['nexus_decide', 'nexus_deliver']) assert(deniedWorkerTools('write').includes(tool))
-
-  const writeDenied = deniedWorkerTools('write')
-  for (const tool of ['ask_user_question', 'plan', 'schedule_edit', 'schedule_view', 'enter_worktree', 'exit_worktree', 'wait_agent']) {
-    assert(writeDenied.includes(tool), `expected ${tool} in workerDeniedTools`)
-  }
-  assert(!writeDenied.includes('write'))
-
-  const readonlyDenied = deniedWorkerTools('readonly')
-  for (const tool of [
-    'ask_user_question', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'bash',
-    'terminal_open', 'terminal_send', 'terminal_signal', 'terminal_close',
-    'cua', 'cua_run_code', 'workflow', 'team_task_create', 'team_task_update', 'subagent', 'subagent_fork',
-  ]) {
-    assert(readonlyDenied.includes(tool), `expected ${tool} in readonlyDeniedTools`)
-  }
+  assert.deepEqual(coordinatorOnlyTools, [
+    'ask_user_question', 'present', 'nexus_decide', 'nexus_deliver', 'subagent', 'subagent_fork',
+    'session_send_message',
+  ])
 })
 
 test('选择器排除主预设与无效预设，首次优先标准模式，随后记住上一次预设、有效模型与推理强度', () => {
@@ -83,7 +68,7 @@ test('未选模型时跟随主代理，显式选择不得超出用户指定的�
   assert.throws(() => resolveRoute([], a), /model-unavailable/)
 })
 
-test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限、模式、隔离和 send_message 写锁', async () => {
+test('派遣仅接收业务字段，转发任务标识、选模和按需验证，不提供结果轮询工具', async () => {
   assert.equal(validWorkerName('worker-1'), true)
   assert.equal(validWorkerName('lead'), false)
   assert.equal(validWorkerName('BadName'), false)
@@ -93,18 +78,16 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   let guard
   const calls = []
   let allowed = [...coreCoordinatorTools]
-  let sendMessageDenial
   const contexts = new Map()
   register({
     systemPrompt: { context: entry => contexts.set(entry.name, entry) },
     tools: { register: tool => tools.set(tool.name, tool), guard: fn => { guard = fn } },
     nexusDispatch: {
       budget: id => ({ limit: id === 'parent' ? 3 : undefined, used: 2 }),
-      start: async (...args) => { calls.push(args); return { kind: 'activation', name: 'w', mode: 'readonly', isolation: 'shared' } },
+      start: async (...args) => { calls.push(args); return { kind: 'activation', name: 'w' } },
       models: async () => [],
-      result: async (agent, name) => ({ agent: agent.id, name, status: 'unknown' }),
+      tasks: async (agent, input) => ({ agent: agent.id, action: input.action }),
       allowedTools: () => allowed,
-      checkToolCall: run => run.name === 'send_message' ? sendMessageDenial : undefined,
     },
   })
   const run = { agent: { id: 'parent' }, signal: new AbortController().signal }
@@ -112,13 +95,15 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   assert.equal(limit.required, true)
   assert.match(limit.text({ session: run.agent }), /: 3[.]/)
   assert.equal(balance.text({ session: run.agent }), 'Used: 2; remaining: 1.')
-  for (const name of ['subagent', 'get_subagent_result']) {
-    assert.doesNotMatch(tools.get(name).description, /poll|waking|receipt|automatically/i)
-  }
+  assert.deepEqual([...tools.keys()].sort(), ['list_subagent_models', 'nexus_decide', 'nexus_deliver', 'nexus_tasks', 'subagent'])
+  assert.deepEqual(JSON.parse(await tools.get('nexus_tasks').execute({ action: 'list' }, run)), {
+    agent: 'parent', action: 'list',
+  })
+  assert.match(tools.get('subagent').description, /completion arrives automatically.*end your turn/i)
   const fields = tools.get('subagent').parameters.properties
   assert.match(fields.prompt.description, /constraints, known findings and acceptance criteria/)
-  assert.deepEqual(fields.mode, { type: 'string', enum: ['readonly', 'write'] })
-  assert.deepEqual(fields.isolation, { type: 'string', enum: ['shared', 'worktree'] })
+  assert.deepEqual(Object.keys(fields).sort(), ['description', 'model', 'name', 'persistent_tests', 'prompt', 'provider', 'reasoning_effort', 'task_id', 'verification'])
+  assert.deepEqual(Object.keys(tools.get('subagent').output.schema.properties).sort(), ['kind', 'name', 'remaining'])
   assert.match(limit.text({ session: { id: 'other' } }), /unlimited/)
   assert.equal(balance.text({ session: { id: 'other' } }), '')
   assert.match(tools.get('subagent').output.render({}, { remaining: 0 })[0].text, /remaining: 0/)
@@ -129,15 +114,7 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   for (const name of ['bash', 'task_create', 'cua_run_code', 'mcp__fixture__search']) {
     assert.equal(guard({ ...run, name }).info.code, 'UNKNOWN_TOOL')
   }
-  sendMessageDenial = 'shared write lock held'
-  assert.equal(guard({ ...run, name: 'send_message', arguments: { agent: 'w1' } }), 'shared write lock held')
-
-  const lookup = tools.get('get_subagent_result').execute
-  assert.equal(guard({ ...run, name: 'get_subagent_result' }), undefined)
-  assert.deepEqual(JSON.parse(await lookup({ name: 'reader' }, run)), { agent: 'parent', name: 'reader', status: 'unknown' })
-  await assert.rejects(lookup({ name: 'lead' }, run), /Invalid worker/)
-  await assert.rejects(lookup({ sessionId: 'foreign' }, run), /optional worker name/)
-  await assert.rejects(lookup({}, { ...run, signal: AbortSignal.abort() }), /abort/i)
+  assert.equal(guard({ ...run, name: 'send_message', arguments: { agent: 'w1' } }), undefined)
 
   const call = tools.get('subagent').execute
   const job = { description: 'Review', prompt: 'Read the brief' }
@@ -145,27 +122,24 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   assert.throws(() => call({ ...job, description: 'x'.repeat(1025) }, run), /1024/)
   assert.throws(() => call({ ...job, name: 'lead' }, run), /Invalid worker name/)
   assert.throws(() => call({ ...job, name: 'Upper' }, run), /Invalid worker name/)
-  assert.throws(() => call({ ...job, mode: 'admin' }, run), /Invalid mode/)
-  assert.throws(() => call({ ...job, isolation: 'docker' }, run), /Invalid isolation/)
+  assert.throws(() => call({ ...job, mode: 'write' }, run), /Invalid field/)
+  assert.throws(() => call({ ...job, isolation: 'shared' }, run), /Invalid field/)
+  assert.throws(() => call({ ...job, task_id: '' }, run), /Invalid field/)
+  assert.throws(() => call({ ...job, task_id: 'x'.repeat(1025) }, run), /1024/)
   assert.throws(() => call({ ...job, model: 'other' }, run), /together/)
   assert.throws(() => call(job, { signal: run.signal }), /live parent/)
   assert.throws(() => call(job, { ...run, signal: AbortSignal.abort() }), /abort/i)
 
-  // 省略 mode 默认 fail-closed 为 readonly
   await call(job, run)
-  assert.equal(calls[0][1].mode, 'readonly')
-  assert.equal(calls[0][1].isolation, 'shared')
-
+  assert.deepEqual(calls[0][1], job)
   assert.throws(() => call({ ...job, reasoning_effort: 'medium' }, run), /requires provider and model/)
-  await call({ ...job, ...a, name: 'auditor-1', mode: 'readonly', isolation: 'worktree', reasoning_effort: 'medium' }, run)
-  assert.deepEqual(calls[1][1], {
-    ...a, description: 'Review', prompt: 'Read the brief',
-    name: 'auditor-1', mode: 'readonly', isolation: 'shared', reasoningEffort: 'medium',
-  })
-  const write = { ...job, mode: 'write', verification: 'Check save only', persistent_tests: 'none' }
-  assert.throws(() => call({ ...job, mode: 'write' }, run), /verification/)
+  await call({ ...job, ...a, name: 'auditor-1', task_id: 't1', reasoning_effort: 'medium' }, run)
+  assert.deepEqual(calls[1][1], { ...a, ...job, name: 'auditor-1', taskId: 't1', reasoningEffort: 'medium' })
+  const write = { ...job, verification: 'Check save only', persistent_tests: 'none' }
   assert.throws(() => call({ ...write, persistent_tests: 'all' }, run), /persistent_tests/)
-  assert.throws(() => call({ ...job, persistent_tests: 'update' }, run), /Read-only/)
+  assert.throws(() => call({ ...job, verification: 'v'.repeat(1025) }, run), /1024/)
+  await call({ ...job, persistent_tests: 'update' }, run)
+  assert.equal(calls.at(-1)[1].persistentTests, 'update')
   await call(write, run)
   assert.equal(calls.at(-1)[1].verification, write.verification)
   assert.equal(calls.at(-1)[1].persistentTests, 'none')
@@ -245,303 +219,213 @@ test('前端 Store 队列合并等待真实结算、支持在途 reload、409 lo
   store3.dispose()
 })
 
-test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子串行/worktree、子目录保留、失败不漏分支、只读 run_code 与孙代理拦截', async () => {
-  const catalogRoutes = [a, b]
-  let route
-  let api
-  let globalVal = serializeGlobalDefaults({ preset: 'review', models: [a, b], reasoningEffort: 'high' })
-  const rows = new Map([
-    ['s-old', {
-      preset: 'review',
-      models: [a],
-      revision: 1,
-      workers: [{
-        id: 'crashed-1', name: 'crashed-writer', label: 'Interrupted job',
-        mode: 'write', isolation: 'shared', status: 'running', startedAt: 100,
-      }],
-      workerModes: { 'evicted-ro': 'readonly' },
-    }],
-  ])
-  const launches = []
+async function harness() {
+  const old = { id: 'interrupted', name: 'old-worker', label: 'Interrupted job', status: 'running', startedAt: 100 }
+  const rows = new Map([['s-old', { preset: 'review', models: [a], revision: 1, workers: [old] }]])
+  const tables = new Map([['sessions', rows]])
+  let defaults = serializeGlobalDefaults({ preset: 'review', models: [a, b] })
+  const launches = [], notices = [], effects = []
   const listeners = new Map()
-  const emit = (event, payload) => { for (const fn of listeners.get(event) ?? []) fn(payload) }
-  const restrictCalls = []
-  const childRestrictCalls = []
-  const childGuards = []
-  const childSandboxEvents = []
-  const workerContexts = []
-  const workerSections = []
-  const workerPrompt = {
-    context: entry => { workerContexts.push(entry); return () => {} },
-    section: entry => { workerSections.push(entry); return () => {} },
+  const emit = (event, payload, ...args) => Promise.all((listeners.get(event) ?? []).map(fn => fn(payload, ...args)))
+  const agent = {
+    id: 's', status: 'running', session: { id: 's', header: {} }, inbox: { nextStep: [], nextTurn: [] },
+    step: input => input, runtimeContext: { project: () => undefined },
+    options: { provider: 'one', model: 'shared' }, inject: message => notices.push(message),
+    ctx: { tools: { restrict: () => () => {} } },
   }
-
-  const repo = mkdtempSync(join(tmpdir(), 'nexus-git-test-'))
-  const subdir = join(repo, 'packages', 'app')
-  mkdirSync(subdir, { recursive: true })
-  try {
-    execFileSync('git', ['init', '-q'], { cwd: repo })
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
-    writeFileSync(join(subdir, '.keep'), '')
-    execFileSync('git', ['add', 'packages/app/.keep'], { cwd: repo })
-    execFileSync('git', ['commit', '-m', 'init', '-q'], { cwd: repo })
-    const untrackedSubdir = join(repo, 'packages', 'untracked')
-    mkdirSync(untrackedSubdir, { recursive: true })
-    let currentCwd = subdir
-
-    const agent = {
-      id: 's',
-      step: input => input,
-      runtimeContext: { project: () => undefined },
-      options: { provider: 'one', model: 'shared' },
-      session: { header: { cwd: subdir } },
-      ctx: {
-        tools: { restrict: filter => { restrictCalls.push(filter); return () => {} } },
-        systemPrompt: { context: () => assert.fail('主代理不得注册 Nexus 自有动态上下文') },
-      },
+  const agents = new Map([[agent.id, agent]])
+  const signal = new AbortController().signal
+  let api, sequence = 0
+  async function activate(id, name) {
+    const tools = new Map(), prompts = new Map(), guards = new Set(), masks = new Set()
+    const prompt = entry => { prompts.set(entry.name, entry); return () => prompts.delete(entry.name) }
+    const child = { id, name, root: agent, status: 'running', session: { id, header: { parentSession: agent.id },
+      append: () => assert.fail('Nexus 不应改写宿主会话策略') },
+      ctx: { tools: {
+        register: tool => { tools.set(tool.name, tool); return () => tools.delete(tool.name) },
+        restrict: filter => { masks.add(filter); return () => masks.delete(filter) },
+        guard: fn => { guards.add(fn); return () => guards.delete(fn) },
+      }, systemPrompt: { context: prompt, section: prompt } },
     }
-    const agentsMap = new Map([['s', agent]])
-    const sandboxModes = new Map()
-    let failEffort = false
-    const ctx = {
-      effect: fn => fn(),
-      sessionProjections: { register: async definition => ({ stateOf: () => definition.init({}, 0) }) },
-      on(event, fn) {
-        const list = listeners.get(event) ?? []
-        list.push(fn)
-        listeners.set(event, list)
+    agents.set(id, child)
+    const run = { id, parentSessionId: agent.id, runId: 'run-' + ++sequence, local: true }
+    await emit('agent/created', { agent: child })
+    assert.equal(guards.size, 0, 'A parent header is not proof of membership')
+    await emit('subagent/start', run)
+    const guard = (name, args = {}) => [...guards].map(fn => fn({ name, arguments: args, agent: child, signal })).find(Boolean)
+    const dispose = async () => {
+      agents.delete(id)
+      await emit('agent/disposed', { agent: child })
+      assert.equal(tools.size + prompts.size + guards.size + masks.size, 0)
+    }
+    const end = (stopReason, lastAssistantMessage) => emit('subagent/end', { ...run, stopReason, lastAssistantMessage })
+    return { child, tools, prompts, masks, guards, guard, run, dispose, end }
+  }
+  const ctx = {
+    effect: setup => effects.push(setup()),
+    on(event, listener) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => list.splice(list.indexOf(listener), 1)
+    },
+    provide: (key, service) => { if (key === 'nexusDispatch') api = service },
+    sessionProjections: { register: async definition => ({ stateOf: () => ({ ...definition.init({}, 0), correction: 'needed' }) }) },
+    storageDomain: { open: async () => ({
+      global: { get: () => defaults, set: async value => { defaults = value } },
+      table(name) {
+        if (!tables.has(name)) tables.set(name, new Map())
+        const data = tables.get(name)
+        return { get: id => data.get(id), entries: () => data.entries(), put: async (id, row) => { data.set(id, row) } }
       },
-      get: key => {
-        if (key === 'subagentModelSelection') return { allowedRoutes: () => [] }
-        if (key === 'workingDirectory') return { get: () => currentCwd, host: () => undefined }
-        if (key === 'sandboxPolicy') {
-          return {
-            overrideOf: s => sandboxModes.get(s),
-            resolve: req => ({ mode: sandboxModes.get(req?.session) ?? 'workspace-write' }),
-          }
+      close: async () => {},
+    }) },
+    get: key => {
+      if (key === 'llm') return {
+        isModelInCatalog: async (provider, model) => [a, b].some(r => r.provider === provider && r.model === model),
+        resolveCallConfig: async config => {
+          if (config.reasoningEffort === 'invalid') throw Object.assign(new Error('unsupported'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+          return config
+        },
+      }
+    },
+    tools: { setRoot() {}, get: () => undefined },
+    agents: { get: id => agents.get(id), turnBoundaryOf: () => ({ lastTurn: 0 }) },
+    agentPresets: { list: async () => catalog, composedPreset: c => c === agent.ctx ? 'nexus' : 'review' },
+    subagents: {
+      rootOf: current => current.root ?? current, namesOf: current => ({ self: current.name, parent: 'lead' }),
+      resolveMaxDepth: () => 2,
+      startActivation: async payload => {
+        if (payload.name === 'failed') throw new Error('activation rejected')
+        const name = payload.name ?? 'worker'
+        const handle = await activate(payload.childId, name)
+        launches.push({ payload, ...handle })
+        if (name === 'fast') {
+          await handle.dispose()
+          await handle.end('completed', [{ type: 'text', text: 'Instant' }])
         }
-        if (key === 'llm') {
-          return {
-            isModelInCatalog: async (provider, model) => catalogRoutes.some(r => r.provider === provider && r.model === model),
-            resolveCallConfig: async cfg => {
-              if (failEffort && cfg.reasoningEffort) {
-                const err = new Error('unsupported')
-                err.code = 'UNSUPPORTED_REASONING_EFFORT'
-                throw err
-              }
-              return cfg
-            },
-          }
-        }
-        return undefined
+        return { childId: payload.childId, name }
       },
-      provide: (_, value) => { api = value },
-      storageDomain: {
-        open: async () => ({
-          global: { get: () => globalVal, set: async v => { globalVal = v } },
-          table: () => ({ get: k => rows.get(k), put: async (k, v) => rows.set(k, v), entries: () => rows.entries() }),
-          close: async () => {},
-        }),
-      },
-      tools: {
-        get: (toolName, target) => {
-          if (target === agent) return ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result', 'list_subagent_models'].includes(toolName) ? {} : undefined
-          return ['read', 'write', 'edit', 'bash', 'ask_user_question', 'wait_agent'].includes(toolName) ? {} : undefined
-        },
-      },
-      agents: { get: id => agentsMap.get(id), turnBoundaryOf: () => ({ lastTurn: 0 }) },
-      agentPresets: { list: async () => catalog, composedPreset: c => c === agent.ctx ? 'nexus' : 'review' },
-      subagents: {
-        rootOf: x => x === agent ? agent : agent,
-        namesOf: x => ({ self: launches.find(p => p.childId === x.id)?.name, parent: 'lead' }),
-        resolveMaxDepth: () => 2,
-        startActivation: async payload => {
-          launches.push(payload)
-          // 模拟短暂异步延迟，验证并行双写不会竞态击穿共享写锁
-          await new Promise(r => setTimeout(r, 15))
-          const session = {
-            header: { parentSession: payload.parent.id },
-            append: (type, data) => {
-              if (type === 'sandbox/mode') {
-                sandboxModes.set(session, data.mode)
-                childSandboxEvents.push({ id: payload.childId, mode: data.mode })
-              }
-            },
-          }
-          const child = {
-            id: payload.childId,
-            status: 'running',
-            session,
-            ctx: {
-              tools: {
-                restrict: filter => { childRestrictCalls.push({ id: payload.childId, filter }); return () => {} },
-                guard: fn => { childGuards.push({ id: payload.childId, fn }); return () => {} },
-              },
-              systemPrompt: workerPrompt,
-            },
-          }
-          agentsMap.set(payload.childId, child)
-          emit('agent/created', { agent: child })
-          return { childId: payload.childId, name: payload.name ?? `agent-${launches.length}` }
-        },
-      },
-      connection: { fetch: { register: r => { route = r } } },
-    }
-    await apply(ctx)
+    },
+    connection: { fetch: { register: () => () => {} } },
+  }
+  await apply(ctx)
+  await emit('agent/created', { agent })
+  const start = (name, options) => api.start(agent, { description: name, prompt: 'Check', name, ...options }, signal)
+  const row = name => rows.get(agent.id)?.workers?.find(worker => worker.name === name)
+  const stop = () => emit('agent/turn-stopping', { agent, signal, turn: 1 })
+  const dispose = async () => { for (const effect of effects.reverse()) await effect() }
+  return { api, agent, rows, row, emit, launches, notices, start, activate, stop, dispose }
+}
 
-    // [H5] 启动时磁盘残留的 running 共享写行必须自动回收为 aborted/superseded
-    assert.equal(rows.get('s-old').workers[0].status, 'aborted')
-    assert.equal(rows.get('s-old').workers[0].superseded, true)
+test('子代理不能经会话工具唤醒主会话或其他工作区，普通会话不受限制', async t => {
+  const h = await harness()
+  t.after(h.dispose)
+  await h.start('worker')
+  const [worker] = h.launches
+  assert([...worker.masks].some(mask => mask.deny.includes('session_send_message')))
+  for (const session_id of [h.agent.id, 'other-workspace-session']) {
+    assert.match(worker.guard('session_send_message', { session_id, message: 'Update' }), /coordinator/)
+  }
+  const unexpected = () => assert.fail('普通会话不应安装 Nexus 工具限制')
+  const ordinary = { id: 'other-workspace-session', session: {}, ctx: { tools: { restrict: unexpected, guard: unexpected } } }
+  await h.emit('agent/created', { agent: ordinary })
+  await h.emit('agent/pre-step', { agent: ordinary }, async () => {})
+  await worker.dispose()
+  await worker.end('completed')
+})
 
-    // [H3] 全局已存 2 个有效模型，新建会话 agent/created 时 Turn 1 就应放行 list_subagent_models
-    emit('agent/created', { agent })
-    assert.deepEqual(restrictCalls.at(-1).allow, ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result', 'list_subagent_models'])
+test('原生并行派遣只转发模型、深度、验证和指令，保留任务工具与业务边界', async t => {
+  const h = await harness()
+  t.after(h.dispose)
+  assert.equal(h.rows.get('s-old').workers[0].status, 'aborted')
+  await assert.rejects(h.start('unsupported', { ...a, reasoningEffort: 'invalid' }), /unsupported/)
+  assert.equal(h.launches.length, 0)
+  await assert.rejects(h.start('failed'), /activation rejected/)
+  assert.equal(h.api.budget(h.agent.id).used, 0)
+  const jobs = await Promise.all([h.start('one', { ...a, reasoningEffort: 'deep', verification: 'Check this', persistentTests: 'none' }), h.start('two')])
+  assert.deepEqual(jobs, [{ kind: 'activation', name: 'one' }, { kind: 'activation', name: 'two' }])
+  assert.equal(h.api.budget(h.agent.id).used, 2)
+  const one = h.launches.find(x => x.child.name === 'one')
+  const two = h.launches.find(x => x.child.name === 'two')
+  assert.deepEqual(Object.keys(one.payload).sort(), ['agentOptions', 'agentPreset', 'childId', 'delivery', 'label', 'maxDepth', 'name', 'parent', 'prompt', 'provider', 'signal'])
+  assert.deepEqual(one.payload.agentOptions, { ...a, reasoningEffort: 'deep' })
+  assert.equal(one.payload.agentPreset, 'review')
+  assert.equal(one.payload.maxDepth, 2)
+  assert.equal(one.payload.parent, h.agent)
+  assert.equal(one.payload.delivery, 'parent')
+  assert.match(one.payload.prompt[0].text, /Check this.*temporary verification/s)
+  assert.equal(two.payload.prompt[0].text, 'Check')
+  assert.deepEqual([...one.tools.keys()], ['nexus_tasks'])
+  assert.match(one.prompts.get('nexus:collaboration').text(), /nexus_tasks/)
+  assert.deepEqual([...one.masks], [{ deny: coordinatorOnlyTools }])
+  for (const name of coordinatorOnlyTools) assert.match(one.guard(name), /coordinator/)
+  for (const name of ['read', 'edit', 'bash', 'run_code', 'nexus_tasks', 'plugin_manager', 'schedule_list']) {
+    assert.equal(one.guard(name), undefined)
+  }
+  assert.equal(one.guard('send_message', { agent: 'two' }), undefined)
+  assert.match(one.guard('send_message', { agent: 'lead' }), /final reply/)
+  await h.emit('tools/change')
+  await h.emit('agent/pre-step', { agent: one.child }, async () => {})
+  assert.equal(one.guards.size, 1)
+  await h.stop()
+  assert.equal(h.notices.length, 0)
+  await one.dispose()
+  await one.end('completed')
+  await two.dispose()
+  await two.end('aborted')
+  assert.equal(h.row('two').superseded, true)
+})
 
-    const signal = new AbortController().signal
+test('结算先于派遣返回时仅消费一次，同一代理续派不采纳上一轮的迟到结果', async t => {
+  const h = await harness()
+  t.after(h.dispose)
+  await h.start('fast')
+  const first = h.launches[0]
+  assert.equal(h.row('fast').summary, 'Instant')
+  assert.equal(h.row('fast').status, 'completed')
+  await first.end('aborted')
+  assert.equal(h.row('fast').status, 'completed')
+  const second = await h.activate(first.child.id, 'fast')
+  assert.equal(h.row('fast').status, 'running')
+  assert.equal(h.row('fast').summary, undefined)
+  await first.end('completed', [{ type: 'text', text: 'Late' }])
+  await h.emit('subagent/end', { ...second.run, parentSessionId: 'foreign', stopReason: 'error' })
+  assert.equal(h.row('fast').status, 'running')
+  await second.dispose()
+  await h.stop()
+  assert.equal(h.notices.length, 0)
+  await second.end('error')
+  await second.end('completed', [{ type: 'text', text: 'Duplicate' }])
+  assert.equal(h.row('fast').status, 'error')
+  assert.equal(h.row('fast').summary, undefined)
+  assert.equal(h.notices.length, 0, 'Only DSH delivers the completion notice')
+  h.agent.inbox.nextTurn.push({ source: { kind: 'subagent-settled', stopReason: 'error' } })
+  await h.stop()
+  assert.equal(h.notices.length, 0)
+  h.agent.inbox.nextTurn.length = 0
+  await h.stop()
+  assert.equal(h.notices[0].source.kind, 'nexus-format')
+  assert.equal(h.api.budget(h.agent.id).used, 1)
+})
 
-    // [H6] 显式不支持的 reasoningEffort 抛错前不能创建或泄漏 worktree/分支
-    failEffort = true
-    await assert.rejects(
-      api.start(agent, { ...a, description: 'Leak test', prompt: 'Go', mode: 'write', isolation: 'worktree', reasoningEffort: 'max' }, signal),
-      /unsupported/,
-    )
-    const branchesAfterFail = execFileSync('git', ['branch', '--list', 'nexus/*'], { cwd: repo, encoding: 'utf8' }).trim()
-    assert.equal(branchesAfterFail, '')
-    failEffort = false
-
-    // [H1] + [M2] 单轮并行双写：一个占 shared，另一个自动建 worktree 并保留已提交子目录 packages/app
-    const [w1, w2] = await Promise.all([
-      api.start(agent, { description: 'Write A', prompt: 'Edit A', mode: 'write', name: 'writer-a' }, signal),
-      api.start(agent, { description: 'Write B', prompt: 'Edit B', mode: 'write', name: 'writer-b' }, signal),
-    ])
-    assert.equal(w1.isolation, 'shared')
-    assert.equal(w2.isolation, 'worktree')
-    assert(w2.cwd?.endsWith(join('packages', 'app')), `expected subdir preserved, got ${w2.cwd}`)
-    assert.equal(existsSync(w2.cwd), true)
-
-    // [N2] 未提交子目录建 worktree 时优雅回退到 worktree 根目录，不返回不存在的路径
-    currentCwd = untrackedSubdir
-    const w3 = await api.start(agent, { description: 'Write U', prompt: 'Edit U', mode: 'write', isolation: 'worktree', name: 'writer-u' }, signal)
-    assert.equal(w3.isolation, 'worktree')
-    assert.equal(existsSync(w3.cwd), true)
-    assert(!w3.cwd.endsWith(join('packages', 'untracked')))
-    emit('subagent/end', { id: launches[2].childId, parentSessionId: 's', stopReason: 'aborted' })
-    currentCwd = subdir
-
-    // [L2] 共享写锁持有期间，send_message 续跑其他共享写子代理会被 checkToolCall 拦截
-    const w1Id = launches[0].childId
-    const w2Id = launches[1].childId
-    assert.equal(api.checkToolCall({ name: 'send_message', agent, signal, arguments: { agent: 'writer-a' } }), undefined)
-
-    // [C1] 只读子代理钉死 sandbox/mode = read-only，拦截 run_code 提权，放行普通 read-only run_code
-    const ro = await api.start(agent, { description: 'Inspect', prompt: 'Read', mode: 'readonly', name: 'reader' }, signal)
-    const roId = launches[3].childId
-    assert.equal(ro.mode, 'readonly')
-    assert.equal(launches[3].delivery, 'parent')
-    assert.equal(workerSections.length, launches.length)
-    assert(workerSections.every(entry => entry.name === 'behavior:progress-updates' && entry.text === ''))
-    assert.deepEqual(workerContexts.slice(-2).map(entry => entry.name), ['subagent:identity', 'nexus:worker-mandate'])
-    assert.match(workerContexts.at(-2).text(), /"reader".*"lead"/)
-    assert.match(workerContexts.at(-1).text(), /active peers.*critical decisions/)
-    assert(workerContexts.some(entry => entry.text().includes(w2.cwd)))
-    for (const entry of workerContexts) {
-      assert.doesNotMatch(entry.text(), /silently|waiting|send_message|automatically/i)
-    }
-    assert.match(workerContexts.at(-1).text(), /Read-only assignment/)
-    assert(childSandboxEvents.some(e => e.id === roId && e.mode === 'read-only'))
-    const roGuard = childGuards.find(g => g.id === roId).fn
-    const writeGuard = childGuards.find(g => g.id === w1Id).fn
-    for (const denial of [roGuard({ name: 'edit', signal }), writeGuard({ name: 'ask_user_question', signal }),
-      roGuard({ name: 'run_code', signal, arguments: { sandbox_permissions: 'workspace-write' } })]) {
-      assert.equal(typeof denial, 'string')
-      assert.doesNotMatch(denial, /lead|coordinator|report/i)
-    }
-    assert.equal(roGuard({ name: 'run_code', signal, arguments: { code: '1+1' } }), undefined)
-    const message = agent => ({ name: 'send_message', signal, arguments: { agent, message: 'Progress' } })
-    for (const guard of [roGuard, writeGuard]) {
-      for (const target of ['lead', agent.id]) assert.match(guard(message(target)), /final reply/)
-      assert.match(guard(message('writer-u')), /active peer/)
-    }
-    assert.equal(roGuard(message('writer-a')), undefined)
-    assert.equal(writeGuard(message(roId)), undefined)
-
-    // [H4] depth >= 2 孙代理必须继承 workerDeniedTools（不逃逸 ask_user_question）
-    const grandChild = {
-      id: 'grandchild-1',
-      session: { header: { parentSession: w1Id } },
-      ctx: {
-        tools: {
-          restrict: filter => { childRestrictCalls.push({ id: 'grandchild-1', filter }); return () => {} },
-          guard: fn => { childGuards.push({ id: 'grandchild-1', fn }); return () => {} },
-        },
-        systemPrompt: workerPrompt,
-      },
-    }
-    emit('agent/created', { agent: grandChild })
-    const grandchildGuard = childGuards.find(g => g.id === grandChild.id).fn
-    assert.match(grandchildGuard(message(agent.id)), /final reply/)
-    assert.equal(grandchildGuard(message('reader')), undefined)
-    const gcRestrict = childRestrictCalls.find(c => c.id === 'grandchild-1')
-    assert(gcRestrict && gcRestrict.filter.deny.includes('ask_user_question'))
-
-    // [M5] 被裁剪的历史只读子代理冷恢复时从 workerModes 恢复 readonly；未知历史子代理 fail-closed 为 readonly
-    const evictedRo = {
-      id: 'evicted-ro',
-      session: { header: { parentSession: 's-old' }, append: () => {} },
-      ctx: {
-        tools: { restrict: filter => { childRestrictCalls.push({ id: 'evicted-ro', filter }); return () => {} }, guard: () => () => {} },
-        systemPrompt: workerPrompt,
-      },
-    }
-    emit('agent/created', { agent: evictedRo })
-    assert(childRestrictCalls.find(c => c.id === 'evicted-ro').filter.deny.includes('write'))
-
-    const unknownOld = {
-      id: 'evicted-unknown',
-      session: { header: { parentSession: 's-old' }, append: () => {} },
-      ctx: {
-        tools: { restrict: filter => { childRestrictCalls.push({ id: 'evicted-unknown', filter }); return () => {} }, guard: () => () => {} },
-        systemPrompt: workerPrompt,
-      },
-    }
-    emit('agent/created', { agent: unknownOld })
-    assert(childRestrictCalls.find(c => c.id === 'evicted-unknown').filter.deny.includes('write'))
-
-    // [M2] 空改动 worktree 在 aborted 结束时自动回收，避免泄漏
-    emit('subagent/end', { id: w2Id, parentSessionId: 's', stopReason: 'aborted' })
-    await new Promise(r => setTimeout(r, 120))
-    const branchesAfterAbort = execFileSync('git', ['branch', '--list', 'nexus/*'], { cwd: repo, encoding: 'utf8' }).trim()
-    assert.equal(branchesAfterAbort, '')
-
-    // 清理 w1
-    emit('subagent/end', {
-      id: w1Id, parentSessionId: 's', stopReason: 'completed',
-      lastAssistantMessage: [{ type: 'text', text: 'Done A' }],
-    })
-    assert.equal((await api.result(agent, 'writer-a')).text, 'Done A')
-    assert.equal((await api.result(agent, 'writer-b')).status, 'aborted')
-    assert.equal((await api.result(agent, 'reader')).status, 'running')
-    assert.equal((await api.result(agent, 'crashed-writer')).status, 'unknown')
-    await assert.rejects(api.result({ ...agent }, 'writer-a'), /Session unavailable/)
-    assert.equal(launches.length, 4)
-    emit('subagent/start', { id: w1Id, parentSessionId: 's' })
-    const resumed = await api.result(agent, 'writer-a')
-    assert.equal(resumed.status, 'running')
-    assert(!('text' in resumed))
-    emit('subagent/end', { id: w1Id, parentSessionId: 's', stopReason: 'refusal' })
-    assert.equal((await api.result(agent, 'writer-a')).status, 'refusal')
-    assert(!('text' in await api.result(agent, 'writer-a')))
-    emit('agent/disposed', { agent: agentsMap.get(roId) })
-    assert.equal((await api.result(agent, 'reader')).status, 'unknown')
-    emit('subagent/end', { id: roId, parentSessionId: 's', stopReason: 'completed', lastAssistantMessage: [
-      { type: 'reasoning', text: 'private' }, { type: 'text', text: 'x'.repeat(8191) + '🙂y' },
-    ] })
-    const full = await api.result(agent, 'reader')
-    assert.equal(full.text, 'x'.repeat(8191))
-    assert.equal(full.truncated, true)
-    assert((await api.result(agent)).every(item => !('text' in item)))
-  } finally {
-    rmSync(realpathSync(repo), { recursive: true, force: true })
+test('停止、拒绝、超出长度及未知退出不能标为成功，记录仅保留有界的文本', async t => {
+  const h = await harness()
+  t.after(h.dispose)
+  await h.start('reader')
+  const child = h.launches[0]
+  await child.dispose()
+  await child.end('completed', [{ type: 'reasoning', text: 'private' }, { type: 'text', text: 'x'.repeat(8191) + '🙂y' }])
+  assert.equal(h.row('reader').summary, 'x'.repeat(8191))
+  assert.equal(h.row('reader').truncated, true)
+  for (const reason of ['aborted', 'refusal', 'max-tokens', 'unrecognized']) {
+    const next = await h.activate(child.child.id, 'reader')
+    await next.dispose()
+    await next.end(reason)
+    const row = h.row('reader')
+    assert.equal(row.status, reason === 'unrecognized' ? 'error' : reason)
+    assert.equal(row.summary, undefined)
+    assert.equal(row.truncated, undefined)
+    assert.equal(!!row.superseded, reason === 'aborted')
   }
 })

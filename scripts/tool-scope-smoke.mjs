@@ -10,6 +10,8 @@ const cua = 'cua_run_code'
 const direct = 'mcp__fixture__search'
 const late = 'mcp__fixture__late'
 const independent = 'fixture_schema_only'
+const timeline = ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply']
+const marker = 'ordinary timeline fixture'
 const schema = name => ({ name, description: 'offline fixture', parameters: { type: 'object', properties: {}, additionalProperties: false } })
 
 export async function verifyToolScope({ ctx, adapter, load, createSession, createUserMessage, route, route2, version }) {
@@ -64,6 +66,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     assert.deepEqual(await send(agent), expected)
     const request = requests.at(-1)
     assert(request.messages.some(m => m.role === 'system' && m.content.some(b => b.text?.includes('You are Nexus'))))
+    assert(!JSON.stringify(request.messages).includes(marker), 'Native planning text leaked to coordinator')
     for (const tool of request.tools) {
       const native = ctx.tools.get(tool.name, agent)
       assert.equal(tool.description, native.description)
@@ -81,6 +84,12 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
   // Synthetic declarations bypass the native registry. A global one must remain
   // visible to the control and worker, but not to any Nexus model request.
   ctx.systemPrompt.tools(() => ({ schemas: [schema(independent)] }))
+  // A real shared registration exercises scope shadowing without installing a Timeline bundle.
+  for (const name of timeline) ctx.tools.register(definition(name))
+  ctx.systemPrompt.section({ name: 'timeline:planning', order: 120, text: marker })
+  for (const name of ['timeline:state', 'timeline:maintenance']) {
+    ctx.systemPrompt.context({ name, order: 121, text: marker, required: true, interpolate: false })
+  }
   const handle = await createSession(ctx, 'nexus-scope', 'nexus')
   const { agent } = handle
   const fetch = ctx.connection.createSharedFetchHandler('/api')
@@ -115,24 +124,31 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     await store.load({ models: [route] })
     await assertScope(agent, base)
     assert.equal((await execute(agent, 'list_subagent_models')).isError, true)
-    assert.deepEqual(JSON.parse((await execute(agent, 'get_subagent_result')).value), [])
+    assert(ctx.tools.get('nexus_tasks', agent))
+    assert.equal((await execute(agent, 'timeline_tree')).isError, true)
+    assert.deepEqual(executed, [])
 
     // The worker has its own preset root; the parent can still receive its native notice.
     const end = Promise.withResolvers()
     ctx.on('subagent/start', info => { if (info.parentSessionId === agent.id) include(ctx.agents.get(info.id)) })
     ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) end.resolve(info) })
     await ctx.nexusDispatch.start(agent, {
-      name: 'scope-worker', description: 'Inspect scoped tools', mode: 'write', prompt: 'Reply OK',
+      name: 'scope-worker', description: 'Inspect scoped tools', prompt: 'Reply OK',
     }, new AbortController().signal)
     const child = await end.promise
     await agent.whenIdle()
     assert.equal(child.stopReason, 'completed')
-    const childTools = names(requests.find(r => r.sessionId === child.id).tools)
-    for (const name of [cua, direct, 'read', 'write', independent]) assert(childTools.includes(name), name)
-    assert(!childTools.includes('get_subagent_result'))
+    const worker = requests.find(r => r.sessionId === child.id)
+    const childTools = names(worker.tools)
+    assert(!JSON.stringify(worker.messages).includes(marker), 'Native planning text leaked to worker')
+    for (const name of timeline) assert(!childTools.includes(name), name)
+    for (const name of [cua, direct, 'read', 'write', 'edit', 'nexus_tasks', independent]) assert(childTools.includes(name), name)
+    for (const name of ['ask_user_question', 'nexus_decide', 'nexus_deliver', 'subagent', 'subagent_fork']) assert(!childTools.includes(name), name)
     assert.equal(requests.at(-1).sessionId, agent.id)
     assert.deepEqual(names(requests.at(-1).tools), base)
-    assert(requests.at(-1).messages.some(m => m.source?.kind === 'subagent-settled'))
+    const notices = requests.at(-1).messages.filter(m => m.source?.kind === 'subagent-settled')
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].source.senderSessionId, child.id)
     assert.equal(requests.at(-1).messages.filter(m => m.source?.kind === 'runtime-context').length, 1)
     assert.equal((await execute(agent, independent)).isError, true)
     await assertScope(agent, base)
@@ -148,7 +164,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     const included = include(other)
     included.register(definition(late))
     const normal = names(read(other))
-    for (const name of [cua, direct, late, 'late_global', 'read', 'write']) assert(normal.includes(name), name)
+    for (const name of [cua, direct, late, 'late_global', 'read', 'write', ...timeline]) assert(normal.includes(name), name)
     await ctx.agentPresets.select(other, 'nexus')
     assert.notEqual(other.step, nativeStep)
     if (!legacy) assert.deepEqual(names(read(other)), base)
@@ -156,8 +172,10 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     await ctx.agentPresets.select(other, 'standard')
     assert.equal(other.step, nativeStep)
     assert.deepEqual(await send(other), [...normal, independent].sort())
+    assert(JSON.stringify(requests.at(-1).messages).includes(marker), 'Native planning text must return on preset switch')
     assert.equal((await execute(other, direct)).isError, false)
-    assert.deepEqual(executed, [direct])
+    assert.equal((await execute(other, 'timeline_tree')).isError, false)
+    assert.deepEqual(executed, [direct, 'timeline_tree'])
   } finally { await control.dispose() }
-  console.log(`DSH ${version}: actual Nexus requests and headers ${base.length} -> ${base.length} -> ${multi.length} -> ${base.length}. PTC, late tools, independent and duplicate schemas excluded. Worker, wake and standard control OK.`)
+  console.log(`DSH ${version}: actual Nexus requests and headers ${base.length} -> ${base.length} -> ${multi.length} -> ${base.length}. PTC, late tools and duplicate schemas excluded. Timeline registration isolation, worker, wake and control OK.`)
 }

@@ -1,4 +1,4 @@
-import type { ChangeEvent, ComponentType, FormEvent, ReactNode, RefObject } from 'react'
+import type { ChangeEvent, ComponentType, FormEvent, KeyboardEvent, ReactNode, RefObject } from 'react'
 import { matchesConfig, maxProfileName, profileById } from '../shared.ts'
 import type { Profile, ProfileAction, Snapshot } from '../shared.ts'
 import { presetText } from './locale.ts'
@@ -8,12 +8,15 @@ import { createModal } from './modal.ts'
 import { errorLabel } from './models.ts'
 import type { Directory, Translate } from './models.ts'
 import { createCanvas, profileMark } from './canvas.ts'
-import type { SessionSettings } from './store.ts'
+import { createBoardSettings } from './board-settings.ts'
+import type { Change, SessionSettings } from './store.ts'
 
 type Localize = (key: string) => string
 type Portal = ComponentType<{ children?: ReactNode }>
 type Props = { t: Translate; store: SessionSettings; children?: ReactNode }
+type PanelProps = Props & { data: Snapshot; busy: boolean }
 type EditorAction = 'create' | 'rename' | 'delete'
+const pages = ['configDispatch', 'configBoard', 'configCards'] as const
 
 export function profileName(row: Profile | undefined, t: Translate) {
   return row ? row.name || t('base') : t('custom')
@@ -43,6 +46,7 @@ export function createSettings(React: typeof import('react'), directory: Directo
     return h('svg', { width: size, height: size, className, 'data-icon': id, 'aria-hidden': true }, h('use', { href: '#' + id }))
   }
   const Canvas = createCanvas(React, resolve, modelText, icon)
+  const BoardSettings = createBoardSettings(React)
   const label = (text: string) => h('span', { className: 'nexus-truncate' }, text)
   function useSettings(store: SessionSettings, started = false) {
     const state = React.useSyncExternalStore(store.subscribe, store.snapshot)
@@ -116,12 +120,35 @@ export function createSettings(React: typeof import('react'), directory: Directo
       issue && h('span', { id: form + '-error', className: 'nexus-field-error', role: 'alert' }, issue)))
   }
 
-  function Controls({ store, t, data, busy, back, children }: Props & { data: Snapshot; busy: boolean; back?: () => void }) {
+  function Dispatch({ store, t, data, busy, pending, issue, reportFailure }: PanelProps & {
+    pending?: Change; issue?: string; reportFailure(text: string): void
+  }) {
+    const state = React.useSyncExternalStore(directory.store.subscribe, directory.store.getSnapshot)
+    const modes = data.presets.map(p => presetText(p, localize))
+    const current = modes.find(p => p.id === data.preset)?.name ?? t('missing')
+    const mode = h('div', { className: 'nexus-mode' }, h('span', { className: 'nexus-caption' }, t('preset')),
+      data.locked ? h('span', { className: 'nexus-locked' }, label(current),
+        h('span', { className: 'nexus-tag', 'data-tone': 'locked' }, t('lockedTag'))) : h(Menu, { label: `${t('preset')} ${current}`,
+        busy, items: modes, current: data.preset, choose: preset => void store.load({ preset }) }, label(current)))
+    return h(Canvas, { store, directory, data, state, t, busy, pending, issue, reportFailure, mode })
+  }
+
+  function Controls({ store, t, data, busy, back, dispatch, children }: PanelProps & { back?(): void; dispatch: ReactNode }) {
     const book = data.library!
     const linked = profileById(book, data.profileId)
     const active = linked && matchesConfig(linked, data) ? linked : undefined
-    const modes = data.presets.map(p => presetText(p, localize))
-    const mode = modes.find(p => p.id === data.preset)?.name ?? t('missing')
+    const group = React.useId()
+    const [page, select] = React.useState<typeof pages[number]>(pages[0])
+    function navigate(event: KeyboardEvent<HTMLButtonElement>) {
+      const index = pages.indexOf(page)
+      const next = event.key === 'ArrowLeft' ? (index + pages.length - 1) % pages.length
+        : event.key === 'ArrowRight' ? (index + 1) % pages.length
+          : event.key === 'Home' ? 0 : event.key === 'End' ? pages.length - 1 : undefined
+      if (next === undefined || event.altKey || event.ctrlKey || event.metaKey) return
+      event.stopPropagation(); event.preventDefault()
+      select(pages[next])
+      event.currentTarget.ownerDocument.getElementById(group + pages[next])?.focus()
+    }
     const [editing, setEditing] = React.useState<EditorAction>()
     const create = React.useRef<HTMLButtonElement>(null)
     React.useLayoutEffect(() => { setEditing(undefined) }, [data.profileId])
@@ -131,32 +158,33 @@ export function createSettings(React: typeof import('react'), directory: Directo
       { id: 'delete', name: t('remove'), dialog: true, disabled: book.profiles.length < 2 },
     ]
     return h(React.Fragment, null,
-      h('div', { className: 'nexus-config-heading' },
+      h('div', { className: 'nexus-config-heading nexus-profile' },
         back && h('button', { type: 'button', className: 'nexus-action nexus-icon', onClick: back, 'aria-label': t('previous') },
           icon('dsw-icon-chevron-left-outline-regular', 16)),
-        h('h3', null, t('settings')),
-        h('button', { ref: create, type: 'button', className: 'nexus-action nexus-new', disabled: busy, 'aria-haspopup': 'dialog',
-          onClick: () => setEditing('create') }, icon('dsw-icon-plus-outline-regular', 14), t('create'))),
-      h('div', { className: 'nexus-profile' }, profileMark(React, data.models),
+        profileMark(React, data.models),
         h('div', { className: 'nexus-profile-title' }, h('div', { className: 'nexus-status' },
           h('span', { className: 'nexus-caption' }, t(store.id ? 'sessionProfile' : 'library')),
           active?.id === book.defaultId && h('span', { className: 'nexus-tag', 'data-tone': 'default' }, t('defaultProfileTag'))),
           h(Picker, { store, t, data, busy })),
+        h('button', { ref: create, type: 'button', className: 'nexus-action nexus-new', disabled: busy, 'aria-haspopup': 'dialog',
+          onClick: () => setEditing('create') }, icon('dsw-icon-plus-outline-regular', 14), t('create')),
         active && h(Menu, { label: t('manage'), busy, actions: true, items: actions, choose: action => {
           if (action === 'default') void store.load({ profile: { kind: 'default' } })
           else if (action === 'rename' || action === 'delete') setEditing(action)
-        } }, icon('dsw-icon-ellipsis-outline-regular', 16)),
-        h('div', { className: 'nexus-mode' }, h('span', { className: 'nexus-caption' }, t('preset')),
-          data.locked ? h('span', { className: 'nexus-locked' }, label(mode),
-            h('span', { className: 'nexus-tag', 'data-tone': 'locked' }, t('lockedTag'))) : h(Menu, { label: `${t('preset')} ${mode}`,
-            busy, items: modes, current: data.preset, choose: preset => void store.load({ preset }) }, label(mode)))),
+        } }, icon('dsw-icon-ellipsis-outline-regular', 16))),
       editing && h(ProfileDialog, { t, store, data, busy, active, action: editing, fallbackFocus: create, close: () => setEditing(undefined) }),
-      h('div', { key: data.profileId, className: 'nexus-catalog' }, children))
+      h('div', { role: 'tablist', className: 'nexus-settings-tabs', 'aria-label': t('settings') },
+        pages.map(key => h('button', { key, id: group + key, type: 'button', role: 'tab', className: 'nexus-action',
+          'aria-selected': page === key, 'aria-controls': group + key + '-panel', tabIndex: page === key ? 0 : -1,
+          onClick: () => select(key), onKeyDown: navigate }, t(key)))),
+      pages.map(key => h('div', { key: key + data.profileId, className: 'nexus-catalog', role: 'tabpanel',
+        id: group + key + '-panel', 'aria-labelledby': group + key, hidden: page !== key },
+      page !== key ? null : key === 'configDispatch' ? dispatch
+        : key === 'configBoard' ? h(BoardSettings, { store, t, data, busy }) : children)))
   }
 
   function Settings({ store, t, back, children }: Props & { back?: () => void }) {
     const { data, busy, pending, error } = useSettings(store)
-    const state = React.useSyncExternalStore(directory.store.subscribe, directory.store.getSnapshot)
     // A toolbar may keep the same store mounted across several dispatches.
     React.useEffect(() => {
       if (!store.id) return
@@ -192,9 +220,8 @@ export function createSettings(React: typeof import('react'), directory: Directo
         onClick: back }, icon('dsw-icon-chevron-left-outline-regular', 16)),
       issue && h('div', { className: 'nexus-model-error', role: 'alert' }, issue,
         h('button', { type: 'button', onClick: () => void store.refresh() }, t('retry'))),
-      ready ? h(Controls, { t, store, data, busy, back },
-        children,
-        h(Canvas, { store, directory, data, state, t, busy, pending, issue, reportFailure: setMessage }))
+      ready ? h(Controls, { t, store, data, busy, back,
+        dispatch: h(Dispatch, { t, store, data, busy, pending, issue, reportFailure: setMessage }) }, children)
         : !issue && h('span', { role: 'status' }, t(busy ? 'loading' : 'unavailable')))
   }
   return { Bar, Settings }

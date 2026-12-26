@@ -1,11 +1,24 @@
 import type { WorkerStatus } from './shared.ts'
+import { defaultBoard, isPhaseColor, isPhaseId } from './phases.ts'
 
 export const phases = ['research', 'execute', 'test'] as const
-export const testStreakLimit = 3
-export const testShareLimit = 0.4
-export type Phase = typeof phases[number]
+export const testStreakLimit = defaultBoard.streakLimit
+export const testShareLimit = defaultBoard.testShareLimit
+export type Phase = string
+export type CheckAttempt = 'first' | 'repeat' | 'changed' | 'retry' | 'stability'
+export interface ActivityTurn { turn: number; startedAt: number }
+export interface ActivityHint {
+  kind: 'repeat' | 'streak' | 'share'; agentId?: string; count: number; limit: number
+}
+/** Bounded resume state. Hashes identify a worktree and invocation without storing command arguments. */
+export interface ActivityCheck {
+  key: string; scope: string; agentId: string; startedAt: number
+  outcome: 'passed' | 'failed'; repeatCount: number; changed: boolean
+}
 export interface ActivityEvent {
   agentId: string
+  turn?: number
+  taskId?: string
   phase: Phase
   tool: string
   label: string
@@ -13,9 +26,11 @@ export interface ActivityEvent {
   end?: number
   outcome?: 'passed' | 'failed' | 'unknown'
   verification?: boolean
+  attempt?: CheckAttempt
+  repeatCount?: number
 }
 export interface ActivityFile {
-  path: string; kind: 'source' | 'test' | 'other'; created: boolean; agentId: string
+  path: string; kind: 'source' | 'test' | 'other'; created: boolean; agentId: string; taskId?: string
 }
 export interface ActivityWorker {
   id: string; name: string; label: string; status: WorkerStatus; startedAt: number; endedAt?: number
@@ -23,11 +38,17 @@ export interface ActivityWorker {
 export interface Telemetry {
   counts: Record<Phase, number>
   durations: Record<Phase, number>
+  phaseNames?: Record<Phase, string>
+  phaseColors?: Record<Phase, string>
   passed: number; failed: number; pending: number; warning: boolean
 }
 export interface Activity extends Telemetry {
   events: ActivityEvent[]; files: ActivityFile[]; workers: ActivityWorker[]
   coordinatorId?: string
+  startedAt?: number
+  turns?: ActivityTurn[]
+  hints?: ActivityHint[]
+  checks?: ActivityCheck[]
   /** Unix milliseconds through which durations include active calls. */
   sampledAt?: number
   truncated?: boolean
@@ -44,4 +65,108 @@ export function fileKind(path: string): ActivityFile['kind'] {
     || /(?:[a-zA-Z0-9](?:Tests?|Spec)|^Test[A-Z]\w*)\./.test(name)
     || /(?:^|\/)scripts?\/(?:validate|checks?)[._-]/i.test(normalized)) return 'test'
   return 'source'
+}
+
+/** Compress only the gaps in the union of all agents' calls, never an active interval. */
+export function compressTimeline(events: readonly { start: number; end?: number }[], now: number, idleGapMs: number) {
+  const ordered = [...events].sort((a, b) => a.start - b.start)
+  const start = ordered[0]?.start ?? now
+  let end = start, saved = 0
+  const gaps: { start: number; end: number }[] = []
+  const savedBefore: number[] = []
+  for (const event of ordered) {
+    if (idleGapMs > 0 && event.start - end > idleGapMs) {
+      gaps.push({ start: end, end: event.start })
+      savedBefore.push(saved)
+      saved += event.start - end - idleGapMs
+    }
+    end = Math.max(end, event.start, event.end ?? now)
+  }
+  const span = end - start - saved
+  function offset(time: number) {
+    if (time <= start) return 0
+    if (time >= end) return span
+    let lo = 0, hi = gaps.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (gaps[mid].end <= time) lo = mid + 1
+      else hi = mid
+    }
+    const gap = gaps[lo]
+    if (!gap) return time - start - saved
+    const elapsed = Math.min(time, gap.start) - start - savedBefore[lo]
+    return elapsed + Math.max(0, time - gap.start) * idleGapMs / (gap.end - gap.start)
+  }
+  return { start, end, span, gaps, offset }
+}
+
+export const activityLimits = { events: 384, files: 512, pathChars: 64 * 1024, workers: 64, checks: 128 } as const
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+function natural(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+function id(value: unknown): value is string {
+  return typeof value === 'string' && !!value && value.length <= 256
+}
+function plain(value: unknown, max = 160): value is string {
+  return typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
+}
+function validEvent(event: unknown): event is ActivityEvent {
+  return record(event) && id(event.agentId) && id(event.tool) && plain(event.label) && isPhaseId(event.phase)
+    && (event.taskId === undefined || id(event.taskId)) && (event.turn === undefined || natural(event.turn))
+    && natural(event.start) && (event.end === undefined || (natural(event.end) && event.end >= event.start))
+    && (event.outcome === undefined || ['passed', 'failed', 'unknown'].some(k => k === event.outcome))
+    && (event.verification === undefined || typeof event.verification === 'boolean')
+    && (event.attempt === undefined || ['first', 'repeat', 'retry', 'changed', 'stability'].some(k => k === event.attempt))
+    && (event.repeatCount === undefined || natural(event.repeatCount))
+}
+function validWorker(worker: unknown): worker is ActivityWorker {
+  return record(worker) && id(worker.id) && plain(worker.name) && plain(worker.label)
+    && natural(worker.startedAt) && (worker.endedAt === undefined || natural(worker.endedAt))
+    && ['running', 'completed', 'aborted', 'error', 'max-tokens', 'refusal'].some(k => k === worker.status)
+}
+function validFile(file: unknown): file is ActivityFile {
+  return record(file) && id(file.agentId) && (file.taskId === undefined || id(file.taskId))
+    && plain(file.path, 4096) && !!file.path && typeof file.created === 'boolean'
+    && (file.kind === 'source' || file.kind === 'test' || file.kind === 'other')
+}
+function validCheck(check: unknown): check is ActivityCheck {
+  const hash = (value: unknown) => typeof value === 'string' && /^[a-f\d]{64}$/.test(value)
+  return record(check) && hash(check.key) && hash(check.scope) && id(check.agentId)
+    && natural(check.startedAt) && natural(check.repeatCount) && typeof check.changed === 'boolean'
+    && (check.outcome === 'passed' || check.outcome === 'failed')
+}
+function validHint(hint: unknown): hint is ActivityHint {
+  return record(hint) && (hint.agentId === undefined || id(hint.agentId))
+    && (hint.kind === 'repeat' || hint.kind === 'streak' || hint.kind === 'share')
+    && typeof hint.count === 'number' && Number.isFinite(hint.count) && hint.count >= 0
+    && typeof hint.limit === 'number' && Number.isFinite(hint.limit) && hint.limit > 0
+}
+
+/** Shared admission boundary for persisted snapshots and live responses. */
+export function isActivity(value: unknown): value is Activity {
+  if (!record(value)) return false
+  const { counts, durations, phaseNames, phaseColors, events, workers, files, turns, hints, checks } = value
+  return record(counts) && record(durations) && phases.every(p => Object.hasOwn(counts, p))
+    && Object.keys(counts).length === Object.keys(durations).length
+    && Object.keys(counts).every(p => isPhaseId(p) && natural(counts[p]) && natural(durations[p]))
+    && (phaseNames === undefined || (record(phaseNames) && Object.entries(phaseNames).every(([p, name]) =>
+      Object.hasOwn(counts, p) && plain(name, 32) && !!name.trim())))
+    && (phaseColors === undefined || (record(phaseColors) && Object.entries(phaseColors).every(([p, color]) =>
+      Object.hasOwn(counts, p) && isPhaseColor(color))))
+    && typeof value.warning === 'boolean' && [value.passed, value.failed, value.pending].every(natural)
+    && (value.coordinatorId === undefined || id(value.coordinatorId))
+    && (value.startedAt === undefined || natural(value.startedAt)) && (value.sampledAt === undefined || natural(value.sampledAt))
+    && (value.truncated === undefined || typeof value.truncated === 'boolean')
+    && Array.isArray(events) && events.length <= activityLimits.events && events.every(e => validEvent(e) && Object.hasOwn(counts, e.phase))
+    && Array.isArray(workers) && workers.length <= activityLimits.workers && workers.every(validWorker)
+    && Array.isArray(files) && files.length <= activityLimits.files && files.every(validFile)
+    && files.reduce((sum, file) => sum + file.path.length, 0) <= activityLimits.pathChars
+    && (turns === undefined || (Array.isArray(turns) && turns.length <= activityLimits.events
+      && turns.every(row => record(row) && natural(row.turn) && natural(row.startedAt))))
+    && (checks === undefined || (Array.isArray(checks) && checks.length <= activityLimits.checks && checks.every(validCheck)))
+    && (hints === undefined || (Array.isArray(hints) && hints.length <= 3 && hints.every(validHint)))
 }

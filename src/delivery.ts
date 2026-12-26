@@ -1,9 +1,9 @@
 import { fileKind } from './activity.ts'
 import type { Activity, Telemetry } from './activity.ts'
 import type { PresetContext } from './host.ts'
-import { isCard, isContent, plainReply } from './card-data.ts'
-import { record } from './templates.ts'
-import type { ReplyCard, Section, Template } from './reply.ts'
+import { isCard, isContent, plainReply, workSnapshot } from './card-data.ts'
+import { isTemplate, record, supportsMoment } from './templates.ts'
+import type { CardNode, ReplyCard, Section, Template } from './reply.ts'
 
 const text = { type: 'string' }, line = { type: 'integer' }
 const rows = (properties: Record<string, unknown>, required: string[]) => ({ type: 'array',
@@ -30,7 +30,9 @@ export function replyInstructions(template: Template) {
 }
 
 function classify(value: unknown) {
-  if (!record(value) || typeof value.path !== 'string') throw new Error('Expected a file path')
+  if (!record(value) || typeof value.path !== 'string' || Object.keys(value).some(k => k !== 'path' && k !== 'line')) {
+    throw new Error('Expected a file path and optional line')
+  }
   const kind = fileKind(value.path)
   return { ...value, kind: kind === 'other' ? 'config' : kind }
 }
@@ -46,7 +48,8 @@ function block(section: Section, data: Record<string, unknown>) {
   return content
 }
 
-export function assembleCard(template: Template, input: unknown, activity: Activity): ReplyCard {
+export function assembleCard(template: Template, input: unknown, activity: Activity, work: Record<string, unknown> = {}): ReplyCard {
+  if (!isTemplate(template) || !supportsMoment(template, 'final')) throw new Error('Expected a delivery template')
   if (!record(input) || !Array.isArray(input.sections) || input.sections.length > template.sections.length
     || Object.keys(input).length !== 1 || JSON.stringify(input).length > 64_000) throw new Error('Expected sections for the active template')
   const blocks: ReplyCard['blocks'] = {}
@@ -55,15 +58,23 @@ export function assembleCard(template: Template, input: unknown, activity: Activ
     if (!s || s.kind === 'telemetry' || Object.hasOwn(blocks, s.id)) throw new Error('Unknown, duplicate or host-only section')
     blocks[s.id] = block(s, row)
   }
+  const { counts, durations, passed, failed, pending, warning, phaseNames, phaseColors } = activity
+  const data: Telemetry = { counts, durations, passed, failed, pending, warning, phaseNames, phaseColors }
   for (const s of template.sections) {
-    if (s.kind === 'telemetry') {
-      const { counts, durations, passed, failed, pending, warning } = activity
-      const data: Telemetry = { counts: { ...counts }, durations: { ...durations }, passed, failed, pending, warning }
-      blocks[s.id] = { kind: 'telemetry', data }
-    }
+    if (s.kind === 'telemetry') blocks[s.id] = { kind: 'telemetry', data }
     if (s.required && !Object.hasOwn(blocks, s.id)) throw new Error(`Missing required section: ${s.id}`)
   }
-  return { template, blocks }
+  const keys = new Set<string>()
+  function collect(nodes: CardNode[]) {
+    for (const node of nodes) {
+      if (node.bind) keys.add(node.bind)
+      if (node.when) keys.add(node.when.bind)
+      if (node.children) collect(node.children)
+    }
+  }
+  collect(template.ui)
+  const snapshot = workSnapshot({ agents: activity.workers, ...work, phases: data, files: activity.files }, keys)
+  return structuredClone({ template, blocks, ...(Object.keys(snapshot).length ? { work: snapshot } : {}) })
 }
 
 // The durable tool/result stores the exact rendered template and measured snapshot, not a library reference.

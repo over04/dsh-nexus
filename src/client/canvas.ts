@@ -9,7 +9,7 @@ import { createModal } from './modal.ts'
 
 type ReactApi = typeof import('react')
 type Common = { store: SessionSettings; data: Snapshot; t: Translate; busy: boolean }
-type CanvasProps = Common & { directory: Directory; state: DirectoryState; pending?: Change; issue?: string; reportFailure(text: string): void }
+type CanvasProps = Common & { mode?: ReactNode; directory: Directory; state: DirectoryState; pending?: Change; issue?: string; reportFailure(text: string): void }
 type Icon = (id: string, size: number, className?: string) => ReactNode
 
 // Stable provider accents shared by preset layers and model nodes.
@@ -62,7 +62,8 @@ export function createCanvas(React: ReactApi, resolve: (text: string | Record<st
     return h(React.Fragment, null,
       h('button', { type: 'button', className: 'nexus-action nexus-limit-trigger', disabled: busy, 'aria-haspopup': 'dialog',
         onClick: () => setValue(String(data.dispatchLimit ?? '')) }, t('sessionLimit'),
-        h('strong', null, data.dispatchLimit ?? t('unlimited')), icon('dsw-icon-chevron-down-outline-regular', 14)),
+        h('span', { className: 'nexus-limit-value' }, h('strong', null, data.dispatchLimit ?? t('unlimited')),
+          icon('dsw-icon-chevron-down-outline-regular', 14))),
       value !== undefined && h(Modal, {
         className: 'nexus-limit', title: t('sessionLimit'), onClose: close, closeLabel: t('close'), busy,
         footer: h(React.Fragment, null,
@@ -96,7 +97,7 @@ export function createCanvas(React: ReactApi, resolve: (text: string | Record<st
           h('dt', null, t('dispatchLeftLabel')), h('dd', null, left))))
   }
 
-  return function Canvas({ store, data, state, t, directory, busy, pending, reportFailure, issue }: CanvasProps) {
+  return function Canvas({ store, data, state, t, directory, busy, pending, reportFailure, issue, mode }: CanvasProps) {
     const [dialog, open] = React.useState<'add' | Route>()
     const addButton = React.useRef<HTMLButtonElement>(null)
     const target = targetFor(store, data, state, t, !!pending)
@@ -140,17 +141,17 @@ export function createCanvas(React: ReactApi, resolve: (text: string | Record<st
     const source = target.resets.find(r => r.selected)
     const native = source?.id === 'default' && data.defaultModel
     return h(React.Fragment, null,
-      h('div', { className: 'nexus-canvas-head' }, h('h4', null, t('canvas')),
-        h('div', { className: 'nexus-strategy', role: 'group', 'aria-label': t('models') },
-          target.resets.map(row => h('button', { key: row.id, type: 'button', className: 'nexus-action', disabled: busy,
-            'aria-haspopup': nodes.length ? 'dialog' : undefined,
-            'aria-pressed': row.selected, onClick: () => {
-              if (row.selected) return
-              if (nodes.length) { setFailure(undefined); setChosen(row.id) }
-              else void switchSource(row.id)
-            } }, row.label)),
-          h('button', { type: 'button', className: 'nexus-action', disabled: busy, 'aria-pressed': nodes.length > 0,
-            onClick: add, 'aria-haspopup': 'dialog' }, t('specify')))),
+      h('div', { className: 'nexus-canvas-head' }, h('h4', null, t('canvas')), mode),
+      h('div', { className: 'nexus-strategy', role: 'group', 'aria-label': t('models') },
+        target.resets.map(row => h('button', { key: row.id, type: 'button', className: 'nexus-action', disabled: busy,
+          'aria-haspopup': nodes.length ? 'dialog' : undefined,
+          'aria-pressed': row.selected, onClick: () => {
+            if (row.selected) return
+            if (nodes.length) { setFailure(undefined); setChosen(row.id) }
+            else void switchSource(row.id)
+          } }, row.label)),
+        h('button', { type: 'button', className: 'nexus-action', disabled: busy, 'aria-pressed': nodes.length > 0,
+          onClick: add, 'aria-haspopup': 'dialog' }, t('specify'))),
       reset && h(Modal, {
         title: t('modelSourceTitle'), closeLabel: t('close'), onClose: cancelSwitch, busy,
         footer: h(React.Fragment, null,

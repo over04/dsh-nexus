@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply } from '../lib/index.js'
+import { apply } from '../src/index.ts'
 import { limitFromInput } from '../src/client/canvas.ts'
 import { profileOptions } from '../src/client/settings.ts'
 import { modelCatalog } from '../src/client/catalog.ts'
 import { effortOptions, modelGroups, modelSummary, targetFor } from '../src/client/models.ts'
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
+import { defaultBoard } from '../src/phases.ts'
 import { initialChoice, maxScenarioLength, parseGlobalDefaults, settingFor } from '../src/shared.ts'
+import { templateFor } from '../src/templates.ts'
 
 const a = { provider: 'one', model: 'shared' }
 const b = { provider: 'two', model: 'shared' }
@@ -151,19 +153,32 @@ test('两个入口的共享模型动作：选中、切换档位、追加同名�
 
 async function setup({ saved, mounted = true, defaults = '' } = {}) {
   const rows = new Map(saved ? [['s', { preset: 'standard', revision: 0, ...saved }]] : [])
+  const tables = new Map([['sessions', rows]])
   const events = new Map()
+  const emit = (key, ...args) => Promise.all((events.get(key) ?? []).map(fn => fn(...args)))
+  const workers = new Map()
+  let sequence = 0
   const launches = []
   const host = { catalog: [a, b, c], mounted, resolve: async cfg => cfg, launches, rows, defaults }
   const agent = {
-    id: 's', session: { header: {} },
+    id: 's', status: 'running', session: { id: 's', header: {} },
     step: input => input,
     runtimeContext: { project: () => undefined },
     ctx: { tools: { restrict: () => () => {} }, systemPrompt: { context: () => assert.fail('模型变更不应注册上下文') } },
   }
+  async function activate(id, name) {
+    const register = () => () => {}
+    const child = { id, name, root: agent, status: 'running', session: { id, header: { parentSession: agent.id } },
+      ctx: { tools: { register, restrict: register, guard: register }, systemPrompt: { section: register, context: register } } }
+    const run = { id, parentSessionId: agent.id, runId: 'run-' + ++sequence, local: true }
+    workers.set(id, { child, run })
+    await emit('agent/created', { agent: child })
+    await emit('subagent/start', run)
+  }
   const service = { allowedRoutes: () => assert.fail('手选不得读取子代理授权'), defaultRoute: () => host.defaultModel }
   await apply({
-    effect: fn => fn(), on: (event, fn) => events.set(event, fn),
-    provide: (_, api) => { host.api = api },
+    effect: fn => fn(), on: (event, fn) => events.set(event, [...(events.get(event) ?? []), fn]),
+    provide: (key, api) => { if (key === 'nexusDispatch') host.api = api },
     get: key => {
       if (key === 'sessionController') return { resolveAgent: async id => {
         assert.equal(id, agent.id)
@@ -175,8 +190,8 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
         isModelInCatalog: async (provider, model) => host.catalog.some(r => r.provider === provider && r.model === model),
       }
     },
-    agents: { get: id => !host.cold && id === agent.id ? agent : undefined, turnBoundaryOf: () => ({ lastTurn: host.started ? 1 : 0 }) },
-    agentPresets: { list: async () => host.presets ?? base.presets, composedPreset: () => 'nexus' },
+    agents: { get: id => !host.cold && id === agent.id ? agent : workers.get(id)?.child, turnBoundaryOf: () => ({ lastTurn: host.started ? 1 : 0 }) },
+    agentPresets: { list: async () => host.presets ?? base.presets, composedPreset: ctx => ctx === agent.ctx ? 'nexus' : 'standard' },
     connection: { fetch: { register: spec => { host.fetch = spec.fetch } } },
     tools: { get: () => ({}) },
     sessionProjections: { register: async definition => {
@@ -184,11 +199,13 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
       return { stateOf: () => definition.init({}, 0) }
     } },
     subagents: {
-      rootOf: value => value, resolveMaxDepth: () => 2,
+      rootOf: value => value.root ?? value, namesOf: value => ({ self: value.name, parent: 'lead' }), resolveMaxDepth: () => 2,
       startActivation: async args => {
         const n = launches.push(args)
         await host.beforeStart?.(args)
-        return { childId: args.childId, name: 'worker-' + n }
+        const name = 'worker-' + n
+        await activate(args.childId, name)
+        return { childId: args.childId, name }
       },
     },
     storageDomain: { open: async () => ({
@@ -196,15 +213,24 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
         if (host.rejectDefaults) throw new Error('storage failed')
         host.defaults = value
       } },
-      table: () => ({ get: id => rows.get(id), entries: () => rows.entries(), put: async (id, v) => rows.set(id, v) }),
+      table(name) {
+        if (!tables.has(name)) tables.set(name, new Map())
+        const data = tables.get(name)
+        return { get: id => data.get(id), entries: () => data.entries(), put: async (id, value) => { data.set(id, value) } }
+      },
       close: async () => {},
     }) },
   })
   host.models = () => host.api.models(agent)
-  host.workerEvent = (event, stopReason) => events.get('subagent/' + event)({
-    id: launches.at(-1).childId, parentSessionId: agent.id, stopReason,
-  })
-  host.preStep = () => events.get('agent/pre-step')({ agent }, () => {})
+  host.workerEvent = async (event, stopReason) => {
+    const id = launches.at(-1).childId
+    if (event === 'start') return activate(id, 'worker-' + launches.length)
+    const { child, run } = workers.get(id)
+    workers.delete(id)
+    await emit('agent/disposed', { agent: child })
+    await emit('subagent/end', { ...run, stopReason })
+  }
+  host.preStep = () => emit('agent/pre-step', { agent }, () => {})
   host.start = job => host.api.start(agent, { description: 'task', prompt: 'task', ...job }, new AbortController().signal)
   host.request = change => host.fetch(new Request('http://local/?sessionId=s', change ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -224,6 +250,57 @@ async function applyOk(store, change) {
   assert.equal(error, undefined, JSON.stringify({ change, error }))
   return data
 }
+
+test('设置接口将看板与卡片绑定写入同一预设，会话覆盖不改变默认项', async t => {
+  const host = await setup()
+  const page = settingsFor(host, ''), session = settingsFor(host)
+  t.after(() => { page.dispose(); session.dispose() })
+  await applyOk(page)
+  const template = { ...templateFor('final'), id: 'review-result', name: '检查结果' }
+  await applyOk(page, { saveTemplate: template })
+  const board = { ...defaultBoard, repeatLimit: 7, repeatEnabled: false }
+  const templateBindings = { decision: 'decision', final: template.id, alert: 'round' }
+  const configured = await applyOk(page, { board, templateBindings })
+  assert.equal(configured.templateId, template.id)
+  assert.equal(host.rows.size, 0)
+  const inherited = await applyOk(session)
+  assert.deepEqual(inherited.board, board)
+  assert.deepEqual(inherited.templateBindings, templateBindings)
+  assert.equal(host.api.template('s').id, template.id)
+  await applyOk(session, { templateOverride: 'brief' })
+  assert.equal(host.api.template('s').id, 'brief')
+  assert.equal((await applyOk(page)).templateId, template.id)
+  await page.load({ deleteTemplate: template.id })
+  assert.equal(page.snapshot().error, 'in-use')
+  const reset = await applyOk(session, { templateBindings: {} })
+  assert.equal(reset.templateId, undefined)
+  assert.equal(reset.templateOverride, 'brief')
+  assert.deepEqual(reset.board, board)
+  await applyOk(page)
+  const removed = await applyOk(page, { deleteTemplate: template.id })
+  assert.deepEqual(removed.library.templates, [])
+})
+
+test('跨会话模板引用阻止插件页删除及切换卡片类型，解除覆盖后可删除', async t => {
+  const host = await setup()
+  const page = settingsFor(host, ''), session = settingsFor(host)
+  t.after(() => { page.dispose(); session.dispose() })
+  await applyOk(page)
+  const identity = { id: 'private-report', name: '会话报告' }
+  const template = { ...templateFor('final'), ...identity }
+  const before = await applyOk(page, { saveTemplate: template })
+  await applyOk(session)
+  await applyOk(session, { templateOverride: template.id })
+  for (const change of [{ deleteTemplate: template.id }, { saveTemplate: { ...templateFor('decision'), ...identity } }]) {
+    await page.load(change)
+    assert.equal(page.snapshot().error, 'in-use')
+    assert.deepEqual(page.snapshot().data.library, before.library)
+    assert.equal(host.api.template('s').id, template.id)
+  }
+  await applyOk(session, { templateOverride: null })
+  const removed = await applyOk(page, { deleteTemplate: template.id })
+  assert.deepEqual(removed.library.templates, [])
+})
 
 test('派发上限按成功新建计数，失败释放，并行请求不能重复使用最后一个名额', async () => {
   const host = await setup()
@@ -333,14 +410,14 @@ test('派发上限独立于 32 条结果账本，完成、续用或冷恢复不�
   await host.ok({ dispatchLimit: 33 })
   for (let i = 0; i < 33; i++) {
     await host.start()
-    host.workerEvent('end', 'completed')
+    await host.workerEvent('end', 'completed')
   }
   const ended = await host.ok()
   assert.equal(ended.activeWorkers, 0)
   assert.equal(ended.dispatchCount, 33)
   assert.equal(host.rows.get('s').workers.length, 32)
   await assert.rejects(host.start(), /dispatch limit/i)
-  host.workerEvent('start')
+  await host.workerEvent('start')
   const resumed = await host.ok()
   assert.equal(resumed.activeWorkers, 1)
   assert.equal(resumed.dispatchCount, 33)

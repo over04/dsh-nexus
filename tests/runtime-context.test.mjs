@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindContextWindow, contextWindows } from '../src/runtime-context.ts'
+import { bindContextWindow, contextWindows, hasPendingSettlement } from '../src/runtime-context.ts'
 
 const snapshot = { type: 'user/message', data: { source: { kind: 'runtime-context', form: 'snapshot' } } }
 const event = (type, compactionId = 'a', error) => ({ type, data: { compactionId, error } })
@@ -74,4 +74,19 @@ test('派发上限以提交的上下文去重，更改额度会刷新而普通�
   history.push(event('compaction/start'), event('compaction/summary'), event('compaction/end'))
   assert.deepEqual(target.project(edit), { sections: edit })
   restore()
+})
+
+test('完成通知尚未进入下一步或下一回合时保留处理机会，读取状态不消费通知', () => {
+  const ordinary = { source: { kind: 'user' } }
+  const notice = { source: { kind: 'subagent-settled', senderSessionId: 'a', stopReason: 'error' } }
+  const inbox = { nextStep: [ordinary], nextTurn: [] }
+  const agent = { inbox }
+  assert.equal(hasPendingSettlement(agent), false)
+  for (const queue of [inbox.nextStep, inbox.nextTurn]) {
+    queue.push(notice)
+    assert.equal(hasPendingSettlement(agent), true)
+    assert.equal(queue.pop(), notice)
+    assert.equal(hasPendingSettlement(agent), false)
+  }
+  assert.deepEqual(inbox.nextStep, [ordinary])
 })

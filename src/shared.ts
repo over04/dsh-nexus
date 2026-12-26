@@ -1,11 +1,12 @@
+import { isBoardConfig } from './phases.ts'
+import type { BoardConfig } from './phases.ts'
 import type { Template } from './reply.ts'
-import { builtins, getTemplate, isTemplate } from './templates.ts'
+import { builtins, cardMoments, getTemplate, isTemplate, record, supportsMoment } from './templates.ts'
+import type { CardMoment } from './templates.ts'
 
 export const path = '/api/nexus/dispatch'
 export const presetId = 'nexus'
 
-export type WorkerMode = 'readonly' | 'write'
-export type WorkerIsolation = 'shared' | 'worktree'
 export type WorkerStatus = 'running' | 'completed' | 'aborted' | 'error' | 'max-tokens' | 'refusal'
 
 export interface Route { provider: string; model: string }
@@ -17,11 +18,6 @@ export interface WorkerRecord {
   id: string
   name: string
   label: string
-  mode: WorkerMode
-  isolation: WorkerIsolation
-  cwd?: string
-  worktreeRoot?: string
-  branch?: string
   route?: Route
   reasoningEffort?: string
   status: WorkerStatus
@@ -48,8 +44,15 @@ export interface ModelChange {
   setting?: ModelSetting
 }
 
-export interface GlobalDefaults extends ModelPreference { preset: string; dispatchLimit?: number; templateId?: string }
-export type ConfigChange = ModelChange & { preset?: string; dispatchLimit?: number | null; templateId?: string }
+export type TemplateBindings = Partial<Record<CardMoment, string>>
+interface Presentation {
+  board?: BoardConfig
+  templateBindings?: TemplateBindings
+  /** The final binding is also used by the session reply picker. */
+  templateId?: string
+}
+export interface GlobalDefaults extends ModelPreference, Presentation { preset: string; dispatchLimit?: number }
+export type ConfigChange = ModelChange & Presentation & { preset?: string; dispatchLimit?: number | null }
 
 export function isDispatchValue(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -68,8 +71,36 @@ export function profileById(library: ProfileLibrary, id = library.defaultId) {
 }
 
 // Stored references must resolve exactly. The display fallback is not a valid write target.
-export function validTemplateId(id: unknown, custom?: Template[]) {
-  return id === undefined || (typeof id === 'string' && getTemplate(id, custom).id === id)
+export function validTemplateId(id: unknown, custom?: Template[], moment: CardMoment = 'final') {
+  if (id === undefined) return true
+  if (typeof id !== 'string') return false
+  const template = getTemplate(id, custom)
+  return template.id === id && supportsMoment(template, moment)
+}
+
+export function isTemplateBindings(value: unknown): value is TemplateBindings {
+  return record(value) && Object.entries(value).every(([key, id]) => cardMoments.some(moment => moment === key)
+    && typeof id === 'string' && id.length > 0 && id.length <= 1024)
+}
+
+export function validTemplateRefs(id: unknown, bindings: unknown, custom?: Template[]) {
+  return validTemplateId(id, custom) && (bindings === undefined || (isTemplateBindings(bindings)
+    && (id === undefined || bindings.final === id)
+    && cardMoments.every(moment => validTemplateId(bindings[moment], custom, moment))))
+}
+
+type TemplateRefs = Presentation & { templateOverride?: string }
+export function usesTemplate(config: TemplateRefs, id: string) {
+  return config.templateId === id || config.templateOverride === id || Object.values(config.templateBindings ?? {}).includes(id)
+}
+
+// Deleting or changing the kind of an in-use template must not break an existing session.
+export function templateConflict(config: TemplateRefs, change: { deleteTemplate?: string; saveTemplate?: Template }) {
+  if (change.deleteTemplate) return usesTemplate(config, change.deleteTemplate)
+  const template = change.saveTemplate
+  if (!template) return false
+  return ((config.templateId === template.id || config.templateOverride === template.id) && !supportsMoment(template, 'final'))
+    || cardMoments.some(moment => config.templateBindings?.[moment] === template.id && !supportsMoment(template, moment))
 }
 
 export function validTemplates(value: unknown): value is Template[] {
@@ -91,7 +122,6 @@ export interface Choice extends GlobalDefaults {
   /** Lifetime total, independent of the bounded worker ledger and profile revisions. */
   dispatchCount?: number
   workers?: WorkerRecord[]
-  workerModes?: Record<string, WorkerMode>
 }
 
 export interface Snapshot extends GlobalDefaults {
@@ -172,13 +202,34 @@ export function modelPreference(current: ModelPreference, change: ModelChange = 
 // A missing patch field keeps the cap; null explicitly restores unlimited dispatch.
 export function configOf(current: GlobalDefaults, change: ConfigChange = {}): GlobalDefaults {
   const limit = change.dispatchLimit === undefined ? current.dispatchLimit : change.dispatchLimit
-  const templateId = change.templateId ?? current.templateId
+  const board = change.board ?? current.board
+  // A bindings edit replaces the whole map, so removal of a moment survives a round trip.
+  const bindings = change.templateBindings ?? current.templateBindings
+  const templateId = change.templateId ?? bindings?.final ?? (change.templateBindings ? undefined : current.templateId)
+  const templateBindings = templateId ? { ...bindings, final: templateId } : bindings
   return { preset: change.preset ?? current.preset, ...modelPreference(current, change),
-    ...(limit == null ? {} : { dispatchLimit: limit }), ...(templateId ? { templateId } : {}) }
+    ...(limit == null ? {} : { dispatchLimit: limit }), ...(board ? { board } : {}),
+    ...(templateId ? { templateId } : {}),
+    ...(templateBindings && Object.keys(templateBindings).length ? { templateBindings } : {}) }
+}
+
+// Persisted JSON objects are unordered; the order of phases and nested card elements is significant.
+export function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameJson(item, b[i]))
+  if (!record(a) || !record(b)) return false
+  const keys = Object.keys(a).filter(key => a[key] !== undefined)
+  return keys.length === Object.keys(b).filter(key => b[key] !== undefined).length
+    && keys.every(key => Object.hasOwn(b, key) && sameJson(a[key], b[key]))
 }
 
 export function matchesConfig(expected: GlobalDefaults, after: GlobalDefaults) {
-  if (expected.dispatchLimit !== after.dispatchLimit || expected.templateId !== after.templateId) return false
+  if (expected.dispatchLimit !== after.dispatchLimit || !sameJson(expected.board, after.board)) return false
+  for (const moment of cardMoments) {
+    const a = expected.templateBindings?.[moment] ?? (moment === 'final' ? expected.templateId : undefined)
+    const b = after.templateBindings?.[moment] ?? (moment === 'final' ? after.templateId : undefined)
+    if (a !== b) return false
+  }
   const actual = modelPreference(after)
   const { models, modelSettings = [] } = modelPreference(expected)
   return after.preset === expected.preset && after.models.length === models.length && models.every((route, i) => sameRoute(route, after.models[i]))
@@ -220,9 +271,11 @@ export function parseGlobalDefaults(raw: string | null | undefined): GlobalDefau
     const effort = typeof obj.reasoningEffort === 'string' ? obj.reasoningEffort : undefined
     const modelSettings = Array.isArray(obj.modelSettings) ? obj.modelSettings.filter(isModelSetting)
       .filter((row, i, all) => all.findIndex(other => sameRoute(row, other)) === i) : []
-    return { preset, ...modelPreference({ models, modelSettings, reasoningEffort: effort, followParent: obj.followParent === true }),
+    return configOf({ preset, models, modelSettings, reasoningEffort: effort, followParent: obj.followParent === true,
+      ...(isBoardConfig(obj.board) ? { board: obj.board } : {}),
+      ...(isTemplateBindings(obj.templateBindings) ? { templateBindings: obj.templateBindings } : {}),
       ...(typeof obj.templateId === 'string' && obj.templateId ? { templateId: obj.templateId } : {}),
-      ...(isDispatchValue(obj.dispatchLimit) ? { dispatchLimit: obj.dispatchLimit } : {}) }
+      ...(isDispatchValue(obj.dispatchLimit) ? { dispatchLimit: obj.dispatchLimit } : {}) })
   } catch {
     return { preset: '', models: [] }
   }

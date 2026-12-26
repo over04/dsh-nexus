@@ -37,6 +37,14 @@ function needsCard(content: unknown[] = []) {
   return text.length > 160 || /^(?:对不起|抱歉|很抱歉|sorry\b|i apologi[sz]e\b)|\n\s*\S|[。！？.!?]\s+\S|[。！？]\S/i.test(text)
 }
 
+// The Host wakes an idle parent or steers an active one. Do not issue a correction or
+// publish a final result while its settlement message still awaits a model step.
+export function hasPendingSettlement(agent: Agent): boolean {
+  const inbox = agent.inbox
+  return !!inbox && (inbox.nextStep.some(m => m.source?.kind === 'subagent-settled')
+    || inbox.nextTurn.some(m => m.source?.kind === 'subagent-settled'))
+}
+
 export function correctReply(agent: Agent, windows: Admission) {
   if (windows.stateOf(agent.session).correction !== 'needed') return
   agent.inject({ role: 'user', id: randomUUID(), source: { kind: 'nexus-format', form: 'notice', summary: 'Nexus delivery format' },

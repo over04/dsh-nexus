@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { isBoardConfig } from './phases.ts'
+import type { BoardConfig } from './phases.ts'
 import type { Template } from './reply.ts'
 import {
-  configOf, contains, initialChoice, initialProfileId, matchesConfig, maxProfileName, maxScenarioLength,
-  parseGlobalDefaults, profileById, upsertTemplate, validTemplateId, validTemplates,
+  configOf, contains, initialChoice, initialProfileId, isTemplateBindings, matchesConfig, maxProfileName, maxScenarioLength,
+  parseGlobalDefaults, profileById, templateConflict, upsertTemplate, validTemplateId, validTemplateRefs, validTemplates,
 } from './shared.ts'
-import type { Choice, GlobalDefaults, Preset, Profile, ProfileLibrary } from './shared.ts'
+import type { Choice, GlobalDefaults, Preset, Profile, ProfileLibrary, TemplateBindings } from './shared.ts'
 import { builtins, isTemplate } from './templates.ts'
 
 export const id = z.string().min(1).max(1024)
@@ -16,16 +18,20 @@ export const setting = route.extend({ reasoningEffort: effort.optional(), scenar
 export const routes = z.array(route).refine(items => !items.some((item, i) => contains(items.slice(0, i), item)))
 const revision = z.int().nonnegative()
 export const dispatchValue = z.int().nonnegative()
+export const board = z.custom<BoardConfig>(isBoardConfig)
+export const templateBindings = z.custom<TemplateBindings>(isTemplateBindings)
 const profileName = z.string().trim().min(1).max(maxProfileName).regex(/^[^\u0000-\u001f\u007f]+$/)
 const profile = z.strictObject({
   id, name: profileName.or(z.literal('')), preset: id, models: routes, modelSettings: z.array(setting).optional(),
   dispatchLimit: dispatchValue.optional(), templateId: id.optional(),
+  board: board.optional(), templateBindings: templateBindings.optional(),
   followParent: z.boolean().optional(), reasoningEffort: id.max(64).optional(),
 })
 const library = z.strictObject({
   revision, defaultId: id, profiles: z.array(profile).min(1), templates: z.custom<Template[]>(validTemplates).optional(),
 }).refine(book => !!profileById(book) && new Set(book.profiles.map(p => p.id)).size === book.profiles.length
-  && book.profiles.every(p => validTemplateId(p.templateId, book.templates)))
+  && book.profiles.every(p => validTemplateRefs(p.templateId, p.templateBindings, book.templates)))
+export const storedSettings = z.union([library, profile.omit({ id: true, name: true })])
 const action = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('create'), name: profileName }),
   z.strictObject({ kind: z.literal('rename'), name: profileName }),
@@ -37,17 +43,21 @@ export const mutation = z.strictObject({
   sessionId: id.optional(), revision, libraryRevision: revision.optional(), profileId: id.optional(),
   profile: action.optional(), preset: id.optional(), models: routes.optional(), setting: setting.optional(),
   templateId: id.optional(), templateOverride: id.nullish(),
+  board: board.optional(), templateBindings: templateBindings.optional(),
   saveTemplate: z.custom<Template>(t => isTemplate(t) && !builtins.some(b => b.id === t.id)).optional(),
+  deleteTemplate: id.refine(value => !builtins.some(b => b.id === value)).optional(),
   dispatchLimit: dispatchValue.nullish(),
   followParent: z.boolean().optional(), reasoningEffort: effort.optional(),
 }).refine(v => {
+  const binds = v.templateId !== undefined || v.templateBindings !== undefined
   const patch = v.preset !== undefined || v.models !== undefined || v.reasoningEffort !== undefined
-    || v.setting !== undefined || v.dispatchLimit !== undefined || v.templateId !== undefined
-  return [patch, v.profile, v.saveTemplate, v.templateOverride !== undefined].filter(Boolean).length === 1
+    || v.setting !== undefined || v.dispatchLimit !== undefined || v.board !== undefined || binds
+  return [patch, v.profile, v.saveTemplate, v.deleteTemplate, v.templateOverride !== undefined].filter(Boolean).length === 1
+    && (v.templateBindings === undefined || v.templateId === undefined || v.templateBindings.final === v.templateId)
     && !(v.setting && v.reasoningEffort !== undefined)
     && (v.followParent === undefined || v.models?.length === 0)
     && (v.templateOverride === undefined || !!v.sessionId)
-    && (!(v.profile || v.saveTemplate || v.templateId) || v.libraryRevision !== undefined)
+    && (!(v.profile || v.saveTemplate || v.deleteTemplate || binds || v.board) || v.libraryRevision !== undefined)
 })
 export type Mutation = z.infer<typeof mutation>
 
@@ -64,7 +74,7 @@ export function readLibrary(raw: string | null, presets: Preset[]): ProfileLibra
 
 interface Update { library: ProfileLibrary; profileId: string; config: GlobalDefaults; templateOverride?: string }
 export function editProfile(book: ProfileLibrary, profileId: string, current: Choice, change: Mutation):
-  Update | 'duplicate' | 'last' | 'stale' | 'invalid' {
+  Update | 'duplicate' | 'last' | 'stale' | 'invalid' | 'in-use' {
   const active = profileById(book, profileId)
   const op = change.profile
   if (op?.kind === 'use') {
@@ -77,8 +87,11 @@ export function editProfile(book: ProfileLibrary, profileId: string, current: Ch
     if (!validTemplateId(change.templateOverride ?? undefined, book.templates)) return 'invalid'
     return { library: book, profileId, config, ...(change.templateOverride ? { templateOverride: change.templateOverride } : {}) }
   }
-  if (change.saveTemplate) {
-    const templates = upsertTemplate(change.saveTemplate, book.templates)
+  if (change.saveTemplate || change.deleteTemplate) {
+    if (change.deleteTemplate && !book.templates?.some(row => row.id === change.deleteTemplate)) return 'invalid'
+    if (templateConflict(current, change) || book.profiles.some(row => templateConflict(row, change))) return 'in-use'
+    const templates = change.saveTemplate ? upsertTemplate(change.saveTemplate, book.templates)
+      : book.templates?.filter(row => row.id !== change.deleteTemplate) ?? []
     if (!validTemplates(templates)) return 'duplicate'
     return { library: { ...book, revision: book.revision + 1, templates }, profileId, config, ...override }
   }
@@ -104,11 +117,12 @@ export function editProfile(book: ProfileLibrary, profileId: string, current: Ch
     } else if (op.kind === 'default') defaultId = profileId
     else profiles = profiles.map(p => p.id === profileId ? { ...p, name: op.name } : p)
   } else {
-    if (!validTemplateId(change.templateId, book.templates)) return 'invalid'
+    const binds = change.templateId !== undefined || change.templateBindings !== undefined
+    if (!validTemplateRefs(config.templateId, config.templateBindings, book.templates)) return 'invalid'
     // A live snapshot can outlast an edited or deleted profile. Keep independent edits
     // local until the user reapplies a profile or names the snapshot as a new one.
-    if (!active || ((current.profileId || change.templateId) && !matchesConfig(active, current))) {
-      if (change.templateId !== undefined) return 'stale'
+    if (!active || ((current.profileId || binds) && !matchesConfig(active, current))) {
+      if (binds) return 'stale'
       return { library: book, profileId, config, ...override }
     }
     const updated: Profile = { id: profileId, name: active.name,

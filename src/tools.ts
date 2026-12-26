@@ -2,8 +2,8 @@ import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { Agent, Dispatch } from './host'
-import { coordinatorTools, coreCoordinatorTools } from './policy'
+import type { Agent, Dispatch } from './host.ts'
+import { coordinatorTools, coreCoordinatorTools } from './policy.ts'
 
 export const name = 'nexus-tools'
 export const inject = ['tools', 'nexusDispatch']

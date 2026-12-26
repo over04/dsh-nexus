@@ -1,28 +1,40 @@
-import { phases } from '../activity.ts'
-import type { Activity } from '../activity.ts'
-import { isTelemetry } from '../card-data.ts'
-import { isDecision } from '../decision-types.ts'
+import { isActivity } from '../activity.ts'
+import type { BoardSession } from '../dashboard.ts'
+import { isDecision, isDecisionAnswer } from '../decision-types.ts'
 import type { Decision } from '../decision-types.ts'
+import { isBoardConfig } from '../phases.ts'
 import { path } from '../shared.ts'
-import { record } from '../templates.ts'
+import { isTaskBook } from '../tasks.ts'
+import { cardMoments, isTemplate, record, supportsMoment } from '../templates.ts'
 import type { Transport } from './store.ts'
 
-interface Update { revision: string; activity: Activity; decision?: Decision }
+interface Update extends Omit<BoardSession, 'id' | 'title'> {
+  revision: string; title?: string; decision?: Decision; sessions?: BoardSession[]
+}
 interface View { update?: Update; error?: boolean }
 const initial: View = {}
-const string = (v: unknown) => typeof v === 'string'
-function valid(value: unknown): value is Update {
-  if (!record(value) || !string(value.revision) || (value.decision !== undefined && !isDecision(value.decision))) return false
-  const data = value.activity
-  if (!record(data) || !isTelemetry(data)) return false
-  return Array.isArray(data.workers) && data.workers.every(w => record(w) && string(w.id) && string(w.name) && string(w.label)
-    && Number.isFinite(w.startedAt) && (w.endedAt === undefined || Number.isFinite(w.endedAt))
-    && ['running', 'completed', 'aborted', 'error', 'max-tokens', 'refusal'].some(s => s === w.status))
-    && Array.isArray(data.files) && data.files.every(f => record(f) && string(f.agentId) && string(f.path)
-      && typeof f.created === 'boolean' && (f.kind === 'source' || f.kind === 'test' || f.kind === 'other'))
-    && Array.isArray(data.events) && data.events.every(e => record(e) && phases.some(p => p === e.phase)
-      && string(e.agentId) && string(e.tool) && string(e.label) && Number.isFinite(e.start)
-      && (e.end === undefined || Number.isFinite(e.end)))
+
+function validData({ activity, tasks, config, templates, pendingDecision }: Record<string, unknown>, id: string) {
+  return isActivity(activity) && (activity.coordinatorId === undefined || activity.coordinatorId === id)
+    && (pendingDecision === undefined || typeof pendingDecision === 'boolean')
+    && (tasks === undefined || (isTaskBook(tasks) && tasks.sessionId === id))
+    && (config === undefined || isBoardConfig(config))
+    && (templates === undefined || (record(templates) && Object.entries(templates).every(([key, template]) => {
+      const moment = cardMoments.find(item => item === key)
+      return moment && isTemplate(template) && supportsMoment(template, moment)
+    })))
+}
+
+function valid(value: unknown, id: string, compare: boolean): value is Update {
+  if (!record(value) || typeof value.revision !== 'string' || !validData(value, id)
+    || (value.id !== undefined && value.id !== id)
+    || (value.title !== undefined && typeof value.title !== 'string')
+    || (value.decision !== undefined && !isDecision(value.decision))) return false
+  const { sessions } = value
+  return sessions === undefined || (compare && Array.isArray(sessions)
+    && sessions.every(s => record(s) && typeof s.id === 'string' && s.id && s.id !== id && typeof s.title === 'string'
+      && s.decision === undefined && (!record(s.templates) || s.templates.decision === undefined) && validData(s, s.id))
+    && new Set(sessions.map(s => s.id)).size === sessions.length)
 }
 
 // A single outstanding read per visible Session; the server releases it on change or heartbeat.
@@ -31,6 +43,7 @@ export function createLiveStore(send: Transport, supportsCards: () => boolean) {
   const url = (id: string) => path + '?view=live&sessionId=' + encodeURIComponent(id)
   function create(id: string) {
     let value = initial
+    let comparisons = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     let controller: AbortController | undefined
     const listeners = new Set<() => void>()
@@ -40,15 +53,16 @@ export function createLiveStore(send: Transport, supportsCards: () => boolean) {
       stop()
       controller = new AbortController()
       const { signal } = controller
+      const compare = comparisons > 0
       try {
-        const since = !force && value.update ? '&since=' + encodeURIComponent(value.update.revision) : ''
-        const response = await send(url(id) + since + (supportsCards() ? '&cards=1' : ''), {
+        const since = !force && !value.error && value.update ? '&since=' + encodeURIComponent(value.update.revision) : ''
+        const response = await send(url(id) + since + (supportsCards() ? '&cards=1' : '') + (compare ? '&compare=1' : ''), {
           method: 'GET', cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
         })
         if (!response.ok) throw new Error()
         if (response.status !== 204) {
           const update: unknown = await response.json()
-          if (!valid(update)) throw new Error()
+          if (!valid(update, id, compare)) throw new Error()
           if (!signal.aborted) set({ update })
         } else if (!signal.aborted && value.error) set({ update: value.update })
       } catch {
@@ -58,28 +72,42 @@ export function createLiveStore(send: Transport, supportsCards: () => boolean) {
     }
     return {
       snapshot: () => value, stop, refresh: () => void read(true),
-      subscribe(fn: () => void) {
+      subscribe(fn: () => void, compare: boolean) {
         listeners.add(fn)
-        if (listeners.size === 1) void read()
+        if (compare) comparisons++
+        // The dashboard projection can change while the current session revision stays identical.
+        if (listeners.size === 1 || (compare && comparisons === 1)) void read(true)
         return () => {
-          listeners.delete(fn)
+          if (!listeners.delete(fn) || active.get(id)?.stop !== stop) return
+          if (compare) comparisons--
           if (!listeners.size) { stop(); active.delete(id) }
+          else if (compare && !comparisons) {
+            if (value.update?.sessions) set({ ...value, update: { ...value.update, sessions: undefined } })
+            void read(true)
+          }
         }
       },
     }
   }
   return {
-    source(id: string) {
+    source(id: string, compare = false) {
       return {
         snapshot: () => active.get(id)?.snapshot() ?? initial,
+        decisionTarget(target: string) {
+          const current = active.get(id)?.snapshot()
+          if (!current?.update || current.error) return
+          if (target === id) return current.update.decision ? id : undefined
+          if (compare) return current.update.sessions?.find(s => s.id === target && s.pendingDecision)?.id
+        },
         subscribe(fn: () => void) {
           const source = active.get(id) ?? create(id)
           active.set(id, source)
-          return source.subscribe(fn)
+          return source.subscribe(() => fn(), compare)
         },
       }
     },
     async answer(id: string, input: unknown) {
+      if (!isDecisionAnswer(input) || active.get(id)?.snapshot().update?.decision?.id !== input.id) throw new Error('stale')
       const response = await send(url(id), { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(input), signal: AbortSignal.timeout(15_000) })
       active.get(id)?.refresh()

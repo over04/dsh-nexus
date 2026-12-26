@@ -1,12 +1,17 @@
-import { fileKind, testShareLimit, testStreakLimit } from './activity.ts'
-import type { Activity, ActivityEvent, ActivityFile, ActivityWorker } from './activity.ts'
+import { activityLimits, fileKind, isActivity } from './activity.ts'
+import type { Activity, ActivityCheck, ActivityEvent, ActivityFile, ActivityWorker } from './activity.ts'
 import type { Agent } from './host.ts'
+import { defaultBoard, isBoardConfig, matchPhase } from './phases.ts'
+import type { BoardConfig } from './phases.ts'
+import { activityHints, beginCall, changedFile, finishCheck } from './verification.ts'
+import type { OpenCall } from './verification.ts'
 
 interface Run {
   readonly agent?: Agent
   readonly name: string
   readonly token: symbol
   readonly arguments: unknown
+  readonly host?: { readonly id: string; readonly cwd: string }
 }
 
 export interface MonitorHost {
@@ -20,11 +25,8 @@ export interface MonitorHost {
   } | undefined
 }
 
-const maxEvents = 384
+const { events: maxEvents, files: maxFiles, pathChars: maxPathChars, workers: maxWorkers } = activityLimits
 const maxOpen = 128
-const maxFiles = 512
-const maxPathChars = 64 * 1024
-const maxWorkers = 64
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -37,6 +39,7 @@ function label(value: unknown): string {
 const researchTools = new Set([
   'read', 'read_image', 'glob', 'grep', 'file_search', 'skill', 'web_search', 'web_fetch', 'research',
   'advanced_search', 'platform_search', 'domain_search', 'multi_search', 'video_search', 'cache_search',
+  'free_search_test', 'user_terminal_read', 'user_terminal_list', 'ssh_list', 'find_inspiration',
   'scholar_citations', 'scholar_fulltext', 'weather', 'cordis_inspect', 'terminal_read', 'terminal_list',
 ])
 
@@ -87,55 +90,87 @@ function commandAction(input: unknown): Action | undefined {
   return parts.find(p => p?.phase === 'execute') ?? parts.find(Boolean)
 }
 
-function classify(run: Run): Action | undefined {
-  const args = record(run.arguments) ? run.arguments : {}
-  if (run.name === 'bash' || run.name === 'pwsh') return commandAction(args.command)
-  if (researchTools.has(run.name) || (run.name === 'str_replace_editor' && args.command === 'view')) {
-    return { phase: 'research', label: label(args.file_path ?? args.path) || run.name }
-  }
-  let path = ''
-  if (run.name === 'write' || run.name === 'edit') path = typeof args.file_path === 'string' ? args.file_path : ''
-  else if (run.name === 'str_replace_editor' && typeof args.command === 'string' && /^(?:create|str_replace|insert)$/.test(args.command)) path = typeof args.path === 'string' ? args.path : ''
-  else if (run.name === 'apply_patch' && typeof args.input === 'string') {
-    for (const header of args.input.matchAll(/^\*\*\* (?:Add File|Update File|Move to|Delete File):[ \t]*(.+)$/gm)) {
-      if (!path) path = label(header[1])
-      if (fileKind(header[1]) === 'test') return { phase: 'test', label: label(header[1]) }
+function classify(name: string, args: Record<string, unknown>, board: BoardConfig): Action | undefined {
+  const shell = name === 'bash' || name === 'pwsh'
+  const command = shell && typeof args.command === 'string' ? args.command.trim() : undefined
+  const path = args.file_path ?? args.path
+  const paths = typeof path === 'string' ? [path] : []
+  let inferred: Action | undefined
+  if (shell) inferred = commandAction(command)
+  else if (researchTools.has(name) || (name === 'str_replace_editor' && args.command === 'view')) {
+    inferred = { phase: 'research', label: label(path) || name }
+  } else if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'str_replace_editor') {
+    if (name === 'apply_patch' && typeof args.input === 'string') {
+      for (const header of args.input.matchAll(/^\*\*\* (?:Add File|Update File|Move to|Delete File):[ \t]*(.+)$/gm)) {
+        paths.push(header[1])
+        if (paths.length >= maxFiles) break
+      }
     }
-  } else return
-  return { phase: fileKind(path) === 'test' ? 'test' : 'execute', label: label(path) || run.name }
+    const testPath = paths.find(p => fileKind(p) === 'test')
+    inferred = { phase: testPath ? 'test' : 'execute', label: label(testPath ?? paths[0]) || name }
+  }
+  const phase = matchPhase(board, name, command, paths, inferred?.phase)
+  if (phase) return { label: name, ...inferred, phase }
 }
 
-interface OpenCall { event: ActivityEvent; masked?: boolean }
 type Outcome = NonNullable<ActivityEvent['outcome']>
-function newRound(turn = 0) {
+
+function totals(saved?: Record<string, number>): Record<string, number> {
+  return { research: 0, execute: 0, test: 0, ...saved }
+}
+
+// The recovery clock is not evidence of work. Only use timestamps committed before interruption.
+export function lastSample(saved?: Activity) {
+  if (!saved) return 0
+  let at = Math.max(saved.sampledAt ?? 0, saved.startedAt ?? 0)
+  for (const event of saved.events) at = Math.max(at, event.end ?? event.start)
+  for (const worker of saved.workers) at = Math.max(at, worker.endedAt ?? worker.startedAt)
+  for (const turn of saved.turns ?? []) at = Math.max(at, turn.startedAt)
+  return at
+}
+
+function newSession(saved?: Activity) {
+  const files = saved?.files ?? []
+  // The saved durations already include all elapsed time through sampledAt. Tokens
+  // and jobs do not survive restart, so never resume an old call against the new clock.
+  const until = lastSample(saved)
+  const cutoff = (start: number) => Math.max(start, until)
+  const events = (saved?.events ?? []).map(event => event.end === undefined
+    ? { ...event, outcome: 'unknown' as const, end: cutoff(event.start) } : { ...event })
+  const workers = (saved?.workers ?? []).map(worker => worker.status === 'running'
+    ? { ...worker, status: 'aborted' as const, endedAt: cutoff(worker.startedAt) } : { ...worker })
   return {
-    turn, startedAt: Date.now(), truncated: false, pathChars: 0,
-    events: [] as ActivityEvent[], files: new Map<string, ActivityFile>(),
+    startedAt: saved?.startedAt ?? events[0]?.start ?? Date.now(), truncated: !!saved?.truncated,
+    turns: (saved?.turns ?? []).map(turn => ({ ...turn })), events, workers,
+    files: new Map<string, ActivityFile>(files.map(file => [file.path, { ...file }])),
+    pathChars: files.reduce((sum, file) => sum + file.path.length, 0),
+    checks: new Map<string, ActivityCheck>((saved?.checks ?? []).map(check => [check.key, { ...check }])),
     open: new Map<symbol | string, OpenCall>(),
-    counts: { research: 0, execute: 0, test: 0 }, durations: { research: 0, execute: 0, test: 0 },
-    passed: 0, failed: 0, pending: 0,
+    counts: totals(saved?.counts), durations: totals(saved?.durations),
+    phaseNames: { ...saved?.phaseNames }, phaseColors: { ...saved?.phaseColors },
+    passed: saved?.passed ?? 0, failed: saved?.failed ?? 0, pending: saved?.pending ?? 0,
   }
 }
-type Round = ReturnType<typeof newRound>
+type Session = ReturnType<typeof newSession>
 
-function addFile(round: Round, agentId: string, path: unknown, created: boolean) {
+function addFile(session: Session, call: OpenCall, path: unknown, created: boolean) {
   if (typeof path !== 'string' || !path || /[\x00-\x1f\x7f]/.test(path)) return
-  const existing = round.files.get(path)
-  if (existing) {
-    existing.created ||= created
-    existing.agentId = agentId
-    return
+  const { agentId, taskId } = call.event
+  const kind = fileKind(path)
+  changedFile(session, call, path, kind)
+  const existing = session.files.get(path)
+  if (!existing) {
+    if (session.files.size >= maxFiles || path.length > 4096 || session.pathChars + path.length > maxPathChars) {
+      session.truncated = true
+      return
+    }
+    session.pathChars += path.length
   }
-  if (round.files.size >= maxFiles || path.length > 4096 || round.pathChars + path.length > maxPathChars) {
-    round.truncated = true
-    return
-  }
-  round.pathChars += path.length
-  round.files.set(path, { path, created, agentId, kind: fileKind(path) })
+  session.files.set(path, { path, created: created || !!existing?.created, agentId, kind, ...(taskId ? { taskId } : {}) })
 }
 
 // `changes` holds only committed effects, even for a move whose source removal failed.
-function patchOutcome(round: Round, agentId: string, value: unknown): Outcome {
+function patchOutcome(session: Session, call: OpenCall, value: unknown): Outcome {
   if (!record(value) || value.phase !== 'commit' || !Array.isArray(value.operations)) return 'unknown'
   let complete = !value.cancelled
   for (const op of value.operations) {
@@ -143,7 +178,7 @@ function patchOutcome(round: Round, agentId: string, value: unknown): Outcome {
     if (!record(op) || !(op.status === 'completed' || (op.status === 'failed' && op.kind === 'move')) || !Array.isArray(op.changes)) continue
     for (const change of op.changes) {
       if (!record(change) || change.before === change.after) continue
-      addFile(round, agentId, change.path, op.kind === 'add' && change.before === null && typeof change.after === 'string')
+      addFile(session, call, change.path, op.kind === 'add' && change.before === null && typeof change.after === 'string')
     }
   }
   return complete ? 'passed' : 'failed'
@@ -156,69 +191,80 @@ function exitOutcome(value: Record<string, unknown>, masked?: boolean): Outcome 
   return value.exitCode !== 0 ? 'failed' : masked ? 'unknown' : 'passed'
 }
 
-function toolOutcome(round: Round, call: OpenCall, run: Run, result: unknown): Outcome {
+function toolOutcome(session: Session, call: OpenCall, run: Run, result: unknown): Outcome {
   if (!record(result) || typeof result.isError !== 'boolean') return 'unknown'
   if (result.isError) return 'failed'
   const { value } = result
-  const { agentId, tool } = call.event
+  const { tool } = call.event
   if (tool === 'bash' || tool === 'pwsh') {
     return record(value) && value.kind === 'foreground' ? exitOutcome(value, call.masked) : 'unknown'
   }
-  if (tool === 'apply_patch') return patchOutcome(round, agentId, value)
+  if (tool === 'apply_patch') return patchOutcome(session, call, value)
   if ((tool === 'write' || tool === 'edit') && record(value) && value.before !== value.after) {
-    addFile(round, agentId, value.path, tool === 'write' && value.operation === 'create')
+    addFile(session, call, value.path, tool === 'write' && value.operation === 'create')
   }
   if (tool === 'str_replace_editor' && record(run.arguments) && run.arguments.command !== 'view') {
-    addFile(round, agentId, run.arguments.path, run.arguments.command === 'create')
+    addFile(session, call, run.arguments.path, run.arguments.command === 'create')
   }
   return 'passed'
 }
 
-function finish(round: Round, key: symbol | string, call: OpenCall, outcome: Outcome, end = Date.now()) {
-  round.open.delete(key)
+function finish(session: Session, key: symbol | string, call: OpenCall, outcome: Outcome, end = Date.now()) {
+  session.open.delete(key)
   const event = call.event
   event.end = Math.max(event.start, end)
   event.outcome = outcome
-  round.durations[event.phase] += event.end - event.start
+  session.durations[event.phase] += event.end - event.start
+  finishCheck(session, call)
   if (event.verification && outcome !== 'unknown') {
-    round[outcome]++
-    round.pending--
+    session[outcome]++
+    session.pending--
   }
 }
 
-function warning(round: Round): boolean {
-  const { research, execute, test } = round.counts
-  if (test > (research + execute + test) * testShareLimit) return true
-  const streaks = new Map<string, number>()
-  for (const { agentId, phase } of round.events) {
-    if (phase === 'test') streaks.set(agentId, (streaks.get(agentId) ?? 0) + 1)
-    else streaks.delete(agentId)
-  }
-  return [...streaks.values()].some(n => n >= testStreakLimit)
-}
-
-function project(coordinatorId: string, round: Round, workers: ActivityWorker[]): Activity {
+function project(coordinatorId: string, session: Session, workers: ActivityWorker[], board: BoardConfig): Activity {
   const sampledAt = Date.now()
-  const durations = { ...round.durations }
-  for (const { event } of round.open.values()) durations[event.phase] += Math.max(0, sampledAt - event.start)
-  const participants = new Set(round.events.map(event => event.agentId))
-  const current = workers.filter(w => w.status === 'running' || w.startedAt >= round.startedAt || participants.has(w.id))
+  const counts = { ...session.counts }, durations = { ...session.durations }
+  const phaseNames: Record<string, string> = {}, phaseColors: Record<string, string> = {}
+  for (const { id, name, color } of board.phases) {
+    phaseNames[id] = name
+    phaseColors[id] = color
+    counts[id] ??= 0
+    durations[id] ??= 0
+  }
+  // Historical calls retain their classification even if the user deletes the rule.
+  for (const phase of Object.keys(counts)) {
+    if (!counts[phase] || Object.hasOwn(phaseNames, phase)) continue
+    if (session.phaseNames[phase]) phaseNames[phase] = session.phaseNames[phase]
+    if (session.phaseColors[phase]) phaseColors[phase] = session.phaseColors[phase]
+  }
+  const unconfirmed = new Set<string>()
+  for (const { event, key } of session.open.values()) {
+    durations[event.phase] += Math.max(0, sampledAt - event.start)
+    if (key) unconfirmed.add(key)
+  }
+  const hints = activityHints(session, durations, board)
+  const roster = new Map(session.workers.map(worker => [worker.id, worker]))
+  for (const worker of workers) roster.set(worker.id, worker)
   return {
-    coordinatorId, sampledAt, counts: { ...round.counts }, durations, warning: warning(round),
-    passed: round.passed, failed: round.failed, pending: round.pending,
-    events: round.events.map(event => ({ ...event })),
-    files: Array.from(round.files.values(), file => ({ ...file })),
-    workers: current.slice(-maxWorkers).map(({ id, name, label: title, status, startedAt, endedAt }) => ({
+    coordinatorId, sampledAt, startedAt: session.startedAt, counts, durations, phaseNames, phaseColors,
+    hints, warning: hints.length > 0, passed: session.passed, failed: session.failed, pending: session.pending,
+    turns: session.turns.map(turn => ({ ...turn })), events: session.events.map(event => ({ ...event })),
+    files: Array.from(session.files.values(), file => ({ ...file })),
+    checks: [...session.checks.values()].filter(check => !unconfirmed.has(check.key)).map(check => ({ ...check })),
+    workers: [...roster.values()].slice(-maxWorkers).map(({ id, name, label: title, status, startedAt, endedAt }) => ({
       id, name: label(name), label: label(title), status, startedAt, ...(endedAt === undefined ? {} : { endedAt }),
     })),
-    ...(round.truncated || current.length > maxWorkers ? { truncated: true } : {}),
+    ...(session.truncated || roster.size > maxWorkers ? { truncated: true } : {}),
   }
 }
 
 export function createMonitor(
   ctx: MonitorHost, rootOf: (agent: Agent) => string | undefined, changed: (rootId: string) => void = () => {},
+  config?: (rootId: string) => BoardConfig | undefined, taskOf?: (agent: Agent) => string | undefined,
+  turnOf?: (agent: Agent) => number,
 ) {
-  const rounds = new Map<string, Round>()
+  const sessions = new Map<string, Session>()
   const owners = new Map<string, string>()
   const jobs = ctx.get?.('jobs')
 
@@ -228,47 +274,76 @@ export function createMonitor(
   function locate(agent: Agent) {
     try { return rootOf(agent) } catch { return undefined }
   }
+  function boardFor(id: string) {
+    try {
+      const selected = config?.(id)
+      return isBoardConfig(selected) ? selected : defaultBoard
+    } catch { return defaultBoard }
+  }
   function clear(id: string) {
-    if (!rounds.delete(id)) return
+    const session = sessions.get(id)
+    if (!session) return
+    if (session.open.size) {
+      for (const [token, call] of session.open) finish(session, token, call, 'unknown')
+      notify(id)
+    }
+    sessions.delete(id)
     for (const [owner, root] of owners) if (root === id) owners.delete(owner)
-    notify(id)
   }
 
   // An idle parent can start a new DSH turn on a child's notice, not a new user request.
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
     if (message.source.kind !== 'user' || locate(agent) !== agent.id) return
-    if ((rounds.get(agent.id)?.turn ?? 0) >= turn) return
-    rounds.set(agent.id, newRound(turn))
+    const session = sessions.get(agent.id) ?? newSession()
+    if ((session.turns.at(-1)?.turn ?? 0) >= turn) return
+    if (session.turns.length >= maxEvents) { session.turns.shift(); session.truncated = true }
+    session.turns.push({ turn, startedAt: Date.now() })
+    sessions.set(agent.id, session)
     notify(agent.id)
   })
 
   // PTC bindings and direct tools have distinct invocation tokens. No run_code source parsing.
   ctx.on('tools/execute', (run, next) => {
     const { agent, token } = run
-    if (!agent || typeof token !== 'symbol') return next()
-    const action = classify(run)
-    if (!action) return next()
+    if (!agent || typeof token !== 'symbol' || run.name === 'run_code') return next()
     const id = locate(agent)
     if (!id) return next()
-    const round = rounds.get(id) ?? newRound()
-    if (round.open.has(token)) return next()
-    if (round.open.size >= maxOpen) {
-      round.truncated = true
+    const board = boardFor(id)
+    const args = record(run.arguments) ? run.arguments : {}
+    const action = classify(run.name, args, board)
+    if (!action) return next()
+    const session = sessions.get(id) ?? newSession()
+    if (session.open.has(token)) return next()
+    if (session.open.size >= maxOpen) {
+      session.truncated = true
       return next()
     }
-    rounds.set(id, round)
+    sessions.set(id, session)
     owners.set(agent.id, id)
-    if (round.events.length >= maxEvents) {
+    if (session.events.length >= maxEvents) {
       // With maxOpen < maxEvents there is always a settled event to discard.
-      round.events.splice(round.events.findIndex(event => event.end !== undefined), 1)
-      round.truncated = true
+      session.events.splice(session.events.findIndex(event => event.end !== undefined), 1)
+      session.truncated = true
     }
     const { masked, ...details } = action
-    const event: ActivityEvent = { ...details, start: Date.now(), tool: run.name, agentId: agent.id }
-    round.events.push(event)
-    round.open.set(token, { event, masked })
-    round.counts[event.phase]++
-    if (event.verification) round.pending++
+    // The human input markers are distinct from the root turn that owns a worker activation.
+    const turn = turnOf?.(agent) ?? session.turns.at(-1)?.turn ?? 0
+    const event: ActivityEvent = { ...details, start: Date.now(), turn, tool: run.name, agentId: agent.id }
+    try {
+      const task = taskOf?.(agent)
+      if (task) event.taskId = task
+    } catch { /* No attribution is better than an ambiguous task. */ }
+    const phase = board.phases.find(row => row.id === event.phase)
+    if (phase) {
+      session.phaseNames[phase.id] = phase.name
+      session.phaseColors[phase.id] = phase.color
+    }
+    session.open.set(token, beginCall(session, event, masked, board, args, run.host?.id ?? '',
+      run.host?.cwd ?? agent.session?.header?.cwd ?? ''))
+    session.events.push(event)
+    session.counts[event.phase] = (session.counts[event.phase] ?? 0) + 1
+    session.durations[event.phase] ??= 0
+    if (event.verification) session.pending++
     notify(id)
     return next()
   })
@@ -277,12 +352,12 @@ export function createMonitor(
     if (!record(job) || typeof job.id !== 'string' || typeof job.owner !== 'string') return
     const root = owners.get(job.owner)
     if (!root) return
-    const round = rounds.get(root)
-    const call = round?.open.get(job.id)
-    if (!round || !call || call.event.agentId !== job.owner || call.event.tool !== job.kind) return
+    const session = sessions.get(root)
+    const call = session?.open.get(job.id)
+    if (!session || !call || call.event.agentId !== job.owner || call.event.tool !== job.kind) return
     if (job.status === 'running' || job.status === 'stopping') return
     const outcome = job.status === 'completed' ? exitOutcome(job, call.masked) : 'failed'
-    finish(round, job.id, call, outcome, typeof job.finishedAt === 'number' ? job.finishedAt : Date.now())
+    finish(session, job.id, call, outcome, typeof job.finishedAt === 'number' ? job.finishedAt : Date.now())
     notify(root)
   }
   // Both this subscription and the Cordis listeners belong to the plugin effect scope.
@@ -293,9 +368,9 @@ export function createMonitor(
   ctx.on('tools/result', (run, result) => {
     const id = run.agent && owners.get(run.agent.id)
     if (!id) return
-    const round = rounds.get(id)
-    const call = round?.open.get(run.token)
-    if (!round || !call || call.event.agentId !== run.agent?.id) return
+    const session = sessions.get(id)
+    const call = session?.open.get(run.token)
+    if (!session || !call || call.event.agentId !== run.agent?.id) return
     const value = record(result) && result.isError === false ? result.value : undefined
     if (jobs?.events && (run.name === 'bash' || run.name === 'pwsh') && record(value)
       && (value.kind === 'background' || value.kind === 'promoted') && typeof value.jobId === 'string') {
@@ -303,33 +378,37 @@ export function createMonitor(
       let job: unknown
       try { job = jobs.get(value.jobId, call.event.agentId) } catch { /* Unknown is not a pass. */ }
       if (record(job) && job.id === value.jobId && job.owner === call.event.agentId && job.kind === run.name) {
-        round.open.delete(run.token)
-        round.open.set(value.jobId, call)
+        session.open.delete(run.token)
+        session.open.set(value.jobId, call)
         settleJob(job)
         return
       }
     }
-    finish(round, run.token, call, toolOutcome(round, call, run, result))
+    finish(session, run.token, call, toolOutcome(session, call, run, result))
     notify(id)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    if (rounds.has(agent.id)) return clear(agent.id)
+    if (sessions.has(agent.id)) return clear(agent.id)
     const id = owners.get(agent.id)
     if (!id) return
     owners.delete(agent.id)
-    const round = rounds.get(id)
-    if (!round) return
-    for (const [key, call] of round.open) {
-      if (call.event.agentId === agent.id) finish(round, key, call, 'unknown')
+    const session = sessions.get(id)
+    if (!session) return
+    for (const [key, call] of session.open) {
+      if (call.event.agentId === agent.id) finish(session, key, call, 'unknown')
     }
     notify(id)
   })
 
   return {
     clear,
-    snapshot(rootId: string, workers: ActivityWorker[]): Activity {
-      return project(rootId, rounds.get(rootId) ?? newRound(), workers)
+    restore(rootId: string, saved: Activity) {
+      if (sessions.has(rootId) || !isActivity(saved) || (saved.coordinatorId && saved.coordinatorId !== rootId)) return
+      sessions.set(rootId, newSession(saved))
+    },
+    snapshot(rootId: string, workers: ActivityWorker[] = []): Activity {
+      return project(rootId, sessions.get(rootId) ?? newSession(), workers, boardFor(rootId))
     },
   }
 }

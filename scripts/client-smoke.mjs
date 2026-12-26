@@ -57,10 +57,13 @@ try {
   assert(!body.includes('nexus-badge') && body.includes('followParent'))
   assert(body.includes('dsw-icon-check-outline-regular') && body.includes('--dsw-alias-bg-layer-2'))
   for (const entry of ['nexus-board-trigger', 'sidebar.right.pane.tab', 'conversation.input.dock', 'conversation.chat.turnTail',
-    'nexus-template-manager', 'nexus-decision-reopen', 'nexus-reply-item']) assert(body.includes(entry), entry)
+    'nexus-settings-tabs', 'nexus-board-settings', 'nexus-phase-form', 'nexus-template-settings', 'nexus-template-manager',
+    'nxs-studio', 'nxs-palette', 'nxs-schema', 'templateBindings', 'nexus-card-node', 'nexus-decision-reopen', 'nexus-reply-item',
+    'nx-session', 'nx-task-name', 'nx-detail', 'compare=1', 'nexus-delivery-note']) assert(body.includes(entry), entry)
   assert.doesNotMatch(body, /nexus-models|nexus-popover|effortLow|\.selectModel\(|\.selectModelByUser\(|\.select\(/)
-  assert.doesNotMatch(body, /(?:createElement|h)\(\s*["'](?:select|option|optgroup|datalist)["']|\b(?:alert|confirm|prompt|showPicker)\s*\(/)
-  console.log(`DSH ${version}: Nexus ${row.rev} served; compact preset bar, bundle config, dispatch canvas and dialogs present`)
+  // Card forms and the inspector use native selects. The browser check targets the dispatch picker separately.
+  assert.doesNotMatch(body, /(?:createElement|h)\(\s*["'](?:optgroup|datalist)["']|\b(?:alert|confirm|prompt)\s*\(|\.showPicker\s*\(/)
+  console.log(`DSH ${version}: Nexus ${row.rev} served; three settings pages, task board, card studio and delivery surfaces present`)
 } finally {
   await ctx.fiber.dispose()
 }

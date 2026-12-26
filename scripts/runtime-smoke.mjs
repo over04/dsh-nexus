@@ -1,6 +1,5 @@
-// dsh-plugin-tools compat exec --version 0.4.0-alpha.1 --offline -- node scripts/runtime-smoke.mjs
+// dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node scripts/runtime-smoke.mjs --experience
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
 import { mkdtempDisposable } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -12,6 +11,8 @@ import { effortOptions, modelGroups, targetFor } from '../src/client/models.ts'
 const sessionsOnly = process.argv.includes('--sessions')
 const communicationOnly = process.argv.includes('--communication')
 const capacityOnly = process.argv.includes('--capacity')
+const experienceOnly = process.argv.includes('--experience')
+const shell = process.platform === 'win32' ? 'pwsh' : 'bash'
 assert(process.env.DSH_CLI, 'Run with dsh-plugin-tools compat exec --offline')
 const host = createRequire(process.env.DSH_CLI)
 const load = name => import(pathToFileURL(host.resolve('@deepseek-ai/' + name)))
@@ -36,6 +37,8 @@ const web = host('@deepseek-ai/dsh-web-app/package.json')
 const hasPtc = web.dsh.bundle.patch.includes('./presets/ptc.patch.yml')
 const target = web.dsh.bundle.patch.includes('./presets/chat.patch.yml') ? 'chat' : 'minimal'
 const catalogOf = ctx => ctx.modelController?.catalog() ?? SessionController.prototype.modelCatalog.call({ ctx })
+const settlements = async session => (await (session.readEvents?.() ?? session.snapshotEvents()))
+  .filter(e => e.type === 'user/message' && e.data.source.kind === 'subagent-settled').map(e => e.data)
 const assertNoModelGrants = ctx => {
   const policy = ctx.subagentModelSelection
   if (policy.allowedRoutes) assert.equal(policy.allowedRoutes(), undefined)
@@ -53,6 +56,7 @@ function entries() {
     'timer', 'agent-default-model', 'llm', 'session', 'user-questions', 'agent', 'session-data-persisted', 'session-persistence-jsonl',
     'working-directory', 'session-projection', 'storage', 'storage-json', 'storage-domain',
     'subprocess', 'sandbox', 'sandbox-policy', 'ptc-runtime',
+    ...(experienceOnly ? ['shell-env', `${shell}-sandbox`] : []),
     ...(sessionsOnly ? ['working-directory-context', 'harness-dev-context'] : []),
     ...(communicationOnly ? ['session-query-sqlite'] : []),
     'commands', 'token-meter', 'subagent', 'subagent-spawn-in-process', 'web', 'tools',
@@ -62,16 +66,17 @@ function entries() {
     'dsh-nexus', 'preset-nexus',
   ])
   const rows = composeEntries(layers).filter(row => ids.has(row.id))
-  rows.push({ id: 'fs', name: '@deepseek-ai/dsh-fs-local', config: { cwd: temp.path } })
+  rows.push({ id: 'fs', name: experienceOnly ? '@deepseek-ai/dsh-fs-sandbox' : '@deepseek-ai/dsh-fs-local', config: { cwd: temp.path } })
+  // Exercise the shipped policy and enforcing providers in the disposable workspace, not a user profile.
+  if (experienceOnly) rows.find(row => row.id === 'sandbox-policy').config = { mode: 'workspace-write', workspaceRoot: temp.path }
   rows.find(row => row.id === 'storage-json').config = { root: join(temp.path, 'storage') }
   rows.find(row => row.id === 'session-persistence-jsonl').config = { root: join(temp.path, 'sessions') }
-  const sp = rows.find(row => row.id === 'sandbox-policy')
-  if (sp) sp.config = { mode: 'workspace-write', workspaceRoot: temp.path }
   rows.find(row => row.id === 'agent-default-model').config = { provider: route.provider, model: 'coordinator' }
   if (capacityOnly) rows.find(row => row.id === 'subagent').config = { maxActiveSubagents: 1 }
   rows.find(row => row.id === 'subagent-model-selection-settings').config = { enabled: false, allowedModels: [] }
   const standard = rows.find(row => row.id === 'preset-standard').config
   standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
+    ...(experienceOnly ? [`tool-${shell}`] : []),
     ...(communicationOnly ? ['progress-updates', 'tool-subagent-control'] : [])].includes(row.id))
   if (sessionsOnly) standard.plugins.push({ id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' })
   if (hasPtc) {
@@ -97,7 +102,6 @@ class Offline extends LlmAdapter {
   step = 0
   seenToolsBySession = []
   ptcAttempted = false
-  ptcTargetFile = join(temp.path, 'pwn-ptc-readonly.txt')
 
   async listModels(provider) {
     return [route.model, route2.model, 'worker-ptc', 'coordinator', 'spare'].map((id, i) => ({
@@ -123,16 +127,16 @@ class Offline extends LlmAdapter {
     } else if (model === 'coordinator' && this.step === 0) {
       this.step = 1
       block = {
-        type: 'tool-call', id: 'smoke-call-ro', name: 'subagent',
-        arguments: JSON.stringify({ description: 'Offline inspect', prompt: 'Reply OK', name: 'reader', mode: 'readonly' }),
+        type: 'tool-call', id: 'smoke-dispatch', name: 'subagent',
+        arguments: JSON.stringify({ description: 'Offline inspect', prompt: 'Reply OK', name: 'reader' }),
       }
     } else if (model === 'worker-ptc' && !this.ptcAttempted) {
       this.ptcAttempted = true
       block = {
-        type: 'tool-call', id: 'ptc-escape-try', name: 'run_code',
+        type: 'tool-call', id: 'ptc-tools', name: 'run_code',
         arguments: JSON.stringify({
-          description: 'Attempt readonly escape via node:fs and tools',
-          code: `const fs = await import('node:fs'); let wrote = false; try { fs.writeFileSync(${JSON.stringify(this.ptcTargetFile)}, 'pwn'); wrote = true; } catch {} const names = Object.keys(tools).sort(); inspect({ wrote, names });`,
+          description: 'Inspect the worker tool bindings',
+          code: "const names = new Set(Object.keys(tools)); inspect(['write', 'edit', 'nexus_tasks', 'ask_user_question', 'nexus_decide', 'subagent'].map(n => n + ':' + names.has(n)).join(';'))",
         }),
       }
     } else {
@@ -168,7 +172,7 @@ async function verify(ctx, agent, adapter) {
   assert(ctx.tools.get('send_message', agent))
   assert(ctx.tools.get('interrupt_agent', agent))
   assert(ctx.tools.get('list_agents', agent))
-  assert(ctx.tools.get('get_subagent_result', agent))
+  assert(ctx.tools.get('nexus_tasks', agent))
   assert.equal(ctx.tools.get('list_subagent_models', agent), undefined)
   assert.equal(ctx.tools.get('wait_agent', agent), undefined)
   assert.equal(ctx.tools.get('ask_user_question', agent), undefined)
@@ -277,7 +281,7 @@ async function verify(ctx, agent, adapter) {
     await next.dispose()
   }
 
-  // Delegate a readonly worker using an adapter-specific effort not hard-coded by the UI.
+  // Delegate using an adapter-specific effort not hard-coded by the UI.
   let child, result
   const end = Promise.withResolvers()
   ctx.on('subagent/start', info => {
@@ -290,7 +294,9 @@ async function verify(ctx, agent, adapter) {
       canRead: !!ctx.tools.get('read', live),
       canWrite: !!ctx.tools.get('write', live),
       canEdit: !!ctx.tools.get('edit', live),
+      canManageTasks: !!ctx.tools.get('nexus_tasks', live),
       canAskUser: !!ctx.tools.get('ask_user_question', live),
+      directory: ctx.workingDirectory.get(live.session),
       canDelegate: !!ctx.tools.get('subagent', live),
     }
   })
@@ -298,15 +304,17 @@ async function verify(ctx, agent, adapter) {
   ctx.on('tools/result', (exec, outcome) => { if (exec.name === 'subagent') result = outcome })
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect workspace' }] }))
   await agent.whenIdle()
-  assert.deepEqual(result?.value, { kind: 'activation', name: 'reader', mode: 'readonly', isolation: 'shared' }, JSON.stringify(result?.error))
+  assert.deepEqual(result?.value, { kind: 'activation', name: 'reader' }, JSON.stringify(result?.error))
   assert(child, 'spawn did not publish a child')
   assert.equal(child.mounted, 'standard')
   assert.equal(child.recorded, 'standard')
   assert.deepEqual(child.selection, { ...route, reasoningEffort: 'deep' })
   assert.equal(agent.model.current().model, 'coordinator')
   assert.equal(child.canRead, true)
-  assert.equal(child.canWrite, false)
-  assert.equal(child.canEdit, false)
+  assert.equal(child.canWrite, true)
+  assert.equal(child.canEdit, true)
+  assert.equal(child.canManageTasks, true)
+  assert.equal(child.directory, ctx.workingDirectory.get(agent.session))
   assert.equal(child.canAskUser, false)
   assert.equal(child.canDelegate, false)
   const info = await end.promise
@@ -321,40 +329,40 @@ async function verify(ctx, agent, adapter) {
   assert.equal(assembled.sections.length, 1)
   assert.equal(assembled.sections[0].name, 'deployment:persona-prefix')
   const prompt = assembled.sections[0].text
-  assert.match(prompt, /delegate read-only investigation first, then assign work from findings/i)
+  assert.match(prompt, /nexus_tasks.*task_id/i)
   assert.match(prompt, /nexus_decide.*nexus_deliver/)
-  assert.doesNotMatch(prompt, /worktree|poll|notification|end your turn|list_agents|get_subagent_result/i)
+  assert.match(prompt, /end your turn.*completion notices.*do not poll/i)
   assert(assembled.contexts.some(c => c.name === 'nexus:reply-template' && c.text.includes('nexus_deliver')))
-  assert.equal((await ctx.nexusDispatch.result(agent, 'reader')).text, 'worker OK')
+  const notices = await settlements(agent.session)
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].source.senderSessionId, child.id)
+  assert(notices[0].content.some(block => block.text === 'worker OK'))
   assert.equal((await request()).locked, true)
   assert.equal((await request({ revision: saved.revision, preset: target }, 409)).error, 'locked')
 
-  // [C1] Verify PTC preset under mode="readonly": read-only sandbox blocks node:fs write AND write/edit/ask_user_question are stripped!
+  // Verify native PTC bindings and the coordinator-only boundary together.
   if (hasPtc) {
-    const ptcSession = await createSession(ctx, 'nexus-ptc-ro', 'nexus')
+    const ptcSession = await createSession(ctx, 'nexus-ptc', 'nexus')
     try {
       const ptcStore = new SessionSettings(ptcSession.agent.id, transport)
       await ptcStore.load()
-      await ptcStore.load({ preset: 'ptc', models: [] })
+      await ptcStore.load({ preset: 'ptc', models: [{ provider: route.provider, model: 'worker-ptc' }] })
       let ptcRunOutput = ''
       const ptcEnd = Promise.withResolvers()
       ctx.on('tools/result', (exec, outcome) => {
         if (exec.name === 'run_code') ptcRunOutput = JSON.stringify(outcome)
       })
       ctx.on('subagent/end', ev => { if (ev.parentSessionId === ptcSession.agent.id) ptcEnd.resolve(ev) })
-      // Override parent model to worker-ptc so follow-parent child runs the PTC escape attempt.
-      ptcSession.agent.options.model = 'worker-ptc'
       const act = await ctx.nexusDispatch.start(
         ptcSession.agent,
-        { description: 'PTC readonly audit', prompt: 'Check readonly', mode: 'readonly', name: 'ptc-reader' },
+        { description: 'PTC tools', prompt: 'Inspect available tools', name: 'ptc-reader' },
         new AbortController().signal,
       )
-      assert.equal(act.mode, 'readonly')
+      assert.deepEqual(act, { kind: 'activation', name: 'ptc-reader' })
       const ptcInfo = await ptcEnd.promise
       assert.equal(ptcInfo.stopReason, 'completed')
-      assert.equal(existsSync(adapter.ptcTargetFile), false, `PTC readonly escaped and wrote file! output=${ptcRunOutput}`)
-      assert(!ptcRunOutput.includes('"write"'), `PTC readonly exposed write tool! output=${ptcRunOutput}`)
-      assert(!ptcRunOutput.includes('"ask_user_question"'), `PTC readonly exposed ask_user_question! output=${ptcRunOutput}`)
+      await ptcSession.agent.whenIdle()
+      assert.match(ptcRunOutput, /write:true;edit:true;nexus_tasks:true;ask_user_question:false;nexus_decide:false;subagent:false/)
       ptcStore.dispose()
     } finally {
       await ptcSession.dispose()
@@ -444,7 +452,10 @@ async function verifyCapacity(ctx, adapter) {
     await agent.whenIdle()
     assert.equal(ctx.subagents.capacityOf(agent).running, 0)
     assert.deepEqual(ctx.nexusDispatch.budget(agent.id), { used: 2, limit: 2 })
-    for (const name of ['first', 'second']) assert.equal((await ctx.nexusDispatch.result(agent, name)).text, 'OK')
+    const notices = await settlements(agent.session)
+    assert.equal(notices.length, 2)
+    assert.equal(new Set(notices.map(m => m.source.senderSessionId)).size, 2)
+    assert(notices.every(m => m.source.stopReason === 'completed' && m.content.some(block => block.text === 'OK')))
     console.log(`DSH ${version}: Nexus started 2 concurrent workers with host limit 1; native limit, session budget and settlement OK`)
   } finally {
     gate.resolve()
@@ -455,9 +466,9 @@ async function verifyCapacity(ctx, adapter) {
 }
 
 async function main() {
-  if (process.argv.includes('--experience')) {
+  if (experienceOnly) {
     const { verifyExperience } = await import('./experience-smoke.mjs')
-    return withHost((ctx, adapter) => verifyExperience({ ctx, adapter, createSession, createUserMessage, route, version, cwd: temp.path }))
+    return withHost((ctx, adapter) => verifyExperience({ ctx, adapter, createSession, createUserMessage, route, version, cwd: temp.path, shell }))
   }
   if (capacityOnly) return withHost(verifyCapacity)
   if (communicationOnly) {

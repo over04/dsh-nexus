@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { cardFromMeta, isCard } from '../card-data.ts'
 import type { ReplyCard } from '../reply.ts'
 import { record } from '../templates.ts'
@@ -76,7 +77,7 @@ interface Pane {
 export interface SurfaceServices {
   sidebarRight: Pane
   sidebarRightTabs: { register(entry: { id: string; kind: string; title(): string }): () => void }
-  uiWorkspace: { openSession(address: { parentSessionId: string; childSessionId: string; mode: 'continuable' }): void }
+  uiWorkspace: { openSession(address: string | { parentSessionId: string; childSessionId: string; mode: 'continuable' }): void }
   uiConversation: { events: { register(def: typeof cardDefinition | typeof noteDefinition): () => void } }
 }
 interface Tail {
@@ -102,13 +103,23 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
   let sidebar: Pane | undefined, workspace: SurfaceServices['uiWorkspace'] | undefined
   let cards = false
   const feed = createLiveStore(settingsTransport(window), () => cards)
+  const prompts = new Map<string, HTMLDivElement>()
   ctx.effect(() => () => feed.dispose())
   ctx.on('connection/reset', () => feed.refresh())
   function Live({ sessionId, hostId, t, seat, Portal }: EntryProps & { seat: Seat }) {
-    const source = React.useMemo(() => feed.source(sessionId), [sessionId])
-    const { update, error } = React.useSyncExternalStore(source.subscribe, source.snapshot)
     const [modal, setModal] = React.useState(false)
-    const [notice, setNotice] = React.useState<'visitError' | 'fileError'>()
+    const compare = seat === 'panel' || modal
+    const source = React.useMemo(() => feed.source(sessionId, compare), [sessionId, compare])
+    const { update, error } = React.useSyncExternalStore(source.subscribe, source.snapshot)
+    const [notice, setNotice] = React.useState<'visitError' | 'fileError' | 'boardMainError'>()
+    const prompt = React.useRef<HTMLDivElement>(null)
+    const decisionId = update?.decision?.id
+    React.useLayoutEffect(() => {
+      const node = prompt.current
+      if (seat !== 'dock' || !decisionId || !node) return
+      prompts.set(sessionId, node)
+      return () => { if (prompts.get(sessionId) === node) prompts.delete(sessionId) }
+    }, [seat, sessionId, decisionId])
     React.useEffect(() => {
       if (!notice) return
       const timer = setTimeout(() => setNotice(undefined), 4000)
@@ -116,9 +127,16 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     }, [notice])
     if (!update) return seat === 'dock' ? null : error ? h('span', { role: 'alert', className: 'nexus-field-error' }, t('liveError'))
       : h('span', { className: 'nexus-model-loader', role: 'status', 'aria-label': t('loading') })
-    const { activity, decision } = update
+    const { activity, decision, tasks, config, templates, sessions } = update
+    function currentWorker(id: string) {
+      const live = source.snapshot()
+      const start = activity.workers.find(worker => worker.id === id)?.startedAt
+      if (!live.error && id !== sessionId) return live.update?.activity.workers.find(worker => worker.id === id && worker.startedAt === start)
+    }
     const props = {
-      activity, t,
+      activity, t, sessionId, title: update.title, tasks, config, templates, sessions, expanded: modal,
+      pendingDecision: !!decision,
+      expand: seat === 'panel' ? () => setModal(true) : undefined,
       open() {
         if (sidebar && window.matchMedia('(min-width: 900px)').matches) {
           try { if (sidebar.openTabIn(sessionId, boardKind)) return } catch { /* No adopted view. */ }
@@ -126,31 +144,51 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
         setModal(true)
       },
       async stop(id: string) {
+        if (currentWorker(id)?.status !== 'running') throw new Error('stale')
         const result = await ctx.remote.subagents.interruptByUser(id)
         if (!result.ok || !result.value.accepted) throw new Error('Not accepted')
       },
       visit(id: string) {
         try {
-          if (!workspace) throw new Error()
+          if (!workspace || !currentWorker(id)) throw new Error()
           workspace.openSession({ parentSessionId: sessionId, childSessionId: id, mode: 'continuable' })
           setModal(false)
         } catch { setNotice('visitError') }
       },
+      visitMain(target: string) {
+        try {
+          const id = source.decisionTarget(target)
+          if (!workspace || !id) throw new Error()
+          workspace.openSession(id)
+          setModal(false)
+          // Let the overview restore its trigger before focusing the same deferred prompt.
+          const node = id === sessionId && prompts.get(id)
+          if (node) node.ownerDocument.defaultView?.requestAnimationFrame(() => {
+            if (prompts.get(id) === node) node.querySelector<HTMLButtonElement>('.nexus-decision-reopen')?.focus()
+          })
+        } catch { setNotice('boardMainError') }
+      },
       openFile(file: string, line?: number) {
         try {
-          if (!sidebar) throw new Error()
+          if (!sidebar || !source.snapshot().update?.activity.files.some(item => item.path === file)) throw new Error()
           sidebar.openResource(fileAddress(sessionId, file, hostId), line ? { params: { line } } : undefined)
           setModal(false)
         } catch { setNotice('fileError') }
       },
     }
-    const content = () => h(React.Fragment, null, (error || notice) && h('div', { role: 'alert', className: 'nexus-field-error' },
-      t(notice ?? 'liveError')), h(Board, props))
-    if (seat === 'panel') return h('div', { className: 'nexus-board-pane' }, content())
+    function frame(body: ReactNode) {
+      const content = h(React.Fragment, null, (error || notice) && h('div', { role: 'alert', className: 'nexus-field-error' },
+        t(notice ?? 'liveError')), body)
+      if (!modal) return h('div', { className: 'nexus-board-pane' }, content)
+      return h(Portal, null, h(Modal, { wide: true, className: 'nexus-board-dialog', title: `${t('boardTitle')} · ${t('boardPanorama')}`,
+        closeLabel: t('close'), onClose: () => setModal(false) }, content))
+    }
+    if (seat === 'panel') return h(Board, { ...props, frame })
     return h(React.Fragment, null, seat === 'trigger' ? h(Trigger, props) : h(Anchor, props),
-      seat === 'dock' && decision && h(Decision, { t, decision, Portal, answer: input => feed.answer(sessionId, input) }),
-      modal && h(Portal, null, h(Modal, { wide: true, title: t('boardTitle'), closeLabel: t('close'),
-        onClose: () => setModal(false) }, content())))
+      seat === 'dock' && decision && h('div', { key: decision.id, ref: prompt, style: { display: 'contents' } },
+        h(Decision, { t, decision, Portal, template: decision.template ?? templates?.decision,
+          answer: input => feed.answer(sessionId, input) })),
+      modal && h(Board, { ...props, frame }))
   }
   function registerSeat(name: string, seat: Seat, key?: string) {
     return ctx.slots.register({ name, locale, id: key ? undefined : boardKey, key }, function Seat(props: SlotProps) {

@@ -1,5 +1,6 @@
-import { phases, testStreakLimit } from '../activity.ts'
-import type { Activity, ActivityEvent, ActivityFile, ActivityWorker, Telemetry } from '../activity.ts'
+import type { Activity, ActivityEvent, ActivityFile, Telemetry } from '../activity.ts'
+import type { BoardSession } from '../dashboard.ts'
+import type { TaskNode, TaskRun } from '../tasks.ts'
 
 export function duration(value: number) {
   const ms = Math.max(0, Math.floor(value))
@@ -11,6 +12,14 @@ export function duration(value: number) {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 }
 
+export function elapsed(value: number) {
+  const seconds = Math.floor(Math.max(0, value) / 1000)
+  if (!seconds && value > 0) return duration(value)
+  const parts = [Math.floor(seconds / 60) % 60, seconds % 60]
+  if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600))
+  return parts.map(n => String(n).padStart(2, '0')).join(':')
+}
+
 export function share(count: number, total: number) {
   if (!total) return '—'
   const percent = Math.round(1000 * count / total) / 10
@@ -20,64 +29,227 @@ export function share(count: number, total: number) {
 }
 
 export function eventCount({ counts }: Telemetry) {
-  return phases.reduce((total, phase) => total + counts[phase], 0)
+  return Object.values(counts).reduce((total, count) => total + count, 0)
 }
 
-export interface Lane {
-  id: string; coordinator: boolean; worker?: ActivityWorker; events: ActivityEvent[]; current?: ActivityEvent
-}
-
-// The coordinator appears in events but is not a stoppable worker.
-export function indexActivity({ workers, events, files, coordinatorId }: Activity) {
-  const byId = new Map<string, Lane>()
-  for (const worker of workers) byId.set(worker.id, { id: worker.id, coordinator: false, worker, events: [] })
-  const ordered = [...events].sort((a, b) => a.start - b.start)
-  const streaks = new Set<ActivityEvent>()
-  const live: ActivityEvent[] = []
-  for (const event of ordered) {
-    const id = event.agentId
-    let lane = byId.get(id)
-    if (!lane) { lane = { id, coordinator: id === coordinatorId, events: [] }; byId.set(id, lane) }
-    lane.events.push(event)
-    if (event.end === undefined) {
-      if (!lane.worker || lane.worker.status === 'running') lane.current = event
-      live.push(event)
+// Unfiltered totals also cover retained-away events. Never add the sampled part of an open call twice.
+export function telemetryAt(activity: Activity, events: ActivityEvent[], now: number): Telemetry {
+  const full = events === activity.events
+  const counts = full ? activity.counts : Object.fromEntries(Object.keys(activity.counts).map(id => [id, 0]))
+  const durations = full ? { ...activity.durations } : { ...counts }
+  let passed = 0, failed = 0, pending = 0
+  for (const event of events) {
+    const { phase, start, end } = event
+    if (full && (end !== undefined || activity.sampledAt === undefined)) continue
+    const from = full ? Math.max(start, activity.sampledAt ?? start) : start
+    durations[phase] = (durations[phase] ?? 0) + Math.max(0, (end ?? now) - from)
+    if (full) continue
+    counts[phase] = (counts[phase] ?? 0) + 1
+    if (event.verification) {
+      if (event.outcome === 'passed') passed++
+      else if (event.outcome === 'failed') failed++
+      else pending++
     }
-    if (event.phase === 'test' && lane.events.length >= testStreakLimit
-      && lane.events.slice(-testStreakLimit).every(item => item.phase === 'test')) streaks.add(event)
   }
-  const groups: Record<ActivityFile['kind'], ActivityFile[]> = { source: [], test: [], other: [] }
-  for (const file of files) groups[file.kind].push(file)
-  const lanes = [...byId.values()]
-  const active = lanes.filter(lane => lane.worker ? lane.worker.status === 'running' : lane.current)
-  return { byId, lanes, ordered, streaks, groups, live, active }
+  return { counts, durations, phaseNames: activity.phaseNames, phaseColors: activity.phaseColors,
+    passed: full ? activity.passed : passed, failed: full ? activity.failed : failed,
+    pending: full ? activity.pending : pending, warning: full && activity.warning }
 }
 
-export type BoardData = ReturnType<typeof indexActivity>
+export interface TaskVersion {
+  task: TaskNode; previous?: TaskNode; revision: number; at: number; actorId?: string
+}
+export interface TaskRound {
+  turn: number; versions: TaskVersion[]; events: ActivityEvent[]; runs: TaskRun[]
+  outsideRuns: ActivityEvent[]
+}
+export interface TaskRow {
+  task: TaskNode; owners: string[]; children: TaskRow[]; rounds: TaskRound[]
+  events: ActivityEvent[]; files: ActivityFile[]; done: number; total: number; progress: number
+}
+export interface BoardFilter { query: string; phase: string; status: string; agent?: string }
 
-// The host totals already include elapsed time up to the sample, even for open calls.
-export function durationsAt(activity: Activity, live: ActivityEvent[], now: number) {
-  const { durations, sampledAt } = activity
-  if (sampledAt === undefined || !live.length) return durations
-  const result = { ...durations }
-  for (const event of live) result[event.phase] += Math.max(0, now - Math.max(sampledAt, event.start))
-  return result
+export function finalTask(task: TaskNode) {
+  return task.status === 'completed' || task.status === 'merged' || task.status === 'cancelled'
 }
 
-export function timelineRange(lanes: Lane[], now: number) {
+export function reopened({ task, previous }: TaskVersion) {
+  return previous !== undefined && (finalTask(previous) || previous.status === 'blocked') && !finalTask(task) && task.status !== 'blocked'
+}
+
+function versionsByTask({ tasks: book }: BoardSession) {
+  const index = new Map<string, TaskVersion[]>()
+  for (const task of book?.tasks ?? []) index.set(task.id, [])
+  for (const entry of book?.history ?? []) {
+    for (const task of entry.changes) {
+      const versions = index.get(task.id)
+      versions?.push({ task, previous: versions.at(-1)?.task, at: entry.at, actorId: entry.actorId, revision: entry.revision })
+    }
+  }
+  return index
+}
+
+function taskAt(versions: TaskVersion[], time: number) {
+  for (let i = versions.length - 1; i >= 0; i--) if (versions[i].at <= time) return versions[i].task
+}
+
+// Shared owners can be active on several tasks. Only a unique assignment at the time of the event
+// is attributable without a host-supplied task id. Ambiguous work stays at session level.
+function eventTask(event: ActivityEvent, index: Map<string, TaskVersion[]>) {
+  if (event.taskId) return event.taskId
+  let match: string | undefined
+  for (const [id, versions] of index) {
+    const task = taskAt(versions, event.start)
+    if (!task) continue
+    const assigned = task.runs?.some(run => run.agentId === event.agentId && run.startedAt <= event.start
+      && (run.endedAt === undefined || run.endedAt > event.start))
+    if (!assigned && !(task.status === 'running' && task.owners.includes(event.agentId))) continue
+    if (match) return
+    match = id
+  }
+  return match
+}
+
+function groupRounds(versions: TaskVersion[], events: ActivityEvent[], owners: Set<string>, phase: string) {
+  const rounds = new Map<number, TaskRound>()
+  function get(turn: number) {
+    const round: TaskRound = rounds.get(turn) ?? { turn, versions: [], events: [], runs: [], outsideRuns: [] }
+    rounds.set(turn, round)
+    return round
+  }
+  // A later revision can settle an earlier run. Attribute it once, to its original turn.
+  const runs = new Map<string, TaskRun>()
+  for (const version of versions) {
+    const round = get(version.task.turn)
+    round.versions.push(version)
+    for (const run of version.task.runs ?? []) {
+      if (phase || !owners.has(run.agentId)) continue
+      const key = `${run.agentId}:${run.runId ?? ''}:${run.startedAt}`
+      const known = runs.get(key)
+      if (known) Object.assign(known, run)
+      else {
+        const copy = { ...run }
+        runs.set(key, copy)
+        round.runs.push(copy)
+      }
+    }
+  }
+  const windows = [...runs.values()]
+  for (const event of events) {
+    const round = get(event.turn ?? taskAt(versions, event.start)?.turn ?? versions[0].task.turn)
+    round.events.push(event)
+    // A coordinator wakeup can advance the event turn before a running worker settles.
+    if (!windows.some(run => run.agentId === event.agentId && run.startedAt <= event.start
+      && (run.endedAt === undefined || event.start <= run.endedAt))) round.outsideRuns.push(event)
+  }
+  return [...rounds.values()].sort((a, b) => a.turn - b.turn)
+}
+
+export function roundTime(round: TaskRound, now: number) {
+  const time = round.runs.reduce((sum, run) => sum + Math.max(0, (run.endedAt ?? now) - run.startedAt), 0)
+  return round.outsideRuns.reduce((sum, e) => sum + Math.max(0, (e.end ?? now) - e.start), time)
+}
+
+export function taskTime(row: TaskRow, now: number): number {
+  const own = row.rounds.reduce((sum, round) => sum + roundTime(round, now), 0)
+  return row.children.reduce((sum, child) => sum + taskTime(child, now), own)
+}
+
+function totals(rows: TaskRow[]) {
+  const done = rows.reduce((sum, row) => sum + row.done, 0)
+  const total = rows.reduce((sum, row) => sum + row.total, 0)
+  const progress = total ? Math.round(rows.reduce((sum, row) => sum + row.progress * row.total, 0) / total) : 0
+  return { done, total, progress }
+}
+
+export function projectSession(session: BoardSession, filter: BoardFilter, coordinator: string) {
+  const { activity, tasks: book } = session
+  const nodes = book?.tasks ?? []
+  const versionMap = versionsByTask(session)
+  const names = new Map(Object.entries(book?.agentNames ?? {}))
+  for (const worker of activity.workers) names.set(worker.id, worker.name)
+  names.set(activity.coordinatorId ?? session.id, coordinator)
+  const name = (id: string) => names.get(id) ?? id
+  const query = filter.query.trim().toLowerCase()
+  const bySession = session.title.toLowerCase().includes(query)
+  const byAgent = (id: string) => name(id).toLowerCase().includes(query)
+  const { phase, status, agent } = filter
+  const filtered = Boolean(query || phase || status || agent)
+  const byPhase = (e: ActivityEvent) => (!phase || e.phase === phase) && (!agent || e.agentId === agent)
+  const linked = new Map<string, ActivityEvent[]>()
+  const unassigned: ActivityEvent[] = []
+  for (const event of activity.events) {
+    if (!byPhase(event)) continue
+    const id = eventTask(event, versionMap)
+    if (id && versionMap.has(id)) {
+      const events = linked.get(id) ?? []
+      events.push(event)
+      linked.set(id, events)
+    } else if (!status && (bySession || byAgent(event.agentId))) unassigned.push(event)
+  }
+  const branches = new Map<string | undefined, TaskNode[]>()
+  for (const task of nodes) {
+    const children = branches.get(task.parentId) ?? []
+    children.push(task)
+    branches.set(task.parentId, children)
+  }
+  const visible = new Set<string>()
+  const members = new Set<string>(unassigned.map(e => e.agentId))
+  const matches = new Set<ActivityEvent>(unassigned)
+  function visit(task: TaskNode, parentMatch: boolean): TaskRow[] {
+    const versions = versionMap.get(task.id)!
+    const events = linked.get(task.id) ?? []
+    const ids = new Set(versions.flatMap(v => [...v.task.owners, ...(v.task.runs ?? []).map(r => r.agentId)]))
+    for (const event of events) ids.add(event.agentId)
+    const titleMatch = parentMatch || [task.title, task.note].some(text => text?.toLowerCase().includes(query))
+    const children = (branches.get(task.id) ?? []).flatMap(child => visit(child, titleMatch))
+    const stateMatch = !status || (status === 'unfinished' ? !finalTask(task) : task.status === status)
+    const ownMatch = stateMatch && (!phase || task.phase === phase || events.length > 0)
+      && (!agent || ids.has(agent)) && (titleMatch || [...ids].some(byAgent))
+    if (!children.length && !ownMatch) return []
+    const ownEvents = ownMatch ? events.filter(e => titleMatch || byAgent(e.agentId)) : []
+    if (ownMatch) visible.add(task.id)
+    for (const event of ownEvents) matches.add(event)
+    const owners = new Set(ownMatch ? [...ids].filter(id => (!agent || id === agent) && (titleMatch || byAgent(id))
+      && (!phase || task.phase === phase || ownEvents.some(event => event.agentId === id))) : [])
+    for (const id of owners) members.add(id)
+    for (const child of children) for (const id of child.owners) owners.add(id)
+    const done = Number(task.status === 'completed')
+    const total = Number(task.status !== 'cancelled' && task.status !== 'merged' && !branches.has(task.id))
+    const stats = children.length ? totals(children) : { done: done * total, total, progress: done ? 100 : task.progress ?? 0 }
+    const files = activity.files.filter(f => f.taskId === task.id && owners.has(f.agentId))
+    return [{ task, ...stats, owners: [...owners], children, rounds: groupRounds(versions, ownEvents, owners, phase),
+      events: [...ownEvents, ...children.flatMap(c => c.events)], files: [...files, ...children.flatMap(c => c.files)] }]
+  }
+  const rows = (branches.get(undefined) ?? []).flatMap(task => visit(task, bySession))
+  const events = filtered ? activity.events.filter(e => matches.has(e)) : activity.events
+  const workers = activity.workers.filter(w => !filtered || members.has(w.id)
+    || (!status && !phase && (!agent || agent === w.id) && (bySession || byAgent(w.id))))
+  const files = activity.files.filter(f => !filtered || (members.has(f.agentId) && (!f.taskId || visible.has(f.taskId))))
+  const current = events.filter(event => event.end === undefined).at(-1)
+  const active = workers.some(w => w.status === 'running') || !!current
+  const match = !filtered || rows.length > 0 || workers.length > 0 || events.length > 0
+  return { session, rows, events, current, workers, files, name, filtered, active, match, ...totals(rows) }
+}
+
+export type SessionView = ReturnType<typeof projectSession>
+
+// Use the current feed (never its comparison copy) for the session with actionable controls.
+export function boardSources(source: Omit<BoardSession, 'id' | 'title'> & { sessionId?: string; sessions?: BoardSession[] }, label: string) {
+  const { activity, tasks, config, templates, pendingDecision, sessions = [] } = source
+  const id = source.sessionId ?? tasks?.sessionId ?? activity.coordinatorId ?? ''
+  const title = sessions.find(session => session.id === id)?.title || label
+  const current: BoardSession = { id, title, activity, tasks, config, templates, pendingDecision }
+  return [current, ...sessions.filter(session => session.id !== id)]
+}
+
+export function sessionTime({ activity, tasks }: BoardSession, now: number) {
   let start = Infinity, end = -Infinity
-  for (const { worker, events } of lanes) {
-    if (worker) {
-      start = Math.min(start, worker.startedAt)
-      end = Math.max(end, worker.status === 'running' ? now : worker.endedAt ?? worker.startedAt)
-    }
-    for (const event of events) {
-      start = Math.min(start, event.start)
-      end = Math.max(end, event.end ?? now)
-    }
-  }
-  if (!Number.isFinite(start)) return
-  const span = Math.max(0, end - start)
-  const position = (time: number) => span ? Math.min(100, Math.max(0, 100 * (time - start) / span)) : 0
-  return { span, position }
+  function include(from: number, to: number) { start = Math.min(start, from); end = Math.max(end, to) }
+  if (activity.startedAt !== undefined) include(activity.startedAt, activity.startedAt)
+  for (const turn of activity.turns ?? []) include(turn.startedAt, turn.startedAt)
+  for (const e of activity.events) include(e.start, e.end ?? now)
+  for (const w of activity.workers) include(w.startedAt, w.status === 'running' ? now : w.endedAt ?? w.startedAt)
+  for (const node of tasks?.tasks ?? []) include(node.createdAt, node.updatedAt)
+  return Math.max(0, end - start)
 }

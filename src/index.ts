@@ -3,67 +3,29 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
   availablePresets, configOf, contains, initialChoice, initialProfileId, modelPreference, parseGlobalDefaults, path, profileById,
-  presetId, resolveRoute, sanitizeSummary, serializeGlobalDefaults, settingFor, uniqueRoutes,
-} from './shared'
-import type { Choice, GlobalDefaults, ProfileLibrary, Route, Snapshot, WorkerIsolation, WorkerMode, WorkerRecord, WorkerStatus } from './shared'
-import { dispatchValue, editProfile, effort, id, mutation, readLibrary, route, routes, setting } from './profiles'
-import type { Mutation } from './profiles'
-import type { Agent, Activation, Dispatch, Host, ToolRun } from './host'
-import { allowedCoordinatorTools, deniedWorkerTools } from './policy'
-import { bindRequestTools } from './request-tools'
-import { bindContextWindow, contextWindows, correctReply } from './runtime-context'
-import { createLiveFeed } from './live'
-import { createMonitor } from './monitor'
-import { getTemplate } from './templates'
-import { assembleCard } from './delivery'
-import { bindPeerMessages, bindWorkerPrompt } from './communication'
-import type { WorkerMandate } from './communication'
-import { startWorker } from './activation'
-import { cleanupEmptyWorkerWorktree, createWorkerWorktree, removeWorkerWorktree } from './worktree'
-import type { WorktreeInfo } from './worktree'
+  presetId, resolveRoute, sanitizeSummary, serializeGlobalDefaults, settingFor, templateConflict, uniqueRoutes,
+} from './shared.ts'
+import type { Choice, GlobalDefaults, ProfileLibrary, Route, Snapshot, WorkerRecord, WorkerStatus } from './shared.ts'
+import { dispatchValue, editProfile, id, mutation, readLibrary } from './profiles.ts'
+import type { Mutation } from './profiles.ts'
+import type { Agent, Activation, Dispatch, Host, SubagentEndEvent, SubagentRunEvent } from './host.ts'
+import { allowedCoordinatorTools, coordinatorOnlyTools } from './policy.ts'
+import { bindRequestTools } from './request-tools.ts'
+import { bindContextWindow, contextWindows, correctReply, hasPendingSettlement } from './runtime-context.ts'
+import { choice, maxResultLength, openStorage } from './storage.ts'
+import { createBoardHost, lastObservation } from './board-host.ts'
+import type { ActiveRun } from './board-host.ts'
+import { cardMoments, supportsMoment } from './templates.ts'
+import { bindPeerMessages, bindWorkerPrompt } from './communication.ts'
+import { startWorker } from './activation.ts'
+import { taskTool } from './task-tool.ts'
+import { validateDispatch } from './tasks.ts'
+import { bindTimelineIsolation } from './timeline.ts'
 
 export const name = 'dsh-nexus'
 export const inject = ['agents', 'agentPresets', 'tools', 'subagents', 'sessionProjections', 'storageDomain', 'connection']
 
-const maxResultLength = 8192
-const workerMode = z.enum(['readonly', 'write'])
-const workerIsolation = z.enum(['shared', 'worktree'])
-const workerStatus = z.enum(['running', 'completed', 'aborted', 'error', 'max-tokens', 'refusal'])
-const workerRecord = z.strictObject({
-  id,
-  name: id,
-  label: z.string().max(1024),
-  mode: workerMode,
-  isolation: workerIsolation,
-  cwd: id.optional(),
-  worktreeRoot: id.optional(),
-  branch: id.optional(),
-  route: route.optional(),
-  reasoningEffort: effort.optional(),
-  status: workerStatus,
-  superseded: z.boolean().optional(),
-  summary: z.string().max(maxResultLength).optional(),
-  truncated: z.boolean().optional(),
-  startedAt: z.number(),
-  endedAt: z.number().optional(),
-})
-const choice = z.strictObject({
-  profileId: id.optional(),
-  templateId: id.optional(),
-  templateOverride: id.optional(),
-  dispatchLimit: dispatchValue.optional(),
-  dispatchCount: dispatchValue.optional(),
-  preset: id,
-  models: routes,
-  modelSettings: z.array(setting).optional(),
-  followParent: z.boolean().optional(),
-  revision: z.int().nonnegative(),
-  reasoningEffort: id.max(64).optional(),
-  workers: z.array(workerRecord).optional(),
-  workerModes: z.record(id, workerMode).optional(),
-})
 const maxStoredWorkers = 32
-const maxStoredModes = 256
 
 interface CoordinatorBinding {
   desiredKey: string
@@ -74,11 +36,7 @@ interface CoordinatorBinding {
 
 interface WorkerBinding {
   rootId: string
-  mode: WorkerMode
-  deny: string[]
-  disposeMask?: () => void
-  disposeGuard(): void
-  disposeContext(): void
+  dispose(): void
 }
 
 function hasTool(tools: Host['tools'], toolName: string, agent: Agent): boolean {
@@ -101,75 +59,67 @@ function closingText(blocks?: readonly { readonly type: string; readonly text?: 
   return { summary: text.slice(0, maxResultLength).replace(/[\uD800-\uDBFF]$/, ''), truncated: true }
 }
 
-function trimWorkers(workers: WorkerRecord[], liveWorkers: ReadonlySet<string>): WorkerRecord[] {
+function trimWorkers(workers: WorkerRecord[]): WorkerRecord[] {
   if (workers.length <= maxStoredWorkers) return workers
-  const running = workers.filter(w => w.status === 'running' && liveWorkers.has(w.id))
-  const settled = workers.filter(w => !(w.status === 'running' && liveWorkers.has(w.id)))
+  // End events retire live ownership synchronously, but their durable settlement can still be queued.
+  const running = workers.filter(w => w.status === 'running')
+  const settled = workers.filter(w => w.status !== 'running')
   const keepSettled = Math.max(0, maxStoredWorkers - running.length)
   return [...(keepSettled ? settled.slice(-keepSettled) : []), ...running]
 }
 
-function recordWorkerMode(existing: Record<string, WorkerMode> | undefined, childId: string, mode: WorkerMode): Record<string, WorkerMode> {
-  const next: Record<string, WorkerMode> = { ...existing, [childId]: mode }
-  const keys = Object.keys(next)
-  if (keys.length > maxStoredModes) {
-    for (const oldKey of keys.slice(0, keys.length - maxStoredModes)) delete next[oldKey]
+// Unwind partial registrations too, including effects installed on a separate Agent context.
+function bindAll(...installers: (() => () => void)[]) {
+  const releases: (() => void)[] = []
+  function dispose() {
+    const release = releases.pop()
+    if (release) { try { release() } finally { dispose() } }
   }
-  return next
-}
-
-function isRunCodeEscalation(args: unknown): boolean {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return false
-  const perms = (args as Record<string, unknown>).sandbox_permissions
-  return typeof perms === 'string' && perms !== '' && perms !== 'use_default' && perms !== 'read-only'
+  try {
+    for (const install of installers) releases.push(install())
+    return dispose
+  } catch (error) {
+    dispose()
+    throw error
+  }
 }
 
 const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
 
 export async function apply(ctx: Host) {
   const windows = await ctx.sessionProjections.register(contextWindows)
-  const data = await ctx.storageDomain.open({
-    name: 'dsh_nexus', version: 1, global: { schema: z.string(), initial: '' },
-    tables: { sessions: { valueSchema: choice } },
-  })
+  const data = await openStorage(ctx.storageDomain)
   const saved = data.table('sessions')
 
   // Older Nexus settings could associate a single effort with no route or multiple routes.
   const storedDefaults = data.global.get()
-  if (storedDefaults?.startsWith('{') && !storedDefaults.includes('"profiles":') && storedDefaults.includes('"reasoningEffort"')) {
+  if (storedDefaults?.startsWith('{') && storedDefaults.includes('"reasoningEffort"') && !Object.hasOwn(JSON.parse(storedDefaults), 'profiles')) {
     const defaults = parseGlobalDefaults(storedDefaults)
     const normalized = serializeGlobalDefaults(defaults)
     if (defaults.preset && !defaults.reasoningEffort && normalized !== storedDefaults) await data.global.set(normalized)
   }
 
-  // Durable childId -> mandate index hydrated from persisted session ledgers so cold resumes keep boundaries.
-  const childMandates = new Map<string, WorkerMandate>()
-  // Live worker ids in this process prevent stale persisted "running" rows from deadlocking after a restart.
-  const liveWorkers = new Set<string>()
-  // Tracks the active shared-write holder per parent session from pre-activation through settlement.
-  const sharedWriteHolders = new Map<string, { id: string; name: string }>()
-  // Tracks childIds whose startActivation is still in flight so settledChildren only buffers real early-end races.
-  const startingChildren = new Set<string>()
-  const settledChildren = new Map<string, ClosingText & { status: WorkerStatus; endedAt: number }>()
-  // Live worktree metadata for auto-reclaiming empty aborted/errored worktrees.
-  const worktreeInfos = new Map<string, WorktreeInfo>()
+  // DSH reuses a child Session on continuation but assigns a fresh runId to each residency.
+  const liveWorkers = new Map<string, ActiveRun>()
+  type Settlement = ClosingText & { status: WorkerStatus; endedAt: number; superseded?: boolean }
+  interface Launch {
+    parent: Agent; label: string; taskId?: string; startedAt: number; route?: Route; reasoningEffort?: string
+    runId?: string; settlement?: Settlement; committed?: Promise<void>
+  }
+  const startingChildren = new Map<string, Launch>()
+  function workerCount(parentId: string) {
+    let count = 0
+    for (const run of liveWorkers.values()) if (run.parentSessionId === parentId) count++
+    return count
+  }
+  const awaitingResults = (agent: Agent) => workerCount(agent.id) > 0 || hasPendingSettlement(agent)
 
-  // Hydrate mandates AND recover any stale persisted "running" rows from a prior crashed/restarted host.
+  // No activation survives a Host restart.
   if (typeof saved.entries === 'function') {
-    const recoveredAt = Date.now()
     for (const [parentId, record] of saved.entries()) {
-      for (const [cid, mode] of Object.entries(record.workerModes ?? {})) {
-        childMandates.set(cid, { parentId, mode, isolation: 'shared' })
-      }
+      const cutoff = lastObservation(data, parentId)
       let dirty = false
       const updatedWorkers = record.workers?.map((worker) => {
-        childMandates.set(worker.id, {
-          parentId,
-          mode: worker.mode,
-          isolation: worker.isolation,
-          ...(worker.cwd ? { cwd: worker.cwd } : {}),
-          ...(worker.branch ? { branch: worker.branch } : {}),
-        })
         if (worker.status === 'running') {
           dirty = true
           const { truncated: _truncated, ...rest } = worker
@@ -177,7 +127,7 @@ export async function apply(ctx: Host) {
             ...rest,
             status: 'aborted' as const,
             superseded: true,
-            endedAt: worker.endedAt ?? recoveredAt,
+            endedAt: Math.max(worker.startedAt, worker.endedAt ?? cutoff),
             summary: 'Interrupted by host restart',
           }
         }
@@ -192,7 +142,7 @@ export async function apply(ctx: Host) {
     }
   }
 
-  // Serialize initial binding, writes, ledger updates, write-lock reservation, and the first model step per session.
+  // Serialize initial binding, writes, ledger updates, and the first model step per session.
   const preferenceWrites = Symbol('Nexus preferences')
   const locks = new Map<string | symbol, Promise<void>>()
   function serial<T>(key: string | symbol, run: () => Promise<T>): Promise<T> {
@@ -202,30 +152,19 @@ export async function apply(ctx: Host) {
     void done.then(() => { if (locks.get(key) === done) locks.delete(key) })
     return result
   }
-  ctx.effect(() => async () => { await Promise.all(locks.values()); await data.close() })
-
-  const isNexus = (agent: Agent) => ctx.agentPresets.composedPreset(agent.ctx) === presetId && ctx.subagents.rootOf(agent) === agent
+  function isNexus(agent: Agent) {
+    const { id, header } = agent.session
+    return ctx.agents.get(agent.id) === agent && (id === undefined || id === agent.id)
+      && header?.origin !== 'subagent' && header?.origin !== 'side'
+      && ctx.agentPresets.composedPreset(agent.ctx) === presetId && ctx.subagents.rootOf(agent) === agent
+  }
   function coordinator(id: string) {
     const agent = ctx.agents.get(id)
     return agent && isNexus(agent) ? agent : undefined
   }
-  function templateFor(id: string) {
-    const row = saved.get(id)
-    const book = readLibrary(data.global.get(), [])
-    const active = row ?? profileById(book)
-    return getTemplate(row?.templateOverride ?? active?.templateId, book.templates)
-  }
-  function activityFor(id: string) {
-    const workers = (saved.get(id)?.workers ?? []).map(({ id, name, label, status, startedAt, endedAt }) =>
-      ({ id, name, label, status, startedAt, endedAt }))
-    return monitor.snapshot(id, workers)
-  }
-  const live = createLiveFeed(coordinator, activityFor)
-  const monitor = createMonitor(ctx, agent => {
-    const rootId = childMandates.get(agent.id)?.parentId ?? ctx.subagents.rootOf(agent).id
-    return coordinator(rootId)?.id
-  }, live.changed)
-  ctx.effect(() => () => live.dispose())
+  const dashboard = createBoardHost(ctx, data, serial, coordinator, liveWorkers)
+  const { live, template: templateFor } = dashboard
+  await dashboard.recover()
 
   const locked = (agent: Agent) => {
     const turn = ctx.agents.turnBoundaryOf(agent.session)
@@ -274,23 +213,13 @@ export async function apply(ctx: Host) {
     return allowedCoordinatorTools(effectiveModels(agent).length > 1)
   }
 
-  function activeSharedWriteFor(parentId: string, excludeWorkerId?: string): { id: string; name: string } | undefined {
-    const holder = sharedWriteHolders.get(parentId)
-    if (holder && holder.id !== excludeWorkerId) return holder
-    const existing = saved.get(parentId)
-    const running = (existing?.workers ?? []).find(
-      w => w.id !== excludeWorkerId && w.status === 'running' && liveWorkers.has(w.id) && w.mode === 'write' && w.isolation === 'shared',
-    )
-    return running ? { id: running.id, name: running.name } : undefined
-  }
-
   function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot {
     return {
       ...configOf(current), profileId: current.profileId ?? initialProfileId, library: book,
       ...(current.templateOverride ? { templateOverride: current.templateOverride } : {}),
       ...(agent ? { dispatchCount: current.dispatchCount ?? 0 } : {}),
       defaultModel: defaultModel(), revision: current.revision, presets, locked: !!agent && locked(agent),
-      activeWorkers: (current.workers ?? []).filter(w => w.status === 'running' && liveWorkers.has(w.id)).length,
+      activeWorkers: agent ? workerCount(agent.id) : 0,
     }
   }
 
@@ -303,7 +232,8 @@ export async function apply(ctx: Host) {
 
   async function bind(agent: Agent, options: Snapshot['presets']): Promise<Choice> {
     const existing = saved.get(agent.id)
-    const book = existing ? undefined : readLibrary(data.global.get(), options)
+    const raw = data.global.get()
+    const book = existing ? undefined : readLibrary(raw, options)
     const preference = existing ?? profileById(book!)!
     const settings = modelPreference(preference)
     const supported = await Promise.all(settings.models.map(route => {
@@ -315,14 +245,21 @@ export async function apply(ctx: Host) {
     const current = existing ?? { ...initialChoice(preference, options, available ?? preference.models), profileId: book!.defaultId }
     const invalid = settings.models.filter((route, i) => settingFor(settings, route)?.reasoningEffort
       && (supported[i] === false || (available && !contains(available, route))))
-    if (invalid.length) {
-      const clean = clearEfforts(current, invalid)
-      if (!existing) clean.revision = 0
-      if (clean.preset) await saved.put(agent.id, clean)
-      return clean
+    const next = invalid.length ? clearEfforts(current, invalid) : current
+    if (!existing && next.preset) {
+      // A template may have been edited or removed during capability checks. Pin only a current snapshot.
+      next.revision = 0
+      const committed = await serial(preferenceWrites, async () => {
+        if (data.global.get() !== raw) return false
+        if (!isNexus(agent)) throw new Error('Session unavailable')
+        await saved.put(agent.id, next)
+        return true
+      })
+      if (!committed) return bind(agent, options)
+    } else if (existing && next !== current && next.preset) {
+      await saved.put(agent.id, next)
     }
-    if (!existing && current.preset) await saved.put(agent.id, current)
-    return current
+    return next
   }
 
   const settings = (agent: Agent, revalidate = false) => serial(agent.id, async () => {
@@ -335,26 +272,40 @@ export async function apply(ctx: Host) {
   })
 
   async function updateLedger(
-    parentId: string,
-    mutate: (workers: WorkerRecord[], workerModes: Record<string, WorkerMode> | undefined) => {
-      workers: WorkerRecord[]
-      workerModes?: Record<string, WorkerMode>
-    } | undefined,
+    parentId: string, id: string, runId: string | undefined, start: boolean,
+    mutate: (previous?: WorkerRecord) => WorkerRecord | undefined, taskId?: string,
   ): Promise<void> {
     await serial(parentId, async () => {
       const existing = saved.get(parentId)
       if (!existing) return
-      const result = mutate([...(existing.workers ?? [])], existing.workerModes)
-      if (!result) return
-      const nextModes = result.workerModes ?? existing.workerModes
-      const next = choice.parse({
-        ...existing,
-        workers: trimWorkers(result.workers, liveWorkers),
-        ...(nextModes ? { workerModes: nextModes } : {}),
-      })
+      const rows = existing.workers ?? []
+      const record = mutate(rows.find(row => row.id === id))
+      if (!record) return
+      const workers = [...rows.filter(row => row.id !== id), record]
+      const next = choice.parse({ ...existing, workers: trimWorkers(workers) })
       await saved.put(parentId, next)
-      live.changed(parentId)
+      await dashboard.recordWorker(parentId, record, runId, start, taskId)
     })
+  }
+
+  // A start edge precedes acceptance and can be rolled back by DSH. Either the accepted receipt or
+  // the first actual worker step publishes the assignment. Very short runs may have already ended.
+  function publish(id: string, name: string, launch: Launch) {
+    if (launch.committed) return launch.committed
+    startingChildren.delete(id)
+    const { parent, label, startedAt, route, reasoningEffort, settlement, taskId, runId } = launch
+    const row: WorkerRecord = {
+      id, name, label, startedAt, status: 'running', ...(route && { route }),
+      ...(reasoningEffort && { reasoningEffort }), ...settlement,
+    }
+    return launch.committed = updateLedger(parent.id, id, runId, true, () => row, taskId)
+  }
+
+  function admitWorker(agent: Agent) {
+    const run = liveWorkers.get(agent.id)
+    if (!run || run.child !== agent || coordinator(run.parentSessionId) !== run.parent) return
+    const launch = startingChildren.get(agent.id)
+    return launch ? publish(agent.id, run.name, launch) : locks.get(run.parentSessionId)
   }
 
   // Changing the tool mask must not reopen the current runtime-context window.
@@ -363,8 +314,12 @@ export async function apply(ctx: Host) {
   function detachCoordinator(agent: Agent) {
     const binding = coordinators.get(agent)
     if (!binding) return
-    live.clear(agent.id)
-    monitor.clear(agent.id)
+    for (const run of liveWorkers.values()) {
+      if (run.parent === agent) void endWorker({ ...run, stopReason: 'aborted' })?.catch(() => {
+        // A failed final write is reconciled on the next open.
+      })
+    }
+    void dashboard.clear(agent.id)?.catch(() => { /* Retained until the next flush. */ })
     syncingMasks = true
     try {
       coordinators.delete(agent)
@@ -393,14 +348,11 @@ export async function apply(ctx: Host) {
   }
 
   function bindCoordinatorLoop(agent: Agent) {
-    const restoreTools = bindRequestTools(agent, () => desiredTools(agent))
-    try {
-      const restoreContext = bindContextWindow(agent, windows)
-      return () => { try { restoreContext() } finally { restoreTools() } }
-    } catch (error) {
-      restoreTools()
-      throw error
-    }
+    return bindAll(
+      () => bindRequestTools(agent, () => desiredTools(agent)),
+      () => bindContextWindow(agent, windows),
+      () => bindTimelineIsolation(agent),
+    )
   }
 
   function syncCoordinator(agent: Agent, onToolsChange = false) {
@@ -408,6 +360,10 @@ export async function apply(ctx: Host) {
     const desired = desiredTools(agent)
     const desiredKey = desired.join('\0')
     const existing = coordinators.get(agent)
+    if (!existing) {
+      dashboard.restore(agent.id)
+      live.membershipChanged()
+    }
     if (existing && existing.desiredKey === desiredKey) {
       if (!onToolsChange || existing.allow.length === desired.length) return
     }
@@ -430,7 +386,6 @@ export async function apply(ctx: Host) {
     }
   }
 
-  // Worker bindings: SuperAgent-style boundary mask, readonly sandbox+mandate, defense-in-depth guard, context.
   const workers = new Map<Agent, WorkerBinding>()
   const messages = bindPeerMessages(ctx, workers, liveWorkers)
   function detachWorker(agent: Agent) {
@@ -438,165 +393,38 @@ export async function apply(ctx: Host) {
     if (!binding) return
     syncingMasks = true
     try {
-      messages.close(agent)
-      binding.disposeMask?.()
-      binding.disposeGuard()
-      binding.disposeContext()
       workers.delete(agent)
+      messages.close(agent)
+      binding.dispose()
     } finally {
       syncingMasks = false
     }
   }
 
-  function resolveWorkerMandate(agent: Agent, visited = new Set<string>()): WorkerMandate | undefined {
-    if (visited.has(agent.id)) return undefined
-    visited.add(agent.id)
-
-    const direct = childMandates.get(agent.id)
-    if (direct) return direct
-
-    const parentId = agent.session.header?.parentSession
-    if (parentId) {
-      const parentRecord = saved.get(parentId)
-      if (parentRecord) {
-        const stored = parentRecord.workers?.find(w => w.id === agent.id)
-        if (stored) {
-          const hydrated: WorkerMandate = {
-            parentId,
-            mode: stored.mode,
-            isolation: stored.isolation,
-            ...(stored.cwd ? { cwd: stored.cwd } : {}),
-            ...(stored.branch ? { branch: stored.branch } : {}),
-          }
-          childMandates.set(agent.id, hydrated)
-          return hydrated
-        }
-        const persistedMode = parentRecord.workerModes?.[agent.id]
-        // Fail-closed: an evicted historical child whose mode is unknown defaults to readonly.
-        const hydrated: WorkerMandate = {
-          parentId,
-          mode: persistedMode ?? 'readonly',
-          isolation: 'shared',
-        }
-        childMandates.set(agent.id, hydrated)
-        return hydrated
-      }
-      // Grandchild (depth >= 2): inherit boundaries from parent mandate if parent belongs to a Nexus tree.
-      const parentMandate = childMandates.get(parentId)
-        ?? (ctx.agents.get(parentId) ? resolveWorkerMandate(ctx.agents.get(parentId)!, visited) : undefined)
-      if (parentMandate) {
-        const inherited: WorkerMandate = {
-          parentId: parentMandate.parentId,
-          mode: parentMandate.mode === 'readonly' ? 'readonly' : 'write',
-          isolation: 'shared',
-        }
-        childMandates.set(agent.id, inherited)
-        return inherited
-      }
-    }
-
-    // Fallback check against the live subagent tree root (covers depth >= 2 even without header.parentSession).
-    try {
-      const root = ctx.subagents.rootOf(agent)
-      if (root !== agent && isNexus(root)) {
-        return { parentId: root.id, mode: 'write', isolation: 'shared' }
-      }
-    } catch {
-      // Root unavailable during teardown.
-    }
-    return undefined
-  }
-
-  function applyDenyMask(agent: Agent, denyList: readonly string[]): { deny: string[]; disposeMask?: () => void } {
-    if (denyList.length === 0) return { deny: [] }
-    // DSH >= 0.3.0 accepts unknown tool names in restrict({ deny }) and applies them across both Native & PTC roots.
-    try {
-      const deny = [...denyList]
-      return { deny, disposeMask: agent.ctx.tools.restrict({ deny }) }
-    } catch {
-      // DSH 0.2.2 validates deny names against restrictable inherited tools; filter and probe safely.
-      const candidates = denyList.filter(tool => hasTool(ctx.tools, tool, agent))
-      if (candidates.length === 0) return { deny: [] }
-      try {
-        return { deny: candidates, disposeMask: agent.ctx.tools.restrict({ deny: candidates }) }
-      } catch {
-        const restrictable: string[] = []
-        for (const tool of candidates) {
-          try {
-            const probe = agent.ctx.tools.restrict({ deny: [tool] })
-            probe()
-            restrictable.push(tool)
-          } catch {
-            // Covered by guard below.
-          }
-        }
-        return restrictable.length > 0
-          ? { deny: restrictable, disposeMask: agent.ctx.tools.restrict({ deny: restrictable }) }
-          : { deny: [] }
-      }
-    }
-  }
-
-  function enforceReadonlySandbox(agent: Agent) {
-    if (typeof agent.session.append !== 'function') return
-    const sandboxPolicy = ctx.get('sandboxPolicy')
-    const currentMode = sandboxPolicy?.overrideOf?.(agent.session)
-      ?? sandboxPolicy?.resolve?.({ session: agent.session })?.mode
-    if (currentMode !== 'read-only') {
-      try {
-        agent.session.append('sandbox/mode', { mode: 'read-only', source: 'delegation' })
-      } catch {
-        // Non-writable session; guard below enforces fail-closed fallback on run_code.
-      }
-    }
-  }
-
-  function syncWorker(agent: Agent, onToolsChange = false) {
-    const mandate = resolveWorkerMandate(agent)
-    if (!mandate) return
-    if (mandate.mode === 'readonly') enforceReadonlySandbox(agent)
-
-    const denyList = deniedWorkerTools(mandate.mode)
-    const denySet = new Set(denyList)
-    const existing = workers.get(agent)
-    if (existing && existing.mode === mandate.mode) {
-      if (!onToolsChange || !denyList.some(tool => hasTool(ctx.tools, tool, agent))) return
-    }
+  function syncWorker(agent: Agent) {
+    if (workers.has(agent)) return
+    const run = liveWorkers.get(agent.id)
+    if (!run || run.child !== agent || ctx.agents.get(agent.id) !== agent) return
+    const rootId = run.parentSessionId
+    if (coordinator(rootId) !== run.parent || ctx.subagents.rootOf(agent) !== run.parent) return
     syncingMasks = true
     try {
-      const modeChanged = existing !== undefined && existing.mode !== mandate.mode
-      existing?.disposeMask?.()
-      if (modeChanged) {
-        existing.disposeGuard()
-        existing.disposeContext()
-      }
-      const { deny, disposeMask } = applyDenyMask(agent, denyList)
-      const disposeGuard = (!modeChanged && existing?.disposeGuard) || agent.ctx.tools.guard((run) => {
-        if (run.name === 'send_message') return messages.check(agent, mandate.parentId, run)
-        // Only the coordinator can reserve a slot under a finite session budget.
-        if ((run.name === 'subagent' || run.name === 'subagent_fork') && saved.get(mandate.parentId)?.dispatchLimit !== undefined) {
-          return 'Worker delegation is disabled under a session dispatch limit.'
-        }
-        if (denySet.has(run.name)) {
-          return mandate.mode === 'readonly'
-            ? `Tool "${run.name}" is disabled in readonly worker mode.`
-            : `Tool "${run.name}" is disabled for workers.`
-        }
-        if (mandate.mode === 'readonly' && run.name === 'run_code') {
-          if (isRunCodeEscalation(run.arguments)) {
-            return 'Sandbox escalation is forbidden in readonly worker mode.'
-          }
-          const sandboxPolicy = ctx.get('sandboxPolicy')
-          const resolvedMode = sandboxPolicy?.resolve?.({ session: agent.session })?.mode
-          if (resolvedMode !== 'read-only') {
-            return 'run_code is blocked in readonly worker mode without an active read-only file sandbox.'
-          }
-        }
-        return undefined
-      })
-      const disposeContext = (!modeChanged && existing?.disposeContext) || bindWorkerPrompt(agent, ctx.subagents, mandate,
-        () => JSON.stringify(templateFor(mandate.parentId).sections.filter(s => s.kind !== 'telemetry').map(s => s.title)))
-      workers.set(agent, { rootId: mandate.parentId, mode: mandate.mode, deny, disposeMask, disposeGuard, disposeContext })
+      const dispose = bindAll(
+        () => agent.ctx.tools.guard(run => {
+          if (run.name === 'send_message') return messages.check(agent, rootId, run)
+          if (coordinatorOnlyTools.includes(run.name)) return 'Only the coordinator can perform this action.'
+        }),
+        () => {
+          // Older registries require every restricted name to exist when the mask is installed.
+          const deny = ctx.tools.setRoot ? [...coordinatorOnlyTools] : coordinatorOnlyTools.filter(tool => hasTool(ctx.tools, tool, agent))
+          return deny.length ? agent.ctx.tools.restrict({ deny }) : () => {}
+        },
+        () => agent.ctx.tools.register(taskTool(dispatch.tasks)),
+        () => bindTimelineIsolation(agent),
+        () => bindWorkerPrompt(agent, ctx.subagents,
+          () => JSON.stringify(templateFor(rootId).sections.filter(s => s.kind !== 'telemetry').map(s => s.title))),
+      )
+      workers.set(agent, { rootId, dispose })
     } finally {
       syncingMasks = false
     }
@@ -645,13 +473,23 @@ export async function apply(ctx: Host) {
       ...(update.templateOverride ? { templateOverride: update.templateOverride } : {}),
       ...(current.dispatchCount !== undefined ? { dispatchCount: current.dispatchCount } : {}),
       ...(current.workers ? { workers: current.workers } : {}),
-      ...(current.workerModes ? { workerModes: current.workerModes } : {}),
     })
     // Only the short commit uses the shared lock. Capability checks above may take time.
     return serial(preferenceWrites, async () => {
       if (signal.aborted || (agent && (ctx.agents.get(agent.id) !== agent || !isNexus(agent)))) return reply({ error: 'session' }, 409)
       if (agent && changesMode && locked(agent)) return reply({ error: 'locked' }, 409)
       if (data.global.get() !== raw) return reply({ error: 'stale' }, 409)
+      const replacement = change.saveTemplate
+      if (change.deleteTemplate || replacement) {
+        const prior = book.templates?.find(template => template.id === replacement?.id)
+        if (!saved.entries && (change.deleteTemplate || (prior && replacement
+          && cardMoments.some(moment => supportsMoment(prior, moment) && !supportsMoment(replacement, moment))))) {
+          return reply({ error: 'in-use' }, 422)
+        }
+        for (const [, row] of saved.entries?.() ?? []) {
+          if (templateConflict(row, change)) return reply({ error: 'in-use' }, 422)
+        }
+      }
       try {
         if (agent) {
           await saved.put(agent.id, candidate)
@@ -670,6 +508,8 @@ export async function apply(ctx: Host) {
         missing.set(agent, (missing.get(agent) ?? []).filter(route => contains(candidate.models, route)))
         syncCoordinator(agent)
       }
+      if (change.saveTemplate || change.deleteTemplate) live.templatesChanged()
+      else if (agent) live.changed(agent.id)
       return reply(snapshotOf(candidate, presets, update.library, agent))
     })
   }
@@ -743,12 +583,13 @@ export async function apply(ctx: Host) {
   // Charge before publication, under the same lock as settings. Never hold it while
   // starting the worker: lifecycle callbacks use this queue too. Ledger eviction,
   // completion and send_message do not touch the lifetime count.
-  function reserveDispatch(agent: Agent, revision: number, signal: AbortSignal) {
+  function reserveDispatch(agent: Agent, revision: number, signal: AbortSignal, taskId?: string) {
     return serial(agent.id, async () => {
       signal.throwIfAborted()
       const row = saved.get(agent.id)
       if (ctx.agents.get(agent.id) !== agent || !isNexus(agent)) throw new Error('Session unavailable')
       if (!row || row.revision !== revision) throw new Error('Worker selection changed; retry with the current session settings')
+      validateDispatch(dashboard.bookOf(agent.id), taskId)
       checkBudget(row)
       const dispatchCount = dispatchValue.parse((row.dispatchCount ?? 0) + 1)
       await saved.put(agent.id, { ...row, dispatchCount })
@@ -766,9 +607,15 @@ export async function apply(ctx: Host) {
     ask: live.ask,
     template: templateFor,
     canRender: live.canRender,
+    async tasks(agent, input, signal) {
+      signal.throwIfAborted()
+      await admitWorker(agent)
+      return dashboard.tasks(agent, input, signal)
+    },
     deliver(agent, input) {
       if (coordinator(agent.id) !== agent) throw new Error('Session unavailable')
-      return assembleCard(templateFor(agent.id), input, activityFor(agent.id))
+      if (awaitingResults(agent)) throw new Error('Review outstanding completion notices before delivery. End your turn if only waiting remains.')
+      return dashboard.deliver(agent, input)
     },
     budget(sessionId) {
       const row = saved.get(sessionId)
@@ -777,45 +624,12 @@ export async function apply(ctx: Host) {
     allowedTools(agent) {
       return desiredTools(agent)
     },
-    checkToolCall(run: ToolRun & { name: string }) {
-      if (run.name !== 'send_message' || !run.agent) return undefined
-      const args = run.arguments
-      if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined
-      const targetName = (args as Record<string, unknown>).agent
-      if (typeof targetName !== 'string' || !targetName.trim()) return undefined
-      const record = saved.get(run.agent.id)
-      const targetWorker = record?.workers?.find(w => w.name === targetName || w.id === targetName)
-      if (!targetWorker || targetWorker.mode !== 'write' || targetWorker.isolation !== 'shared') return undefined
-      const holder = activeSharedWriteFor(run.agent.id, targetWorker.id)
-      if (!holder) return undefined
-      return `Cannot resume shared write worker "${targetWorker.name}" while "${holder.name}" holds the shared workspace write lock.`
-    },
     async models(agent) {
       const config = await settings(agent)
       const routes = await currentModels(agent, config.models)
       return routes.map(route => {
         const scenario = settingFor(config, route)?.scenario
         return scenario ? { ...route, scenario } : route
-      })
-    },
-    result(agent, name) {
-      return serial(agent.id, async () => {
-        if (ctx.agents.get(agent.id) !== agent || !isNexus(agent)) throw new Error('Session unavailable')
-        const records = saved.get(agent.id)?.workers ?? []
-        const status = (w: WorkerRecord) =>
-          w.status === 'running' && !liveWorkers.has(w.id) ? 'unknown' : w.status
-        if (!name) return records.map(w => ({
-          name: w.name, label: sanitizeSummary(w.label, 96), status: status(w),
-          ...(w.superseded ? { superseded: true } : {}),
-        }))
-        const row = records.find(w => w.name === name)
-        if (!row) return { name, status: 'unknown' }
-        return {
-          name, label: row.label, status: status(row), mode: row.mode, isolation: row.isolation,
-          ...(row.branch ? { branch: row.branch } : {}),
-          ...(row.superseded ? { superseded: true } : {}),
-          ...(row.status !== 'running' && row.summary ? { text: row.summary, truncated: !!row.truncated } : {}),
-        }
       })
     },
     async start(agent, job, signal): Promise<Activation> {
@@ -829,12 +643,8 @@ export async function apply(ctx: Host) {
       let selected = resolveRoute(config.models, requested, useDefault ? defaultModel() : undefined)
       if (selected && !useDefault && !await listed(selected)) throw new Error('model-unavailable')
       let revision = config.revision
-      // Fail-closed: default to readonly unless write is explicitly requested.
-      const mode: WorkerMode = job.mode ?? 'readonly'
-      const requestedIsolation = mode === 'readonly' ? 'shared' : job.isolation
-      const label = sanitizeSummary(job.description, 512) ?? 'task'
+      const label = sanitizeSummary(job.description.replace(/[\x00-\x1f\x7f]/g, ' '), 512) ?? 'task'
 
-      // Preflight reasoning effort & depth limit BEFORE acquiring write locks or creating git worktrees.
       const preference = selected && !useDefault ? settingFor(modelPreference(config), selected) : undefined
       let effortChoice = job.reasoningEffort ?? preference?.reasoningEffort
       if (effortChoice && (!selected || !await supportsEffort(selected, effortChoice, signal))) {
@@ -853,69 +663,18 @@ export async function apply(ctx: Host) {
       signal.throwIfAborted()
 
       const childId = randomUUID()
-      // Atomically decide shared vs worktree and reserve the shared write slot inside serial(agent.id).
-      const plan = await serial(agent.id, async () => {
-        if (mode !== 'write') return { kind: 'shared' as const }
-        const holder = activeSharedWriteFor(agent.id)
-        if (requestedIsolation === 'worktree') return { kind: 'worktree' as const, holder }
-        if (holder) {
-          if (requestedIsolation === 'shared') {
-            throw new Error(`Write worker "${holder.name}" is already running on the shared workspace.`)
-          }
-          return { kind: 'worktree' as const, holder }
-        }
-        sharedWriteHolders.set(agent.id, { id: childId, name: job.name ?? label })
-        return { kind: 'shared' as const, reservedShared: true }
-      })
-
-      let worktree: WorktreeInfo | undefined
-      let isolation: WorkerIsolation = 'shared'
-      let published = false
       let charged = false
-
+      let published = false
       try {
-        if (plan.kind === 'worktree') {
-          const wd = ctx.get('workingDirectory')
-          const remoteHost = wd?.host?.(agent.session)
-          const baseCwd = wd?.get(agent.session) ?? agent.session.header?.cwd
-          if (remoteHost) {
-            if (requestedIsolation === 'worktree') {
-              throw new Error('Worktree isolation is unavailable on a remote execution host.')
-            }
-            throw new Error(`Write worker "${plan.holder!.name}" is already running on the shared workspace. Worktree isolation is unavailable on a remote execution host.`)
-          }
-          if (!baseCwd) {
-            if (requestedIsolation === 'worktree') throw new Error('Worktree isolation requires a local workspace directory.')
-            throw new Error(`Write worker "${plan.holder!.name}" is already running on the shared workspace. Worktree isolation requires a local workspace directory.`)
-          }
-          try {
-            worktree = await createWorkerWorktree(baseCwd, agent.id, job.name ?? label, signal)
-            isolation = 'worktree'
-          } catch (error) {
-            if (requestedIsolation === 'worktree') {
-              throw new Error(`Failed to create isolated git worktree: ${error instanceof Error ? error.message : String(error)}`)
-            }
-            throw new Error(`Write worker "${plan.holder!.name}" is already running on the shared workspace and automatic git worktree isolation was unavailable.`)
-          }
-        }
-
-        // Queueing and worktree setup may outlive the catalog entry or the user's selection.
+        // Capability checks may outlive the catalog entry or the user's selection.
         if (selected && !useDefault && !await listed(selected)) throw new Error('model-unavailable')
-        await reserveDispatch(agent, revision, signal)
+        await reserveDispatch(agent, revision, signal, job.taskId)
         charged = true
         selected = resolveRoute(config.models, requested, useDefault ? defaultModel() : undefined)
         // An explicit undefined also clears the parent's effort when the selected route is identical.
         const agentOptions = selected ? { ...selected, reasoningEffort: effortChoice } : undefined
-        const mandate: WorkerMandate = {
-          parentId: agent.id,
-          mode,
-          isolation,
-          ...(worktree ? { cwd: worktree.cwd, branch: worktree.branch } : {}),
-        }
-        childMandates.set(childId, mandate)
-        liveWorkers.add(childId)
-        startingChildren.add(childId)
-        if (worktree) worktreeInfos.set(childId, worktree)
+        const initial: Launch = { parent: agent, startedAt: Date.now(), label, taskId: job.taskId, route: selected, reasoningEffort: effortChoice }
+        startingChildren.set(childId, initial)
 
         const instructions = [job.prompt]
         if (job.verification) instructions.push('Minimum verification only: ' + job.verification)
@@ -928,86 +687,28 @@ export async function apply(ctx: Host) {
           childId,
           label, prompt: [{ type: 'text', text: instructions.join('\n\n') }],
           ...(job.name ? { name: job.name } : {}),
-          ...(worktree ? { cwd: worktree.cwd } : {}),
           ...(maxDepth === undefined ? {} : { maxDepth }),
           ...(agentOptions ? { agentOptions } : {}),
         })
         published = true
-
-        const resolvedId = result.childId ?? childId
-        if (resolvedId !== childId) {
-          childMandates.delete(childId)
-          childMandates.set(resolvedId, mandate)
-          liveWorkers.delete(childId)
-          liveWorkers.add(resolvedId)
-          startingChildren.delete(childId)
-          startingChildren.add(resolvedId)
-          if (worktree) {
-            worktreeInfos.delete(childId)
-            worktreeInfos.set(resolvedId, worktree)
-          }
-        }
-        if (sharedWriteHolders.get(agent.id)?.id === childId || sharedWriteHolders.get(agent.id)?.id === resolvedId) {
-          sharedWriteHolders.set(agent.id, { id: resolvedId, name: result.name })
-        }
-        const liveChild = ctx.agents.get(resolvedId)
-        if (liveChild) syncWorker(liveChild)
-
-        const earlyEnd = settledChildren.get(resolvedId)
-        startingChildren.delete(resolvedId)
-        if (earlyEnd) {
-          settledChildren.delete(resolvedId)
-          liveWorkers.delete(resolvedId)
-          if (sharedWriteHolders.get(agent.id)?.id === resolvedId) sharedWriteHolders.delete(agent.id)
-          if (worktree && (earlyEnd.status === 'aborted' || earlyEnd.status === 'error')) {
-            void cleanupEmptyWorkerWorktree(worktree).then((removed) => {
-              if (removed) worktreeInfos.delete(resolvedId)
-            })
-          }
-        }
-        const record: WorkerRecord = {
-          id: resolvedId,
-          name: result.name,
-          label,
-          mode,
-          isolation,
-          ...(worktree ? { cwd: worktree.cwd, worktreeRoot: worktree.rootDir, branch: worktree.branch } : {}),
-          ...(selected ? { route: selected } : {}),
-          ...(effortChoice ? { reasoningEffort: effortChoice } : {}),
-          status: earlyEnd?.status ?? 'running',
-          ...(earlyEnd?.status === 'aborted' ? { superseded: true } : {}),
-          ...(earlyEnd?.summary ? { summary: earlyEnd.summary, truncated: !!earlyEnd.truncated } : {}),
-          startedAt: Date.now(),
-          ...(earlyEnd ? { endedAt: earlyEnd.endedAt } : {}),
-        }
-        // Ledger persistence is isolated from startup rollback so a storage error never orphans a live worker.
         try {
-          await updateLedger(agent.id, (list, modes) => ({
-            workers: [...list.filter(w => w.id !== resolvedId), record],
-            workerModes: recordWorkerMode(modes, resolvedId, mode),
-          }))
+          await publish(childId, result.name, initial)
         } catch {
-          // Keep live worker & in-memory mandate intact even if ledger persistence fails.
+          // Startup already succeeded; never refund or report a duplicate dispatch on a storage failure.
         }
         const { limit, used } = dispatch.budget(agent.id)
         return {
           kind: 'activation',
           name: result.name,
           ...(limit === undefined ? {} : { remaining: Math.max(0, limit - used) }),
-          mode,
-          isolation,
-          ...(worktree ? { branch: worktree.branch, cwd: worktree.cwd } : {}),
         }
       } catch (error) {
         if (!published) {
-          childMandates.delete(childId)
+          const run = liveWorkers.get(childId)
+          if (run) detachWorker(run.child)
           liveWorkers.delete(childId)
           startingChildren.delete(childId)
-          settledChildren.delete(childId)
-          worktreeInfos.delete(childId)
-          if (sharedWriteHolders.get(agent.id)?.id === childId) sharedWriteHolders.delete(agent.id)
-          try { if (charged) await refundDispatch(agent.id) }
-          finally { if (worktree) await removeWorkerWorktree(worktree) }
+          if (charged) await refundDispatch(agent.id)
         }
         throw error
       }
@@ -1017,15 +718,10 @@ export async function apply(ctx: Host) {
 
   ctx.on('agent/created', ({ agent }) => {
     if (isNexus(agent)) syncCoordinator(agent)
-    else syncWorker(agent)
   })
   ctx.on('agent/disposed', ({ agent }) => {
     detachCoordinator(agent)
     detachWorker(agent)
-    liveWorkers.delete(agent.id)
-    for (const [parentId, holder] of sharedWriteHolders) {
-      if (holder.id === agent.id) sharedWriteHolders.delete(parentId)
-    }
   })
   ctx.on('agent-preset/selected', key => {
     const agent = ctx.agents.get(key)
@@ -1037,67 +733,62 @@ export async function apply(ctx: Host) {
   ctx.on('tools/change', () => {
     if (syncingMasks) return
     for (const agent of [...coordinators.keys()]) syncCoordinator(agent, true)
-    for (const agent of [...workers.keys()]) syncWorker(agent, true)
   })
-  ctx.on('subagent/start', info => {
-    liveWorkers.add(info.id)
-    settledChildren.delete(info.id)
-    const live = ctx.agents.get(info.id)
-    if (live) syncWorker(live)
-    const mandate = childMandates.get(info.id)
-    const parentId = mandate?.parentId ?? info.parentSessionId
-    const parentRecord = saved.get(parentId)
-    if (!parentRecord) return
-    const existing = parentRecord.workers?.find(w => w.id === info.id)
-    if (mandate?.mode === 'write' && mandate.isolation === 'shared' && !sharedWriteHolders.has(parentId)) {
-      sharedWriteHolders.set(parentId, { id: info.id, name: existing?.name ?? info.id })
+  ctx.on('subagent/start', (info: SubagentRunEvent) => {
+    const { id, parentSessionId: parentId, runId } = info
+    if (!runId || info.local === false || id === parentId) return
+    const child = ctx.agents.get(id)
+    const parent = coordinator(parentId)
+    if (!parent || !child || ctx.subagents.rootOf(child) !== parent) return
+    const creator = child.session.header?.parentSession
+    if (creator !== undefined && creator !== parentId) return
+    const pending = startingChildren.get(id)
+    if (pending && (pending.parent !== parent || pending.runId === runId)) return
+    const displaced = liveWorkers.get(id)
+    if (displaced && (displaced.parent !== parent || displaced.runId === runId || displaced.child === child)) return
+    const name = ctx.subagents.namesOf(child).self
+    // A replacement Agent is a new residency. Settle the missing edge before its new assignment.
+    const interrupted = displaced && endWorker({ ...displaced, stopReason: 'aborted' })
+    const startedAt = Date.now()
+    liveWorkers.set(id, { ...info, parent, child, name })
+    syncWorker(child)
+    if (pending && !pending.runId) {
+      pending.startedAt = startedAt
+      pending.runId = runId
+      return
     }
-    void updateLedger(parentId, (list) => {
-      const idx = list.findIndex(w => w.id === info.id)
-      if (idx === -1) return undefined
-      const { superseded: _superseded, endedAt: _endedAt, summary: _summary, truncated: _truncated, ...rest } = list[idx]
-      list.splice(idx, 1)
-      list.push({ ...rest, status: 'running', startedAt: Date.now() })
-      return { workers: list }
-    })
+    // A continuation can start before the first receipt is returned, or after the ledger was trimmed.
+    const first = pending && publish(id, name, pending)
+    const resumed = updateLedger(parentId, id, runId, true, previous => ({
+      id, name, label: previous?.label ?? name, status: 'running', startedAt,
+      ...(previous?.route ? { route: previous.route } : {}),
+      ...(previous?.reasoningEffort ? { reasoningEffort: previous.reasoningEffort } : {}),
+    }))
+    return Promise.all([interrupted, first, resumed])
   })
-  ctx.on('subagent/end', info => {
+  function endWorker(info: SubagentEndEvent) {
+    // The host sends the notice, and can dispose the Agent before this matching end edge.
+    const run = liveWorkers.get(info.id)
+    if (!run || run.runId !== info.runId || run.parentSessionId !== info.parentSessionId) return
     liveWorkers.delete(info.id)
-    const parentId = childMandates.get(info.id)?.parentId ?? info.parentSessionId
-    if (sharedWriteHolders.get(parentId)?.id === info.id) sharedWriteHolders.delete(parentId)
+    detachWorker(run.child)
     const status = toStopStatus(info.stopReason)
-    const text = closingText(info.lastAssistantMessage)
-    const endedAt = Date.now()
-    if (startingChildren.has(info.id)) {
-      settledChildren.set(info.id, { status, ...text, endedAt })
-    } else {
-      settledChildren.delete(info.id)
+    const settlement: Settlement = {
+      status, endedAt: Date.now(), ...closingText(info.lastAssistantMessage),
+      ...(status === 'aborted' ? { superseded: true } : {}),
     }
-    const wt = worktreeInfos.get(info.id)
-    if (wt && (status === 'aborted' || status === 'error')) {
-      void cleanupEmptyWorkerWorktree(wt).then((removed) => {
-        if (removed) worktreeInfos.delete(info.id)
-      })
+    const pending = startingChildren.get(info.id)
+    if (pending?.runId === info.runId) {
+      pending.settlement = settlement
+      return
     }
-    if (!saved.get(parentId)) return
-    void updateLedger(parentId, (list) => {
-      const idx = list.findIndex(w => w.id === info.id)
-      if (idx === -1) return undefined
-      settledChildren.delete(info.id)
-      const { superseded: _superseded, summary: _summary, truncated: _truncated, ...rest } = list[idx]
-      list[idx] = {
-        ...rest,
-        status,
-        endedAt,
-        ...(status === 'aborted' ? { superseded: true } : {}),
-        ...text,
-      }
-      return { workers: list }
-    })
-  })
+    return updateLedger(info.parentSessionId, info.id, info.runId, false, previous =>
+      previous?.status === 'running' ? { ...previous, ...settlement } : undefined)
+  }
+  ctx.on('subagent/end', endWorker)
   ctx.on('agent/turn-stopping', ({ agent, signal }) => {
     if (signal.aborted || !isNexus(agent)) return
-    if (saved.get(agent.id)?.workers?.some(w => w.status === 'running' && liveWorkers.has(w.id))) return
+    if (awaitingResults(agent)) return
     correctReply(agent, windows)
   })
   ctx.on('agent/pre-step', async ({ agent }, next) => {
@@ -1106,11 +797,18 @@ export async function apply(ctx: Host) {
       syncCoordinator(agent)
     } else {
       syncWorker(agent)
+      await admitWorker(agent)
     }
     return next()
   })
-  ctx.effect(() => () => {
-    for (const agent of [...coordinators.keys()]) detachCoordinator(agent)
-    for (const agent of [...workers.keys()]) detachWorker(agent)
+  ctx.effect(() => async () => {
+    try {
+      for (const agent of [...coordinators.keys()]) detachCoordinator(agent)
+      for (const agent of [...workers.keys()]) detachWorker(agent)
+      await dashboard.dispose()
+    } finally {
+      while (locks.size) await Promise.all(locks.values())
+      await data.close()
+    }
   })
 }

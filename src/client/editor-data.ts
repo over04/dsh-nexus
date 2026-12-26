@@ -1,42 +1,169 @@
-import type { Content, Primitive, ReplyCard, Section, Template } from '../reply.ts'
-import { sectionLimits } from '../templates.ts'
+import type { CardNode, CardType, Content, Primitive, ReplyCard, Section, Template } from '../reply.ts'
+import type { TemplateBindings } from '../shared.ts'
+import { bindingsFor, cardMoments, eventFor, isContainer, isControl, isTemplate, supportsMoment, templateFor } from '../templates.ts'
+import type { CardMoment } from '../templates.ts'
+import { displayTemplate } from './cards.ts'
 import type { Translate } from './models.ts'
+import { outline } from './studio-model.ts'
 
 export const labels = {
   summary: 'tplSummary', items: 'tplItems', files: 'tplFileGroup', comparison: 'tplComparison',
   metrics: 'tplMetricGroup', telemetry: 'tplActivity',
 } as const
+export const moments = {
+  decision: 'tplDecision', progress: 'tplProgress', round: 'tplRound', change: 'tplChange', alert: 'tplAlert', final: 'tplFinal',
+} as const
+export const components = {
+  stack: 'tplStack', row: 'tplRow', grid: 'tplGrid', group: 'tplGroup', fold: 'tplFold', divider: 'tplDivider',
+  heading: 'tplHeading', text: 'tplText', badge: 'tplBadge', stat: 'tplStat', metrics: 'tplMetricGroup', list: 'tplList',
+  table: 'tplTable', chart: 'tplChart', ring: 'tplRing', files: 'tplFilesChanged', phases: 'tplPhases', checks: 'tplChecks',
+  rounds: 'tplRounds', tasks: 'tplTasks', agents: 'tplAgents', progress: 'tplTaskProgress', input: 'tplInput',
+  textarea: 'tplTextarea', checkbox: 'tplCheckbox', select: 'tplSelect', choices: 'tplChoices', multi: 'tplMulti', submit: 'tplSubmit',
+} as const satisfies Record<CardType, string>
 
-// Template keys must also work over HTTP on a local network.
-function randomId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+// Crypto.randomUUID is unavailable when the client is served over a local network without TLS.
+function randomId(prefix: string) {
+  return prefix + '-' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('')
 }
-function sectionId() { return 'section-' + randomId() }
-export function newSection(t: Translate, kind: 'items' | 'summary' = 'items'): Section {
-  return { id: sectionId(), kind, title: t(labels[kind]), required: true, limit: kind === 'summary' ? 180 : 400 }
+export function newSection(t: Translate, kind: Primitive = 'items'): Section {
+  return { id: randomId('section'), kind, title: t(labels[kind]), required: true, limit: kind === 'summary' ? 180 : 400 }
 }
 
-export function newTemplate(t: Translate, source?: Template): Template {
-  return {
-    id: 'custom-' + randomId(),
-    name: source ? t('tplCopyName').replace('{name}', () => source.name.slice(0, 54)) : t('tplUntitled'),
-    sections: source ? source.sections.map(row => ({ ...row, id: sectionId() })) : [newSection(t, 'summary')],
+function copyNodes(rows: CardNode[], ids: Map<string, string>): CardNode[] {
+  const relink = (path: string) => path.replace(/^blocks\.([^.]+)/, (match, key: string) => ids.has(key) ? 'blocks.' + ids.get(key) : match)
+  return rows.map(row => {
+    const node = { ...row, id: randomId('node') }
+    if (row.bind) node.bind = relink(row.bind)
+    if (row.when) node.when = { ...row.when, bind: relink(row.when.bind) }
+    if (row.children) node.children = copyNodes(row.children, ids)
+    return node
+  })
+}
+
+export function newTemplate(t: Translate, source?: Template, moment: CardMoment = 'final'): Template {
+  const id = randomId('custom')
+  const name = source ? t('tplCopyName').replace('{name}', () => source.name.slice(0, 54)) : t('tplUntitled')
+  if (!source && moment === 'final') {
+    const summary = newSection(t, 'summary')
+    return { id, name, mode: 'display', sections: [summary],
+      ui: [{ id: randomId('node'), type: 'heading', bind: 'blocks.' + summary.id + '.text' }] }
   }
+  const base = structuredClone(source ?? displayTemplate(templateFor(moment), t))
+  const sections = base.sections.map(row => ({ ...row, id: randomId('section') }))
+  const ids = new Map(base.sections.map((row, i) => [row.id, sections[i].id]))
+  return { id, name, mode: base.mode, sections, ui: copyNodes(base.ui, ids) }
 }
 
-export function moveSection(rows: Section[], from: number, to: number) {
-  if (from === to || !rows[from] || !rows[to]) return rows
-  const result = rows.slice()
-  result.splice(from, 1)
-  result.splice(to, 0, rows[from])
-  return result
+type BindingSource = { templateBindings?: TemplateBindings; templateId?: string }
+export function bindingsOf(current: BindingSource): TemplateBindings {
+  return { ...(current.templateId ? { final: current.templateId } : {}), ...current.templateBindings }
 }
 
-export function changeKind(t: Translate, row: Section, kind: Primitive): Section {
-  const title = row.title === t(labels[row.kind]) ? t(labels[kind]) : row.title
-  const { highlight, ...base } = row
-  const { min, max } = sectionLimits(kind)
-  return { ...base, title, kind, limit: Math.min(max, Math.max(row.limit, min)) }
+// A preview target is only a suggestion. Saving a template never applies that suggestion.
+export function assignment(template: Template, bindings: TemplateBindings, preferred?: CardMoment) {
+  const usage = cardMoments.filter(moment => bindings[moment] === template.id)
+  const compatible = cardMoments.filter(moment => supportsMoment(template, moment))
+  const preview = preferred && compatible.includes(preferred) ? preferred : compatible.length === 1 ? compatible[0] : undefined
+  const targets = compatible.filter(moment => !usage.includes(moment))
+  return { usage, preview, targets }
+}
+
+export function editBindings(current: BindingSource, moment: CardMoment, id?: string) {
+  const bindings = bindingsOf(current)
+  if (id) bindings[moment] = id
+  else delete bindings[moment]
+  return bindings
+}
+
+export function nextField(template: Template, type: CardType) {
+  const used = new Set(outline(template.ui).map(({ node }) => node.field))
+  let index = 1
+  while (used.has(type + '-' + index)) index++
+  return type + '-' + index
+}
+export function isChoice(type: CardType) { return type === 'choices' || type === 'select' || type === 'multi' }
+
+export function newNode(t: Translate, template: Template, type: CardType): CardNode {
+  const node: CardNode = { id: randomId('node'), type }
+  const label = t(components[type])
+  if (isContainer(type)) {
+    node.children = []
+    if (type === 'grid') node.style = { columns: 2 }
+    if (type === 'fold' || type === 'group') node.title = label
+  } else if (isControl(type)) {
+    node.title = type === 'submit' ? t('tplConfirm') : label
+    node.event = eventFor(type)
+    if (type !== 'submit') {
+      const extra = type === 'multi' || type === 'textarea' || outline(template.ui).some(({ node: n }) => n.event === node.event && !n.field)
+      if (extra) node.field = nextField(template, type)
+      if (isChoice(type)) {
+        node.bind = 'options'
+        if (!extra) node.required = true
+      } else if (!extra) node.bind = type === 'checkbox' ? 'checked' : 'note'
+    }
+  } else if (type === 'heading' || type === 'text' || type === 'badge') node.text = label
+  else if (type !== 'divider') {
+    node.title = label
+    const sources = bindingsFor(template, type)
+    node.bind = sources.includes(type) ? type : sources[0]
+  }
+  return node
+}
+
+export function duplicateNode(template: Template, node: CardNode) {
+  const [copy] = copyNodes([structuredClone(node)], new Map())
+  const scope = { ...template, ui: [...template.ui, copy] }
+  for (const { node: child } of outline([copy])) {
+    if (!isControl(child.type) || child.type === 'submit') continue
+    child.field = nextField(scope, child.type)
+    if (!isChoice(child.type)) delete child.bind
+  }
+  return copy
+}
+
+export function setRole(template: Template, node: CardNode, extra: boolean): CardNode {
+  const { field, bind, options, ...base } = node
+  if (extra) return { ...base, field: field ?? nextField(template, node.type),
+    ...(isChoice(node.type) ? options ? { options } : { bind: 'options' } : {}) }
+  if (isChoice(node.type)) return { ...base, bind: 'options', required: true }
+  return { ...base, bind: node.type === 'checkbox' ? 'checked' : 'note' }
+}
+
+export function canInsert(template: Template, type: CardType) {
+  if (isControl(type)) return template.mode === 'interactive' && (type !== 'submit' || !outline(template.ui).some(e => e.node.type === 'submit'))
+  return type === 'divider' || isContainer(type) || !!bindingsFor(template, type).length
+}
+
+export function bindingName(t: Translate, template: Template, path: string) {
+  const fields: Record<string, Parameters<Translate>[0]> = {
+    title: 'tplHeading', text: 'tplText', status: 'tplStatus', summary: 'tplSummary', count: 'tplCount', reason: 'tplReason',
+    progress: 'tplTaskProgress', metrics: 'tplMetricGroup', files: 'tplFilesChanged', phases: 'tplPhases', rounds: 'tplRounds',
+    tasks: 'tplTasks', agents: 'tplAgents', question: 'tplQuestion', context: 'tplContextField', taskId: 'tplId',
+    options: 'tplOptionsField', note: 'tplNote', checked: 'tplCheckField', index: 'tplIndex', passed: 'tplPassed',
+    failed: 'tplFailed', pending: 'tplPending', warning: 'tplWarn',
+  }
+  const parts = path.split('.')
+  const section = parts[0] === 'blocks' && template.sections.find(row => row.id === parts[1])
+  const key = fields[parts[parts.length - 1]]
+  if (section) return section.title + (parts.length > 2 && key ? ' › ' + t(key) : '')
+  return key ? t(key) : path
+}
+
+export function templateIssue(template: Template) {
+  if (!template.name.trim()) return 'tplMissingName'
+  if (isTemplate({ ...template })) return
+  const entries = outline(template.ui)
+  if (template.mode === 'interactive') {
+    const fields = entries.flatMap(({ node }) => node.field !== undefined ? [node.field] : [])
+    if (fields.length > 16) return 'tplTooMany'
+    if (new Set(fields).size !== fields.length || fields.some(key => !/^[a-z][a-z0-9-]{0,47}$/.test(key))) return 'tplBadField'
+    if (entries.some(({ node }) => node.when && outline([node]).some(e => isControl(e.node.type)))) return 'tplTriggerHidden'
+    if (entries.filter(({ node }) => node.bind === 'options' && !node.field && isChoice(node.type)).length !== 1
+      || entries.filter(({ node }) => node.type === 'submit').length !== 1) return 'tplBadChoice'
+    if (entries.some(({ node: n }) => n.options && (n.options.length > 12 || n.options.length !== new Set(n.options).size
+      || n.options.some(opt => !opt.trim() || opt.trim() !== opt || opt.length > 80)))) return 'tplBadOptions'
+  }
+  return 'tplInvalid'
 }
 
 // Preview data is local to the editor. It is never saved with the template or sent as telemetry.
@@ -69,8 +196,8 @@ function sample(t: Translate, { kind, limit }: Section): Content {
       if (limit) metrics.push({ label: take(t('tplExampleGroups')), value: 3 })
       return { kind, metrics }
     }
-    case 'telemetry': return { kind, data: { counts: { research: 3, execute: 5, test: 2 },
-      durations: { research: 8500, execute: 21000, test: 5500 }, passed: 2, failed: 0, pending: 0, warning: false } }
+    case 'telemetry': return { kind, data: { counts: { research: 2, execute: 5, test: 3 },
+      durations: { research: 144000, execute: 360000, test: 216000 }, passed: 4, failed: 0, pending: 0, warning: false } }
   }
 }
 

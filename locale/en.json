@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Nexus · Coordinator",
-    "description": "Nexus coordinates tasks and delegates them to workers using the selected preset."
+    "description": "Nexus delegates work, tracks tasks across sessions and presents decisions and results using customizable cards."
   }
 }

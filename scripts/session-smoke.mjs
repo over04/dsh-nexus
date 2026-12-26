@@ -88,8 +88,7 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
   const sent = Promise.withResolvers()
   const done = Promise.withResolvers()
   const starts = [], deliveries = [], workerRequests = []
-  const delegate = (name, prompt, mode) => call('subagent', { name, prompt, description: name, mode,
-    ...(mode === 'write' ? { verification: 'Review A only', persistent_tests: 'none' } : {}) })
+  const delegate = (name, prompt, details = {}) => call('subagent', { name, prompt, description: name, ...details })
   const send = (agent, message) => call('send_message', { agent, message })
   const contains = (messages, value) => messages.some(m => m.content.some(b => b.text === value))
   try {
@@ -107,7 +106,7 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
         if (stage === 2) {
           await reviewReady.promise
           stage++
-          return delegate('writer', 'Implement A', 'write')
+          return delegate('writer', 'Implement A', { verification: 'Review A only', persistent_tests: 'none' })
         }
         if (stage === 3 && contains(received, 'Choose A or B?') && contains(received, 'Reviewed')) {
           stage++
@@ -142,14 +141,18 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     assert.equal(starts[2], starts[3])
     assert.equal(ctx.nexusDispatch.budget(agent.id).used, 3)
     assert.equal(notices(last).length, 4)
+    assert.equal(new Set(notices(last).map(m => m.id)).size, 4)
+    assert.equal(notices(last).filter(m => m.source.senderSessionId === starts[2]).length, 2)
     assert(!last.messages.some(m => m.source?.kind === 'agent-message'))
-    assert.match(JSON.stringify(last.messages), /delegate read-only investigation first/i)
+    assert.match(JSON.stringify(last.messages), /end your turn.*completion notices.*do not poll/i)
     assert(contains(workerRequests.findLast(r => r.sessionId === starts[1]).messages, 'Check field A'))
     assert(contains(workerRequests.at(-1).messages, 'Choose A'))
     for (const req of workerRequests) {
       const messages = JSON.stringify(req.messages)
       assert.doesNotMatch(messages, /When you finish, use send_message|Send the user a 1–2 sentence update/)
-      assert.match(messages, /active peers.*critical decisions/)
+      assert.match(messages, /active peers.*report blockers and decisions only to the coordinator/i)
+      assert.match(messages, /nexus_tasks.*assigned branch only/)
+      assert(req.tools.some(t => t.name === 'nexus_tasks'))
     }
     const control = await createSession(ctx, 'communication-control', 'standard')
     try {
@@ -195,7 +198,7 @@ async function runWorker(ctx, agent, s, active) {
       await entered.promise
       assert.equal(agent.status, 'idle')
       assert.equal(seen(id).length, 2)
-      assert.equal((await ctx.nexusDispatch.result(agent, name)).status, 'running')
+      assert.equal(seen(id).flatMap(notices).length, 0)
       assert.equal(snapshots(events).length, 1)
       release.resolve()
     }
@@ -211,13 +214,13 @@ async function runWorker(ctx, agent, s, active) {
       checkSnapshot(contexts(req)[0], initial)
       const persona = req.messages.filter(m => m.role === 'system').flatMap(m => m.content).find(b => b.text?.includes('You are Nexus'))
       assert(persona)
-      assert.doesNotMatch(persona.text, /default to readonly|use write|wait silently|native notifications|never poll/i)
+      assert.match(persona.text, /end your turn.*completion notices.*do not poll/i)
     }
     const worker = seen(info.id)[0]
-    const mandate = contexts(worker)[0].source.sections.find(s => s.name === 'nexus:worker-mandate')
-    assert.match(mandate.text, /Read-only assignment/)
-    assert.doesNotMatch(mandate.text, /silently|waiting|send_message|automatically/i)
-    assert(!worker.tools.some(t => ['write', 'edit', 'get_subagent_result'].includes(t.name)))
+    const collaboration = contexts(worker)[0].source.sections.find(s => s.name === 'nexus:collaboration')
+    assert.match(collaboration.text, /nexus_tasks.*assigned branch only/)
+    for (const name of ['write', 'edit', 'nexus_tasks']) assert(worker.tools.some(t => t.name === name), name)
+    assert(!worker.tools.some(t => ['ask_user_question', 'subagent', 'nexus_deliver', 'nexus_decide'].includes(t.name)))
     const notice = notices(seen(id)[2])
     assert.equal(notice.length, 1)
     assert.equal(notice[0].source.senderSessionId, info.id)
@@ -228,9 +231,6 @@ async function runWorker(ctx, agent, s, active) {
     assert(!history.some(e => e.type === 'user/message' && e.data.source.kind === 'agent-message'))
     assert.equal(history.findLast(e => e.type === 'assistant/message').data.message.content[0].text, 'Coordinator resumed')
     assert.equal(snapshots(history).length, 1)
-    const read = await ctx.nexusDispatch.result(agent, name)
-    assert.equal(read.status, reason)
-    if (!active) assert.equal(read.text, answer)
   } finally {
     release.resolve()
     off()
@@ -238,28 +238,17 @@ async function runWorker(ctx, agent, s, active) {
   }
 }
 
-async function query(ctx, agent, s, input, expected) {
-  const results = []
-  const off = ctx.on('tools/result', (exec, outcome) => {
-    if (exec.name === 'get_subagent_result') results.push(outcome)
-  })
+async function afterCompaction(agent, s, input, expected) {
   const count = s.children.length
-  try {
-    s.next(agent.id, call('get_subagent_result', { name: 'idle-reader' }), text('Query verified'))
-    const history = await s.send(agent, input)
-    assert.equal(results.length, 1)
-    const record = JSON.parse(results[0].value)
-    assert.equal(record.status, 'completed')
-    assert.equal(record.text, answer)
-    assert.equal(record.truncated, false)
-    assert.equal(s.children.length, count)
-    assert.equal(snapshots(history).length, expected)
-    const last = s.seen(agent.id).at(-1)
-    assert(last.messages.some(m => JSON.stringify(m).includes('end-of-proof')))
-    return history
-  } finally {
-    off()
-  }
+  const before = s.seen(agent.id).length
+  const history = await s.send(agent, input)
+  assert.equal(s.seen(agent.id).length, before + 1)
+  assert.equal(s.children.length, count)
+  assert.equal(snapshots(history).length, expected)
+  const last = s.seen(agent.id).at(-1)
+  assert.equal(notices(last).length, 0)
+  assert(!JSON.stringify(last.messages).includes('end-of-proof'))
+  return history
 }
 
 async function verifyCompaction(ctx, agent, s) {
@@ -297,15 +286,13 @@ async function verifyCompaction(ctx, agent, s) {
 
   assert(await compact())
   clock.value++
-  const input = 'Look up the result. ' + large
-  const history = await query(ctx, agent, s, input, 2)
+  const input = 'Continue after compaction. ' + large
+  const history = await afterCompaction(agent, s, input, 2)
   const admitted = snapshots(history).at(-1)
   checkSnapshot(admitted.data, clock.value)
-  const req = seen(agent.id).at(-2)
+  const req = seen(agent.id).at(-1)
   assert.equal(contexts(req).length, 1)
   checkSnapshot(contexts(req)[0], clock.value)
-  assert.equal(notices(req).length, 0)
-  assert(!JSON.stringify(req.messages).includes('end-of-proof'))
   assert(JSON.stringify(req.messages).includes('Local checkpoint.'))
 
   // Compact only the long user message, leaving the equally-valued snapshot on the live tail.
@@ -342,7 +329,7 @@ async function comparePreset(ctx, createSession, s) {
     assert.notEqual(agent.runtimeContext.project, native)
     await ctx.agentPresets.select(agent, 'standard')
     assert.equal(agent.runtimeContext.project, native)
-    assert(!ctx.tools.get('get_subagent_result', agent))
+    assert(!ctx.tools.get('nexus_tasks', agent))
     assert.equal(snapshots(await s.send(agent, 'Other preset first')).length, 1)
     s.clock.value++
     assert.equal(snapshots(await s.send(agent, 'Other preset second')).length, 2)
@@ -428,18 +415,18 @@ export async function verifySessions({ withHost, createSession, createUserMessag
     })
     const restored = await resume()
     try {
-      await query(ctx, restored.agent, s, 'After restart: ' + large, 3)
+      await afterCompaction(restored.agent, s, 'After restart: ' + large, 3)
       assert.equal(s.children.length, 0)
       assert(await s.engine(restored.agent).compactNow(restored.agent, new AbortController().signal))
     } finally { await restored.dispose() }
     const pending = await resume()
     try {
       s.clock.value++
-      const events = await query(ctx, pending.agent, s, 'After compaction and restore', 4)
+      const events = await afterCompaction(pending.agent, s, 'After compaction and restore', 4)
       checkSnapshot(snapshots(events).at(-1).data, s.clock.value)
       checkSnapshot(contexts(s.seen(id).at(-1)).at(-1), s.clock.value)
       assert.equal(s.children.length, 0)
     } finally { await pending.dispose() }
   })
-  console.log(`DSH ${version}: idle completion resumed in turn 2; active max-tokens arrived in turn 1; one notice each. Runtime-context 1 -> failed/cancelled/retry 1 -> full 2 -> same-tail 3 -> restart 3 -> compact+resume 4; control 1 -> 2. Read-back without child activation OK.`)
+  console.log(`DSH ${version}: idle completion resumed in turn 2; active max-tokens arrived in turn 1; one notice each. Runtime-context 1 -> failed/cancelled/retry 1 -> full 2 -> same-tail 3 -> restart 3 -> compact+resume 4; control 1 -> 2. No notification replay after compaction or restart.`)
 }

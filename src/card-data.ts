@@ -1,7 +1,8 @@
 import { phases } from './activity.ts'
+import { isPhaseColor, isPhaseId } from './phases.ts'
 import type { Telemetry } from './activity.ts'
 import type { Content, ReplyCard, Section } from './reply.ts'
-import { isTemplate, record } from './templates.ts'
+import { isTemplate, record, supportsMoment } from './templates.ts'
 
 function text(value: unknown, limit: number): value is string {
   return typeof value === 'string' && !!value.trim() && value.length <= limit
@@ -9,47 +10,107 @@ function text(value: unknown, limit: number): value is string {
 function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
+function only(value: Record<string, unknown>, keys: string[]) {
+  return Object.keys(value).every(key => keys.includes(key))
+}
 function location(row: Record<string, unknown>) {
   return row.line === undefined || (finite(row.line) && Number.isSafeInteger(row.line) && row.line > 0)
 }
 export function isTelemetry(value: unknown): value is Telemetry {
   if (!record(value)) return false
-  const { counts, durations, warning, passed, failed, pending } = value
-  return record(counts) && record(durations) && phases.every(p => finite(counts[p]) && finite(durations[p]))
+  const { counts, durations, warning, passed, failed, pending, phaseNames, phaseColors } = value
+  if (!record(counts) || !record(durations)) return false
+  const keys = new Set([...phases, ...Object.keys(counts), ...Object.keys(durations)])
+  return [...keys].every(p => isPhaseId(p) && finite(counts[p]) && finite(durations[p]))
+    && (phaseNames === undefined || (record(phaseNames) && Object.entries(phaseNames).every(([key, v]) => keys.has(key) && text(v, 32))))
+    && (phaseColors === undefined || (record(phaseColors) && Object.entries(phaseColors).every(([key, v]) => keys.has(key) && isPhaseColor(v))))
     && typeof warning === 'boolean' && [passed, failed, pending].every(finite)
+}
+
+const workColumns: Record<string, string[]> = {
+  tasks: ['id', 'title', 'status', 'note', 'version', 'turn'], agents: ['id', 'name', 'label', 'status'],
+  rounds: ['turn', 'title', 'summary', 'status', 'duration', 'version'], files: ['path', 'line', 'kind'],
+  metrics: ['label', 'value', 'unit'],
+}
+function workCell(key: string, value: unknown) {
+  if (key === 'value') return Number.isFinite(value)
+  if (key === 'line' || key === 'version' || key === 'turn') return finite(value) && Number.isSafeInteger(value)
+  return text(value, 2048)
+}
+function workField(key: string, value: unknown) {
+  if (key === 'phases') return isTelemetry(value)
+  if (key === 'progress') return finite(value) && value <= 100
+  if (key === 'count') return finite(value)
+  return ['title', 'summary', 'status', 'reason'].includes(key) && text(value, 4000)
+}
+
+// A final reply stores only the bound presentation fields, never the live session or agent objects.
+export function workSnapshot(source: Record<string, unknown>, keys: Set<string>) {
+  const result: Record<string, unknown> = {}
+  for (const key of keys) {
+    const value = source[key]
+    if (value === undefined) continue
+    if (workField(key, value)) result[key] = value
+    else if (Object.hasOwn(workColumns, key) && Array.isArray(value)) {
+      const columns = workColumns[key]
+      result[key] = value.slice(0, 100).filter(record).map(row => Object.fromEntries(columns.flatMap(column => {
+        const v = row[column]
+        return workCell(column, v) ? [[column, v]] : []
+      })))
+    }
+  }
+  return result
+}
+
+function validWork(work: unknown) {
+  if (!record(work)) return false
+  return Object.entries(work).every(([key, value]) => {
+    if (workField(key, value)) return true
+    return Object.hasOwn(workColumns, key) && Array.isArray(value) && value.length <= 100 && value.every(row => record(row)
+      && Object.entries(row).every(([k, v]) => workColumns[key].includes(k) && workCell(k, v)))
+  })
 }
 
 // The same bounds apply to model input and to cards restored from history.
 export function isContent(value: unknown, section: Section): value is Content {
   if (!record(value) || value.kind !== section.kind) return false
   const { limit } = section
+  const key = section.kind === 'comparison' ? 'rows' : section.kind === 'telemetry' ? 'data' : section.kind
+  if (!only(value, section.kind === 'summary' ? ['kind', 'text', 'status'] : ['kind', key])) return false
   switch (section.kind) {
     case 'summary': return text(value.text, Math.min(limit, 240)) && (value.status === undefined || text(value.status, 24))
     case 'telemetry': return isTelemetry(value.data)
     case 'files': return Array.isArray(value.files) && value.files.length <= 100 && value.files.every(f => record(f)
+      && only(f, ['path', 'kind', 'line'])
       && text(f.path, 1024) && location(f) && (f.kind === 'source' || f.kind === 'test' || f.kind === 'config'))
       && value.files.reduce((sum, f) => sum + f.path.length, 0) <= limit
     case 'items': return Array.isArray(value.items) && value.items.length > 0 && value.items.length <= 16
       && value.items.every(row => record(row) && text(row.title, 96) && text(row.text, limit) && location(row)
+        && only(row, ['title', 'text', 'file', 'line', 'chosen', 'alternatives', 'reason', 'code'])
         && (row.file === undefined ? row.line === undefined : text(row.file, 1024))
         && ['chosen', 'alternatives', 'reason'].every(k => row[k] === undefined || text(row[k], 800))
         && (row.code === undefined || text(row.code, 4000)))
       && value.items.reduce((sum, row) => sum + row.title.length + row.text.length, 0) <= limit
     case 'comparison': return Array.isArray(value.rows) && value.rows.length > 0 && value.rows.length <= 12
       && value.rows.every(row => record(row) && text(row.title, 96) && text(row.text, limit)
+        && only(row, ['title', 'text', 'status'])
         && (row.status === 'recommended' || row.status === 'alternative' || row.status === 'excluded'))
       && value.rows.reduce((sum, row) => sum + row.title.length + row.text.length, 0) <= limit
     case 'metrics': return Array.isArray(value.metrics) && value.metrics.length > 0 && value.metrics.length <= 16
       && value.metrics.every(row => record(row) && text(row.label, 64) && Number.isFinite(row.value)
+        && only(row, ['label', 'value', 'unit'])
         && (row.unit === undefined || text(row.unit, 24)))
       && value.metrics.reduce((sum, row) => sum + row.label.length + (row.unit?.length ?? 0), 0) <= limit
   }
 }
 
 export function isCard(value: unknown): value is ReplyCard {
-  if (!record(value) || !isTemplate(value.template) || !record(value.blocks)) return false
+  if (!record(value) || !only(value, ['template', 'blocks', 'work']) || !isTemplate(value.template)
+    || !supportsMoment(value.template, 'final') || !record(value.blocks)
+    || (value.work !== undefined && !validWork(value.work))) return false
   const { template, blocks } = value
-  return template.sections.every(s => Object.hasOwn(blocks, s.id) ? isContent(blocks[s.id], s) : !s.required)
+  return Object.keys(blocks).every(id => template.sections.some(s => s.id === id))
+    && template.sections.every(s => Object.hasOwn(blocks, s.id) ? isContent(blocks[s.id], s) : !s.required)
 }
 
 export function cardFromMeta(meta: unknown): ReplyCard | undefined {

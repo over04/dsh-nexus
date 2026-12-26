@@ -33,7 +33,18 @@ await writeFile(join(fixture, 'index.js'), [
   'class Offline extends LlmAdapter {',
   '  async listModels() { return [{ provider, id: "alpha", name: "Fixture Alpha" }, { provider, id: "beta", name: "Fixture Beta" }] }',
   '  async resolveModel(_, id) { return { provider, id, name: id, reasoning: { efforts: [{ id: "high", name: "High" }], defaultEffort: "high" } } }',
-  '  async *stream() {',
+  '  goals = new Set()',
+  '  async *stream(request) {',
+  '    if (request.tools?.some(t => t.name === "nexus_tasks") && !this.goals.has(request.sessionId)) {',
+  '      this.goals.add(request.sessionId)',
+  '      const block = { type: "tool-call", id: "fixture-goal", name: "nexus_tasks",',
+  '        arguments: JSON.stringify({ action: "create", kind: "goal", title: "Fixture board goal", revision: 0 }) }',
+  '      yield { type: "block-start", index: 0, blockType: block.type }',
+  '      yield { type: "tool-call-delta", index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }',
+  '      yield { type: "block-end", index: 0, block }',
+  '      yield { type: "finish", reason: { kind: "tool-calls" } }',
+  '      return',
+  '    }',
   '    yield { type: "block-start", index: 0, blockType: "text" }',
   '    yield { type: "text-delta", index: 0, text: "Nexus browser fixture OK" }',
   '    yield { type: "block-end", index: 0, block: { type: "text", text: "Nexus browser fixture OK" } }',
@@ -91,6 +102,9 @@ try {
       await click(page.locator('.nexus-gear'))
       const region = page.locator('.nexus-config')
       await region.waitFor({ state: 'visible' })
+      const tabs = region.locator('.nexus-settings-tabs')
+      await tabs.getByRole('tab', { name: 'Dispatch', selected: true }).waitFor()
+      assert.deepEqual(await tabs.getByRole('tab').allTextContents(), ['Dispatch', 'Task board', 'Card templates'])
       if (limitsOnly) {
         const open = () => click(region.locator('.nexus-limit-trigger'))
         await open()
@@ -125,6 +139,8 @@ try {
       }
       await click(region.locator('.nexus-add'))
       const dialog = page.locator('dialog.nexus-dialog[open]')
+      await dialog.getByRole('listbox').waitFor()
+      assert.equal(await dialog.locator('select,option,optgroup,datalist').count(), 0)
       for (const name of [/Fixture Alpha/, /Fixture Beta/]) {
         const option = dialog.getByRole('option', { name })
         await option.waitFor()
@@ -143,6 +159,38 @@ try {
       await dialog.waitFor({ state: 'hidden' })
       await region.locator('.nexus-map').getByText('Fixture Alpha', { exact: true }).waitFor()
       await region.locator('.nexus-map').getByText('Fixture Beta', { exact: true }).waitFor()
+      await click(tabs.getByRole('tab', { name: 'Task board' }))
+      const boardSettings = region.locator('.nexus-board-settings')
+      await boardSettings.getByRole('switch').first().waitFor()
+      const phase = `Fixture phase ${viewport.width}`
+      await click(boardSettings.getByRole('button', { name: 'Add phase' }))
+      await dialog.getByLabel('Phase name').fill(phase)
+      await dialog.getByLabel('Tool names').fill('fixture_inspect')
+      await click(dialog.getByRole('button', { name: 'Save', exact: true }))
+      await dialog.waitFor({ state: 'hidden' })
+      await boardSettings.getByText(phase, { exact: true }).waitFor()
+      await click(tabs.getByRole('tab', { name: 'Card templates' }))
+      const templates = region.locator('.nexus-template-settings')
+      for (const moment of ['decision', 'final']) await templates.locator(`[data-moment=${moment}]`).waitFor()
+      await click(templates.getByRole('button', { name: 'Edit a copy · Choose a plan' }))
+      const studio = dialog.locator('.nxs-studio')
+      const templateName = `Fixture decision ${viewport.width}`
+      await studio.getByLabel('Template name').fill(templateName)
+      await click(studio.locator('.nxs-header').getByRole('button', { name: 'Schema', exact: true }))
+      const schema = studio.locator('.nxs-schema textarea')
+      const draft = JSON.parse(await schema.inputValue())
+      assert.equal(draft.mode, 'interactive')
+      assert(draft.ui.some(node => node.type === 'choices'))
+      await schema.fill('{')
+      assert(await studio.locator('.nxs-operations .nexus-save').isDisabled())
+      await schema.fill(JSON.stringify(draft))
+      await click(studio.locator('.nxs-operations').getByRole('button', { name: 'Preview', exact: true }))
+      await studio.locator('[data-mode=preview] [data-component=choices]').waitFor()
+      await click(studio.locator('.nxs-operations .nexus-save'))
+      await dialog.waitFor({ state: 'hidden' })
+      await templates.getByText(templateName, { exact: true }).waitFor()
+      await click(tabs.getByRole('tab', { name: 'Task board' }))
+      await boardSettings.getByText(phase, { exact: true }).waitFor()
       await click(region.locator('.nexus-config-heading button').first())
       await page.locator('.nexus-gear').waitFor()
       const editor = page.locator('[contenteditable=true]').first()
@@ -150,8 +198,19 @@ try {
       await editor.press('Enter')
       await page.getByRole('paragraph').filter({ hasText: /^Nexus browser fixture OK$/ }).waitFor()
       await page.locator('.nexus-gear').waitFor()
+      await click(page.locator('.nexus-board-trigger'))
+      const board = page.locator(viewport.width >= 900 ? '.nexus-board-pane' : 'dialog.nexus-board-dialog[open]')
+      const goal = board.locator('.nx-session[data-current=true] .nx-task-name[title="Fixture board goal"]')
+      await goal.waitFor()
+      const search = board.locator('.nx-search input')
+      await search.fill('unmatched-branch')
+      await goal.waitFor({ state: 'hidden' })
+      await search.fill('Fixture board goal')
+      await goal.waitFor()
+      await click(goal)
+      await board.locator('.nx-detail .nexus-reply').first().waitFor()
       assert.deepEqual(failures, [])
-      console.log(`DSH ${version}: Chromium ${viewport.width}px, preset menu, gear, real catalog, model multi-select, modal, back and offline turn OK`)
+      console.log(`DSH ${version}: Chromium ${viewport.width}px: preset menu, model selection, phase save, card schema/preview, real task turn and board search OK`)
     } catch (error) {
       throw new Error(`${error.message}\nVisible text: ${(await page.locator('body').innerText()).slice(0, 1500)}\nClient errors: ${failures.join('; ')}`, { cause: error })
     } finally { await page.close() }

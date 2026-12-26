@@ -1,18 +1,7 @@
 import type { Agent, Host, ToolRun } from './host'
-import type { WorkerIsolation, WorkerMode } from './shared'
 
-export interface WorkerMandate {
-  /** Nexus root, even for a nested worker. */
-  parentId: string
-  mode: WorkerMode
-  isolation: WorkerIsolation
-  cwd?: string
-  branch?: string
-}
-
-// Shadow the preset contributions on this worker only. The host already sends
-// its final answer to the delegating agent when the turn settles.
-export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], mandate: WorkerMandate, fields?: () => string) {
+// The host delivers one completion notice per activation to the coordinator.
+export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], fields?: () => string) {
   const prompt = agent.ctx.systemPrompt
   const progress = prompt.section({ name: 'behavior:progress-updates', order: 100, text: '' })
   const identity = prompt.context({
@@ -23,19 +12,14 @@ export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], man
     },
   })
   const scope = prompt.context({
-    name: 'nexus:worker-mandate', order: 122, required: true, interpolate: false,
+    name: 'nexus:collaboration', order: 122, required: true, interpolate: false,
     text: () => {
       const lines = [
-        'Investigate within the assignment. Coordinate only with active peers. Escalate uncertain trade-offs before making a consequential change.',
-        'Report succinctly: conclusion; key changes or evidence; boundary decisions with locations and reasons; unresolved choices for the coordinator. Omit empty headings.',
-        'Only verify directly affected paths. Do not repeat successful checks, narrate test runs or include private reasoning. Report failures that affect the result.',
-        'Do not prompt the user or change host/plugin settings.',
+        'Use nexus_tasks to read and update your assigned branch only. Do not change another agent’s branch.',
+        'Coordinate with active peers. Report blockers and decisions only to the coordinator in your final reply; never ask or decide for the user.',
+        'Include conclusions, changes and evidence. Verify only affected paths and do not repeat successful checks.',
       ]
       if (fields) lines.push('Cover these delivery fields where relevant: ' + fields())
-      if (mandate.mode === 'readonly') lines.push('Read-only assignment.')
-      if (mandate.isolation === 'worktree') {
-        lines.push(`Worktree: ${mandate.cwd ?? ''}${mandate.branch ? ` (${mandate.branch})` : ''}`)
-      }
       return lines.join('\n')
     },
   })
@@ -45,7 +29,7 @@ export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], man
 export function bindPeerMessages(
   ctx: Host,
   workers: ReadonlyMap<Agent, { rootId: string }>,
-  live: ReadonlySet<string>,
+  live: { has(id: string): boolean },
 ) {
   // A name lookup can yield after the guard. Cancel the native delivery if its
   // recipient stops working in the meantime, before DSH can cold-resume it.
