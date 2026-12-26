@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Nexus · Coordinator",
-    "description": "Nexus coordinates tasks and delegates them to workers using the selected preset."
-  }
-}
