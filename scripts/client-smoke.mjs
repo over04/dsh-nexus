@@ -55,7 +55,9 @@ try {
   assert(!body.includes('暂无已授权的子代理模型') && !body.includes('contextMenus'))
   assert(body.includes('settings.agentPreset') && body.includes('nexus-preset-description'))
   assert(!body.includes('nexus-badge') && body.includes('followParent'))
-  assert(body.includes('dsw-icon-check-outline-regular') && body.includes('--dsw-specific-menu'))
+  assert(body.includes('dsw-icon-check-outline-regular') && body.includes('--dsw-alias-bg-layer-2'))
+  for (const entry of ['nexus-board-trigger', 'sidebar.right.pane.tab', 'conversation.input.dock', 'conversation.chat.turnTail',
+    'nexus-template-manager', 'nexus-decision-reopen', 'nexus-reply-item']) assert(body.includes(entry), entry)
   assert.doesNotMatch(body, /nexus-models|nexus-popover|effortLow|\.selectModel\(|\.selectModelByUser\(|\.select\(/)
   assert.doesNotMatch(body, /(?:createElement|h)\(\s*["'](?:select|option|optgroup|datalist)["']|\b(?:alert|confirm|prompt|showPicker)\s*\(/)
   console.log(`DSH ${version}: Nexus ${row.rev} served; compact preset bar, bundle config, dispatch canvas and dialogs present`)

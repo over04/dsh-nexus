@@ -1,10 +1,13 @@
 import type { ZodType } from 'zod'
 import type { Choice, Preset, Route, WorkerIsolation, WorkerMode } from './shared'
 import type { Admission, contextWindows } from './runtime-context'
+import type { Template, ReplyCard } from './reply'
+import type { MonitorHost } from './monitor'
 
 // Structural subset shared by the supported DSH distributions. No second copy of Cordis.
 export interface Agent {
   readonly id: string
+  inject(message: { role: 'user'; id: string; source: { kind: string; form: 'notice'; summary: string }; content: { type: 'text'; text: string }[] }): void
   readonly status: 'running' | 'idle'
   readonly runtimeContext?: unknown
   readonly options?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string }
@@ -32,6 +35,8 @@ export interface Agent {
 export interface Assignment {
   description: string
   prompt: string
+  verification?: string
+  persistentTests?: 'update' | 'none'
   name?: string
   mode?: WorkerMode
   isolation?: WorkerIsolation
@@ -51,6 +56,10 @@ export interface Activation {
 }
 
 export interface Dispatch {
+  ask(agent: Agent, input: unknown, signal: AbortSignal): Promise<string>
+  template(sessionId: string): Template
+  canRender(sessionId: string): boolean
+  deliver(agent: Agent, input: unknown): ReplyCard
   budget(sessionId: string): { limit?: number; used: number }
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
   models(agent: Agent): Promise<(Route & { scenario?: string })[]>
@@ -61,6 +70,7 @@ export interface Dispatch {
 
 export interface ToolRun {
   agent?: Agent
+  concludeTurn?(): void
   signal: AbortSignal
   arguments?: unknown
 }
@@ -86,7 +96,8 @@ export interface SubagentEndEvent extends SubagentRunEvent {
   readonly lastAssistantMessage?: readonly { readonly type: string; readonly text?: string }[]
 }
 
-export interface Host {
+export type Host = NexusHost & MonitorHost
+interface NexusHost {
   agents: { get(id: string): Agent | undefined; turnBoundaryOf(session: object): { lastTurn: number; openTurnStartSeq?: number | null } }
   agentPresets: { composedPreset(ctx: Agent['ctx']): string | undefined; list(): Promise<(Preset & { broken?: unknown })[]> }
   tools: {
@@ -105,6 +116,7 @@ export interface Host {
     }): Promise<{ childId?: string; name: string }>
   }
   get(key: 'sessionController'): { resolveAgent(id: string): Promise<{ agent?: Agent }> } | undefined
+  get(key: 'jobs'): ReturnType<NonNullable<MonitorHost['get']>>
   get(key: 'subagentModelSelection'): { defaultRoute?(): Route | undefined } | undefined
   get(key: 'workingDirectory'): {
     get(session: object): string
@@ -131,6 +143,7 @@ export interface Host {
   provide(key: 'nexusDispatch', service: Dispatch): () => void
   effect(setup: () => () => void | Promise<void>): void
   on(key: 'agent/created' | 'agent/disposed', fn: (event: { agent: Agent }) => void): void
+  on(key: 'agent/turn-stopping', fn: (event: { agent: Agent; turn: number; signal: AbortSignal }) => void): void
   on(key: 'agent/status', fn: (event: { agent: Agent; status: 'running' | 'idle' }) => void): void
   on(key: 'agent-preset/selected', fn: (id: string, preset: string) => void): void
   on(key: 'tools/change', fn: () => void): void

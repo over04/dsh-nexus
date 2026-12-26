@@ -1,6 +1,7 @@
 // Minimal coordinator surface: dispatch, messaging, interruption, discovery and result retrieval.
 export const coreCoordinatorTools = [
   'subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result',
+  'nexus_decide', 'nexus_deliver',
 ] as const
 
 export const modelDiscoveryTool = 'list_subagent_models'
@@ -11,6 +12,7 @@ export const coordinatorTools: readonly string[] = [...coreCoordinatorTools, mod
 // Tools stripped from Nexus-spawned workers (and their descendants) so Nexus remains the
 // single human-facing gateway and workers cannot mutate host configuration or block on wait loops.
 export const workerDeniedTools: readonly string[] = [
+  'nexus_decide', 'nexus_deliver',
   'ask_user_question',
   'plan', 'enter_plan_mode', 'exit_plan_mode',
   'present',

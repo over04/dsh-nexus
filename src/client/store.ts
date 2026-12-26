@@ -1,7 +1,12 @@
-import { configOf, isDispatchValue, isModelSetting, matchesConfig, maxProfileName, path, profileById, sameRoute } from '../shared.ts'
+import type { Template } from '../reply.ts'
+import {
+  configOf, isDispatchValue, isModelSetting, matchesConfig, maxProfileName, path, profileById, sameRoute,
+  upsertTemplate, validTemplateId, validTemplates,
+} from '../shared.ts'
 import type { ConfigChange, ProfileAction, ProfileLibrary, Snapshot, Route, Preset } from '../shared.ts'
+import { record } from '../templates.ts'
 
-export type Change = ConfigChange & { profile?: ProfileAction }
+export type Change = ConfigChange & { profile?: ProfileAction; templateOverride?: string | null; saveTemplate?: Template }
 export type SettingsError = 'retry' | 'stale' | 'locked' | 'unavailable' | 'session' | 'models' | 'effort' | 'preset'
   | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed' | 'duplicate' | 'last'
 type LoadState = { data?: Snapshot; busy: boolean; pending?: Change; error?: SettingsError }
@@ -16,9 +21,6 @@ export function settingsTransport(carrier: { __DSH_TRANSPORT__?: { fetch?: Trans
   }
 }
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 function route(value: unknown): value is Route {
   return record(value) && typeof value.provider === 'string' && !!value.provider && typeof value.model === 'string' && !!value.model
 }
@@ -26,8 +28,9 @@ function preset(value: unknown): value is Preset {
   return record(value) && typeof value.id === 'string' && (value.name === undefined || typeof value.name === 'string')
     && (value.description === undefined || typeof value.description === 'string')
 }
-function preference(value: Record<string, unknown>) {
+function preference(value: Record<string, unknown>, templates?: Template[]) {
   return typeof value.preset === 'string' && Array.isArray(value.models) && value.models.every(route)
+    && validTemplateId(value.templateId, templates)
     && (value.dispatchLimit === undefined || isDispatchValue(value.dispatchLimit))
     && value.models.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)
     && (value.modelSettings === undefined || (Array.isArray(value.modelSettings) && value.modelSettings.every(isModelSetting)
@@ -37,16 +40,20 @@ function preference(value: Record<string, unknown>) {
     && (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string')
 }
 function validLibrary(library: unknown): library is ProfileLibrary {
-  return record(library) && typeof library.revision === 'number' && Number.isSafeInteger(library.revision) && library.revision >= 0
+  if (!record(library) || (library.templates !== undefined && !validTemplates(library.templates))) return false
+  const { templates } = library
+  return typeof library.revision === 'number' && Number.isSafeInteger(library.revision) && library.revision >= 0
     && Array.isArray(library.profiles) && library.profiles.every(p => record(p) && typeof p.id === 'string' && !!p.id
-      && typeof p.name === 'string' && p.name.length <= maxProfileName && preference(p))
+      && typeof p.name === 'string' && p.name.length <= maxProfileName && p.templateOverride === undefined && preference(p, templates))
     && library.profiles.some(p => p.id === library.defaultId)
     && new Set(library.profiles.map(p => p.id)).size === library.profiles.length
 }
-function valid(value: unknown): value is Snapshot {
-  return record(value) && preference(value) && typeof value.revision === 'number'
+function valid(value: unknown, standalone: boolean): value is Snapshot {
+  if (!record(value) || (value.library !== undefined && !validLibrary(value.library))) return false
+  return preference(value, value.library?.templates) && typeof value.revision === 'number'
     && Number.isSafeInteger(value.revision) && value.revision >= 0 && typeof value.locked === 'boolean'
-    && (value.library === undefined ? value.profileId === undefined : (validLibrary(value.library) && typeof value.profileId === 'string'))
+    && (value.library === undefined ? value.profileId === undefined : typeof value.profileId === 'string')
+    && (standalone ? value.templateOverride === undefined : validTemplateId(value.templateOverride, value.library?.templates))
     && Array.isArray(value.presets) && value.presets.every(preset)
     && (value.defaultModel === undefined || route(value.defaultModel))
     && (value.dispatchCount === undefined || isDispatchValue(value.dispatchCount))
@@ -63,17 +70,48 @@ function problem(status: number, value: unknown): SettingsError {
   return 'unavailable'
 }
 
-// A revision increase alone is not an acknowledgement: both the route order and the exact
-// provider matter, including when two providers publish identical names and model IDs.
+function sameTemplates(expected: Template[] = [], actual: Template[] = []) {
+  return expected.length === actual.length && expected.every((t, i) => {
+    const row = actual[i]
+    return t.id === row.id && t.name === row.name && t.sections.length === row.sections.length
+      && t.sections.every((section, j) => {
+        const other = row.sections[j]
+        return section.id === other.id && section.title === other.title && section.kind === other.kind
+          && section.required === other.required && section.limit === other.limit && section.highlight === other.highlight
+      })
+  })
+}
+
+// Template saves and session overrides are independent operations, not profile patches.
+function independent(change: Change) {
+  return !!change.saveTemplate || change.templateOverride !== undefined
+}
+
+// A revision increase alone is not an acknowledgement. Check the actual scope and contents.
 function confirms(before: Snapshot, change: Change, after: Snapshot, standalone: boolean) {
   if (after.revision !== before.revision + 1) return false
   const op = change.profile
+  const reset = op?.kind === 'use' || op?.kind === 'create' || (standalone && op?.kind === 'delete')
+  const override = change.templateOverride === undefined ? before.templateOverride : change.templateOverride ?? undefined
+  if (after.templateOverride !== (reset ? undefined : override)) return false
   const prev = before.library, book = after.library
   if (prev) {
     if (!book || !after.profileId) return false
+    const templates = change.saveTemplate ? upsertTemplate(change.saveTemplate, prev.templates) : prev.templates
+    if (!sameTemplates(templates, book.templates)) return false
+    if (independent(change)) {
+      return book.revision === prev.revision + (change.saveTemplate ? 1 : 0)
+        && before.profileId === after.profileId && matchesConfig(before, after)
+        && prev.defaultId === book.defaultId && prev.profiles.length === book.profiles.length
+        && prev.profiles.every((p, i) => {
+          const row = book.profiles[i]
+          return p.id === row.id && p.name === row.name && matchesConfig(p, row)
+        })
+    }
     const selected = profileById(book, after.profileId)
     const source = profileById(prev, before.profileId)
     const linked = source && matchesConfig(source, before)
+    if (change.templateId !== undefined && !linked) return false
     const writesBook = op?.kind !== 'use' && (op || linked)
     if (writesBook && book.revision !== prev.revision + 1) return false
     if (!writesBook && (op || !source) && book.revision !== prev.revision) return false
@@ -90,7 +128,7 @@ function confirms(before: Snapshot, change: Change, after: Snapshot, standalone:
     if (before.profileId !== after.profileId) return false
     if (op?.kind === 'rename' && selected?.name !== op.name.trim()) return false
     if (op?.kind === 'default' && book.defaultId !== after.profileId) return false
-  } else if (op) return false
+  } else if (op || independent(change) || change.templateId !== undefined) return false
   return matchesConfig(configOf(before, change), after)
 }
 
@@ -108,7 +146,7 @@ export class SessionSettings {
   private current: LoadState = { busy: false }
   private listeners = new Set<() => void>()
   private abort?: AbortController
-  private queued?: Change
+  private readonly queued: Change[] = []
   private queuedReload = false
   private activeLoop?: Promise<void>
   private owners = 0
@@ -166,14 +204,16 @@ export class SessionSettings {
   }
   dispose() {
     this.drafts.clear()
-    this.queued = undefined; this.queuedReload = false; this.abort?.abort(); this.lifetime.abort(); this.listeners.clear()
+    this.queued.length = 0; this.queuedReload = false; this.abort?.abort(); this.lifetime.abort(); this.listeners.clear()
   }
   load(change?: Change, invalidate = false): Promise<void> {
     if (change && !this.current.data) return this.activeLoop ?? Promise.resolve()
     if (this.current.busy && this.activeLoop) {
       if (change) {
         if (change.profile || this.current.pending?.profile) return this.activeLoop
-        this.queued = mergeChange(this.queued, change)
+        const last = this.queued.at(-1)
+        if (last && !independent(last) && !independent(change)) this.queued[this.queued.length - 1] = mergeChange(last, change)
+        else this.queued.push(change)
         this.set({ ...this.current, pending: mergeChange(this.current.pending, change) })
       } else if (invalidate || this.current.pending) {
         this.queuedReload = true
@@ -203,7 +243,7 @@ export class SessionSettings {
       })
       const value: unknown = await response.json().catch(() => undefined)
       if (!response.ok) return { error: problem(response.status, value) }
-      return valid(value) ? { data: value } : { error: 'response' }
+      return valid(value, !this.id) ? { data: value } : { error: 'response' }
     } catch {
       return { error: 'retry' }
     }
@@ -225,17 +265,17 @@ export class SessionSettings {
         if (ack) selection = outcome.data
         // A queued write is conditional on the preceding, fully matched acknowledgement.
         // Verify the final write in the batch against a separate, uncached read.
-        if (ack && this.queued) {
+        if (ack && this.queued.length) {
           data = outcome.data
-          change = this.queued
-          this.queued = undefined
+          change = this.queued.shift()
           continue
         }
         error = outcome.error ?? (ack ? undefined : 'unconfirmed')
         if (error === 'locked' && change.preset !== undefined) {
           // The first turn can lock the preset while saving. Only drop the locked field.
-          const { preset: _locked, ...remaining } = mergeChange(change, this.queued ?? {})
-          this.queued = Object.keys(remaining).length ? remaining : undefined
+          const first = this.queued[0]
+          const { preset: _locked, ...remaining } = first && !independent(first) ? mergeChange(change, this.queued.shift()!) : change
+          if (Object.keys(remaining).length) this.queued.unshift(remaining)
           change = undefined
           error = undefined
         }
@@ -251,7 +291,8 @@ export class SessionSettings {
       } while (this.queuedReload)
       const fresh = read.data && (!data || (read.data.library?.revision ?? 0) >= (data.library?.revision ?? 0)
         && (read.data.revision > data.revision || (read.data.revision === data.revision
-          && read.data.profileId === data.profileId && matchesConfig(data, read.data))))
+          && read.data.profileId === data.profileId && data.templateOverride === read.data.templateOverride
+          && matchesConfig(data, read.data))))
         ? read.data : undefined
       if (change && data) {
         const verified = fresh && confirms(data, change, fresh, !this.id)
@@ -259,13 +300,12 @@ export class SessionSettings {
         if (!verified) error ??= read.error ?? (fresh && fresh.revision > data.revision + 1 ? 'stale' : 'unconfirmed')
       } else if (!fresh) error = read.error ?? 'stale'
       data = fresh ?? data
-      if (error || !this.queued) {
-        this.queued = undefined
+      if (error || !this.queued.length) {
+        this.queued.length = 0
         this.set({ data, busy: false, ...(error ? { error } : {}) })
         return
       }
-      change = this.queued
-      this.queued = undefined
+      change = this.queued.shift()
     }
   }
 }

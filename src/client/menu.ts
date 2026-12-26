@@ -40,10 +40,12 @@ function focusRow(menu: HTMLElement, row: HTMLButtonElement) {
   else if (bottom > menu.scrollTop + menu.clientHeight - 4) menu.scrollTop = bottom - menu.clientHeight + 4
 }
 
+export type MenuBadge = { label: string; tone?: 'default' | 'locked' }
+
 interface MenuProps {
   label: string; current?: string; busy: boolean; children?: ReactNode
   actions?: boolean; Portal?: ComponentType<{ children?: ReactNode }>
-  items: { id: string; name: string; description?: string; disabled?: boolean }[]
+  items: { id: string; name: string; description?: string; disabled?: boolean; badges?: MenuBadge[]; dialog?: boolean }[]
   choose(id: string): void
 }
 
@@ -145,11 +147,14 @@ export function createPresetMenu(React: typeof import('react')) {
     const popup = open && h('div', { ref: panel, id, role: 'menu', className: 'nexus-menu', 'aria-label': label,
       'data-menu-material': 'translucent', onKeyDown: keyDown, onContextMenu: noSystemMenu },
       items.map(item => h('button', { type: 'button', key: item.id, tabIndex: -1, disabled: item.disabled,
+        'aria-haspopup': item.dialog ? 'dialog' : undefined,
         role: actions ? 'menuitem' : 'menuitemradio', 'aria-checked': actions ? undefined : current === item.id,
         className: 'nexus-item', onClick: () => { close(); if (item.id !== current) choose(item.id) } },
         h('span', { className: 'nexus-preset-label' },
           h('span', { className: 'nexus-preset-copy' },
-            h('span', { className: 'nexus-preset-name' }, item.name),
+            h('span', { className: 'nexus-status' },
+              h('span', { className: 'nexus-preset-name', title: item.name }, item.name),
+              item.badges?.map(badge => h('span', { key: badge.label, className: 'nexus-tag', 'data-tone': badge.tone }, badge.label))),
             item.description && h('span', { className: 'nexus-preset-description' }, item.description))),
         current === item.id && icon('dsw-icon-check-outline-regular', 14, 'nexus-preset-check'))))
     return h(React.Fragment, null,

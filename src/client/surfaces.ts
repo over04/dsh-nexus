@@ -1,0 +1,206 @@
+import { cardFromMeta, isCard } from '../card-data.ts'
+import type { ReplyCard } from '../reply.ts'
+import { record } from '../templates.ts'
+import { presetId } from '../shared.ts'
+import { createBoard } from './board.ts'
+import { createCard } from './cards.ts'
+import { createDecision } from './decision.ts'
+import { createLiveStore } from './live-store.ts'
+import { createModal } from './modal.ts'
+import { settingsTransport } from './store.ts'
+import type { Client, DocumentPortal, SlotProps } from './index.ts'
+import type { Translate } from './models.ts'
+
+const boardKind = 'nexusboard', boardKey = 'dsh-nexus/board', cardKey = 'nexus-delivery'
+interface ChatEvent {
+  type: string; surfaceOp?: string
+  data: { turn: number; meta?: unknown; interrupted?: boolean; message?: { isError?: boolean; content?: unknown[] } }
+}
+interface Match { event: ChatEvent }
+interface TurnCard { turn: number; card?: ReplyCard }
+function readCard(_: unknown, { event }: Match): TurnCard {
+  return { turn: event.data.turn, card: cardFromMeta(event.data.meta) }
+}
+
+// The Conversation assembler owns paging, forks and replacement windows. Attach only the
+// settled card to its own turn; never reconstruct an old reply from the current template.
+export const cardDefinition = {
+  kind: cardKey,
+  match({ type, data }: ChatEvent) {
+    if (type !== 'tool/result' || data.message?.isError || !record(data.meta) || data.meta.nexusDelivery !== 1 || !data.meta.terminal) return null
+    return { id: String(data.turn), role: 'start' }
+  },
+  start: readCard, update: readCard,
+  buildLocationData({ state }: { state?: TurnCard }, scope: string) {
+    return scope === 'turn' && state?.card ? { kind: 'turn', turn: state.turn, key: cardKey, value: state.card } : null
+  },
+}
+
+const noteKey = 'nexus-delivery-note'
+interface DeliveryNote { turn: number; text: string }
+function deliveryText({ data }: ChatEvent) {
+  return data.message?.content?.flatMap(b => record(b) && b.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n').trim() ?? ''
+}
+
+// Claim only a settled Nexus delivery containing plain text and one call. Other steps,
+// interrupted output and richer messages stay with the native assistant renderer.
+export const noteDefinition = {
+  kind: noteKey, target: 'chat',
+  match(event: ChatEvent) {
+    if (event.type !== 'assistant/message' || event.surfaceOp !== 'append' || event.data.interrupted) return null
+    const blocks = event.data.message?.content
+    if (!Array.isArray(blocks) || blocks.length < 2) return null
+    let deliver = false
+    for (const b of blocks) {
+      if (!record(b)) return null
+      if (b.type === 'text' && typeof b.text === 'string') continue
+      if (deliver || b.type !== 'tool-call' || b.name !== 'nexus_deliver') return null
+      deliver = true
+    }
+    return deliver && deliveryText(event) ? { id: String(event.data.turn), role: 'start', exclusive: true } : null
+  },
+  start(_: unknown, { event }: Match) { return { turn: event.data.turn, text: deliveryText(event) } },
+  update({ state }: { state: DeliveryNote }, { event }: Match) {
+    return { turn: state.turn, text: state.text + '\n\n' + deliveryText(event) }
+  },
+  buildLocationData({ state }: { state?: DeliveryNote }, scope: string) {
+    return scope === 'turn' && state ? { kind: 'turn', turn: state.turn, key: noteKey, value: state.text } : null
+  },
+  buildViewNode: () => null,
+}
+
+interface Pane {
+  openTabIn(sessionId: string, kind: string): string | undefined
+  openResource(address: string, options?: { params: { line: number } }): void
+}
+export interface SurfaceServices {
+  sidebarRight: Pane
+  sidebarRightTabs: { register(entry: { id: string; kind: string; title(): string }): () => void }
+  uiWorkspace: { openSession(address: { parentSessionId: string; childSessionId: string; mode: 'continuable' }): void }
+  uiConversation: { events: { register(def: typeof cardDefinition | typeof noteDefinition): () => void } }
+}
+interface Tail {
+  t: Translate; openFile(path: string, options?: { line: number }): void
+  turn: { data: { get(key: string): unknown } }
+}
+type Seat = 'trigger' | 'dock' | 'panel'
+
+// DSH session file addresses retain workspace-relative resolution and encode path components separately.
+export function fileAddress(sessionId: string, file: string, hostId?: string) {
+  const path = file.replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
+  const encode = (part: string) => encodeURIComponent(part).replace(/%3A/gi, ':')
+  const query = hostId ? '?host=' + encodeURIComponent(hostId) : ''
+  return 'dsh-resource://file/session/' + encode(sessionId) + '/' + path.split('/').map(encode).join('/') + query
+}
+
+interface EntryProps { sessionId: string; hostId?: string; t: Translate; Portal: DocumentPortal }
+
+export function createSurfaces(React: typeof import('react'), ctx: Client, locale: 'dsh.nexus', fallbackPortal: DocumentPortal) {
+  const h = React.createElement
+  const { Board, Trigger, Anchor } = createBoard(React)
+  const Decision = createDecision(React), Card = createCard(React), Modal = createModal(React)
+  let sidebar: Pane | undefined, workspace: SurfaceServices['uiWorkspace'] | undefined
+  let cards = false
+  const feed = createLiveStore(settingsTransport(window), () => cards)
+  ctx.effect(() => () => feed.dispose())
+  ctx.on('connection/reset', () => feed.refresh())
+  function Live({ sessionId, hostId, t, seat, Portal }: EntryProps & { seat: Seat }) {
+    const source = React.useMemo(() => feed.source(sessionId), [sessionId])
+    const { update, error } = React.useSyncExternalStore(source.subscribe, source.snapshot)
+    const [modal, setModal] = React.useState(false)
+    const [notice, setNotice] = React.useState<'visitError' | 'fileError'>()
+    React.useEffect(() => {
+      if (!notice) return
+      const timer = setTimeout(() => setNotice(undefined), 4000)
+      return () => clearTimeout(timer)
+    }, [notice])
+    if (!update) return seat === 'dock' ? null : error ? h('span', { role: 'alert', className: 'nexus-field-error' }, t('liveError'))
+      : h('span', { className: 'nexus-model-loader', role: 'status', 'aria-label': t('loading') })
+    const { activity, decision } = update
+    const props = {
+      activity, t,
+      open() {
+        if (sidebar && window.matchMedia('(min-width: 900px)').matches) {
+          try { if (sidebar.openTabIn(sessionId, boardKind)) return } catch { /* No adopted view. */ }
+        }
+        setModal(true)
+      },
+      async stop(id: string) {
+        const result = await ctx.remote.subagents.interruptByUser(id)
+        if (!result.ok || !result.value.accepted) throw new Error('Not accepted')
+      },
+      visit(id: string) {
+        try {
+          if (!workspace) throw new Error()
+          workspace.openSession({ parentSessionId: sessionId, childSessionId: id, mode: 'continuable' })
+          setModal(false)
+        } catch { setNotice('visitError') }
+      },
+      openFile(file: string, line?: number) {
+        try {
+          if (!sidebar) throw new Error()
+          sidebar.openResource(fileAddress(sessionId, file, hostId), line ? { params: { line } } : undefined)
+          setModal(false)
+        } catch { setNotice('fileError') }
+      },
+    }
+    const content = () => h(React.Fragment, null, (error || notice) && h('div', { role: 'alert', className: 'nexus-field-error' },
+      t(notice ?? 'liveError')), h(Board, props))
+    if (seat === 'panel') return h('div', { className: 'nexus-board-pane' }, content())
+    return h(React.Fragment, null, seat === 'trigger' ? h(Trigger, props) : h(Anchor, props),
+      seat === 'dock' && decision && h(Decision, { t, decision, Portal, answer: input => feed.answer(sessionId, input) }),
+      modal && h(Portal, null, h(Modal, { wide: true, title: t('boardTitle'), closeLabel: t('close'),
+        onClose: () => setModal(false) }, content())))
+  }
+  function registerSeat(name: string, seat: Seat, key?: string) {
+    return ctx.slots.register({ name, locale, id: key ? undefined : boardKey, key }, function Seat(props: SlotProps) {
+      const { sessionId, t } = props
+      const selected = props.useProjection('agentPreset')
+      const hostId = props.useProjection('workingDirectoryHost')?.id
+      const session = props.useSessions(state => state.byId[sessionId])
+      const Portal = props.useDocumentPortal?.() ?? fallbackPortal
+      if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId) return null
+      return h(Live, { key: sessionId, sessionId, hostId, seat, t, Portal })
+    })
+  }
+  const dock = 'conversation.input.dock', tab = 'sidebar.right.pane.tab'
+  ctx.slots.inject(dock, () => registerSeat(dock, 'dock'))
+  ctx.inject(['uiWorkspace'], scope => scope.effect(() => {
+    workspace = scope.uiWorkspace
+    return () => { workspace = undefined }
+  }))
+  ctx.inject(['sidebarRight', 'sidebarRightTabs'], scope => {
+    const t = scope.locale.bind(locale)
+    scope.effect(() => scope.sidebarRightTabs.register({ id: boardKey, kind: boardKind, title: () => t('boardTitle') }))
+    scope.slots.inject(tab, () => {
+      const off = registerSeat(tab, 'panel', boardKey)
+      sidebar = scope.sidebarRight
+      return () => { sidebar = undefined; off() }
+    })
+  })
+  ctx.inject(['uiConversation'], scope => {
+    const name = 'conversation.chat.turnTail'
+    scope.slots.inject(name, () => {
+      const release = scope.uiConversation.events.register(cardDefinition)
+      const releaseNote = scope.uiConversation.events.register(noteDefinition)
+      const off = scope.slots.register({ name, id: cardKey, locale }, function Delivery({ t, turn, openFile }: Tail) {
+        const card = turn.data.get(cardKey)
+        const note = turn.data.get(noteKey)
+        const extra = typeof note === 'string' ? note : undefined
+        if (!isCard(card)) return extra ? h('div', { className: 'nexus-reply-intro' }, extra) : null
+        return h(Card, { card, t, extra, openFile: (file, line) => openFile(file, line ? { line } : undefined) })
+      })
+      cards = true
+      feed.refresh()
+      return () => { cards = false; off(); releaseNote(); release() }
+    })
+  })
+  const tool = 'tool.call.toolview'
+  for (const key of ['nexus_decide', 'nexus_deliver']) {
+    ctx.slots.inject(tool, () => ctx.slots.register({ name: tool, key, locale },
+      function Tool({ block, t }: { block: { isError?: boolean }; t: Translate }) {
+        return block.isError ? h('span', { className: 'nexus-field-error' }, t('invalid')) : null
+      }))
+  }
+  return function BoardEntry(props: EntryProps) { return h(Live, { ...props, seat: 'trigger' }) }
+}

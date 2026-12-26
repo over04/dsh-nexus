@@ -11,7 +11,11 @@ import type { Mutation } from './profiles'
 import type { Agent, Activation, Dispatch, Host, ToolRun } from './host'
 import { allowedCoordinatorTools, deniedWorkerTools } from './policy'
 import { bindRequestTools } from './request-tools'
-import { bindContextWindow, contextWindows } from './runtime-context'
+import { bindContextWindow, contextWindows, correctReply } from './runtime-context'
+import { createLiveFeed } from './live'
+import { createMonitor } from './monitor'
+import { getTemplate } from './templates'
+import { assembleCard } from './delivery'
 import { bindPeerMessages, bindWorkerPrompt } from './communication'
 import type { WorkerMandate } from './communication'
 import { startWorker } from './activation'
@@ -45,6 +49,8 @@ const workerRecord = z.strictObject({
 })
 const choice = z.strictObject({
   profileId: id.optional(),
+  templateId: id.optional(),
+  templateOverride: id.optional(),
   dispatchLimit: dispatchValue.optional(),
   dispatchCount: dispatchValue.optional(),
   preset: id,
@@ -199,6 +205,28 @@ export async function apply(ctx: Host) {
   ctx.effect(() => async () => { await Promise.all(locks.values()); await data.close() })
 
   const isNexus = (agent: Agent) => ctx.agentPresets.composedPreset(agent.ctx) === presetId && ctx.subagents.rootOf(agent) === agent
+  function coordinator(id: string) {
+    const agent = ctx.agents.get(id)
+    return agent && isNexus(agent) ? agent : undefined
+  }
+  function templateFor(id: string) {
+    const row = saved.get(id)
+    const book = readLibrary(data.global.get(), [])
+    const active = row ?? profileById(book)
+    return getTemplate(row?.templateOverride ?? active?.templateId, book.templates)
+  }
+  function activityFor(id: string) {
+    const workers = (saved.get(id)?.workers ?? []).map(({ id, name, label, status, startedAt, endedAt }) =>
+      ({ id, name, label, status, startedAt, endedAt }))
+    return monitor.snapshot(id, workers)
+  }
+  const live = createLiveFeed(coordinator, activityFor)
+  const monitor = createMonitor(ctx, agent => {
+    const rootId = childMandates.get(agent.id)?.parentId ?? ctx.subagents.rootOf(agent).id
+    return coordinator(rootId)?.id
+  }, live.changed)
+  ctx.effect(() => () => live.dispose())
+
   const locked = (agent: Agent) => {
     const turn = ctx.agents.turnBoundaryOf(agent.session)
     return turn.lastTurn > 0 || turn.openTurnStartSeq != null
@@ -259,6 +287,7 @@ export async function apply(ctx: Host) {
   function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot {
     return {
       ...configOf(current), profileId: current.profileId ?? initialProfileId, library: book,
+      ...(current.templateOverride ? { templateOverride: current.templateOverride } : {}),
       ...(agent ? { dispatchCount: current.dispatchCount ?? 0 } : {}),
       defaultModel: defaultModel(), revision: current.revision, presets, locked: !!agent && locked(agent),
       activeWorkers: (current.workers ?? []).filter(w => w.status === 'running' && liveWorkers.has(w.id)).length,
@@ -324,6 +353,7 @@ export async function apply(ctx: Host) {
         ...(nextModes ? { workerModes: nextModes } : {}),
       })
       await saved.put(parentId, next)
+      live.changed(parentId)
     })
   }
 
@@ -333,6 +363,8 @@ export async function apply(ctx: Host) {
   function detachCoordinator(agent: Agent) {
     const binding = coordinators.get(agent)
     if (!binding) return
+    live.clear(agent.id)
+    monitor.clear(agent.id)
     syncingMasks = true
     try {
       coordinators.delete(agent)
@@ -562,7 +594,8 @@ export async function apply(ctx: Host) {
         }
         return undefined
       })
-      const disposeContext = (!modeChanged && existing?.disposeContext) || bindWorkerPrompt(agent, ctx.subagents, mandate)
+      const disposeContext = (!modeChanged && existing?.disposeContext) || bindWorkerPrompt(agent, ctx.subagents, mandate,
+        () => JSON.stringify(templateFor(mandate.parentId).sections.filter(s => s.kind !== 'telemetry').map(s => s.title)))
       workers.set(agent, { rootId: mandate.parentId, mode: mandate.mode, deny, disposeMask, disposeGuard, disposeContext })
     } finally {
       syncingMasks = false
@@ -609,6 +642,7 @@ export async function apply(ctx: Host) {
     if (problem) return reply({ error: problem }, 422)
     const candidate = choice.parse({
       ...next, profileId: update.profileId, revision: current.revision + 1,
+      ...(update.templateOverride ? { templateOverride: update.templateOverride } : {}),
       ...(current.dispatchCount !== undefined ? { dispatchCount: current.dispatchCount } : {}),
       ...(current.workers ? { workers: current.workers } : {}),
       ...(current.workerModes ? { workerModes: current.workerModes } : {}),
@@ -646,8 +680,9 @@ export async function apply(ctx: Host) {
       try {
         const write = request.method === 'POST'
         if (write && request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') return reply({ error: 'invalid' }, 415)
-        const change = write ? mutation.parse(await request.json()) : undefined
         const params = new URL(request.url).searchParams
+        if (params.get('view') === 'live') return await live.fetch(id.parse(params.get('sessionId')), params, request)
+        const change = write ? mutation.parse(await request.json()) : undefined
         if (params.get('view') === 'profiles') {
           // The Plugins page has no Session binding. Never resolve or write the visible conversation here.
           if (change && (change.sessionId || !change.profileId || change.profile?.kind === 'use')) return reply({ error: 'invalid' }, 400)
@@ -728,6 +763,13 @@ export async function apply(ctx: Host) {
   }
 
   const dispatch: Dispatch = {
+    ask: live.ask,
+    template: templateFor,
+    canRender: live.canRender,
+    deliver(agent, input) {
+      if (coordinator(agent.id) !== agent) throw new Error('Session unavailable')
+      return assembleCard(templateFor(agent.id), input, activityFor(agent.id))
+    },
     budget(sessionId) {
       const row = saved.get(sessionId)
       return { limit: row?.dispatchLimit, used: row?.dispatchCount ?? 0 }
@@ -875,11 +917,16 @@ export async function apply(ctx: Host) {
         startingChildren.add(childId)
         if (worktree) worktreeInfos.set(childId, worktree)
 
+        const instructions = [job.prompt]
+        if (job.verification) instructions.push('Minimum verification only: ' + job.verification)
+        if (job.persistentTests) instructions.push(job.persistentTests === 'update'
+          ? 'Add or update only the focused persistent tests required by the assignment.'
+          : 'Use temporary verification only. Do not create persistent test files.')
         signal.throwIfAborted()
         const result = await startWorker(ctx.subagents, {
           provider: 'spawn', parent: agent, agentPreset: config.preset, signal, delivery: 'parent',
           childId,
-          label, prompt: [{ type: 'text', text: job.prompt }],
+          label, prompt: [{ type: 'text', text: instructions.join('\n\n') }],
           ...(job.name ? { name: job.name } : {}),
           ...(worktree ? { cwd: worktree.cwd } : {}),
           ...(maxDepth === undefined ? {} : { maxDepth }),
@@ -1047,6 +1094,11 @@ export async function apply(ctx: Host) {
       }
       return { workers: list }
     })
+  })
+  ctx.on('agent/turn-stopping', ({ agent, signal }) => {
+    if (signal.aborted || !isNexus(agent)) return
+    if (saved.get(agent.id)?.workers?.some(w => w.status === 'running' && liveWorkers.has(w.id))) return
+    correctReply(agent, windows)
   })
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     if (isNexus(agent)) {

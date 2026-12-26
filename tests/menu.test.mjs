@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { menuWidths, nextRow, placement } from '../src/client/menu.ts'
 import { presetText } from '../src/client/locale.ts'
+import { profileOptions } from '../src/client/settings.ts'
 import { availablePresets } from '../src/shared.ts'
 
 test('预设名和说明跟随 DSH 的语言，支持未来内置预设动态键，且不覆盖自定义元数据', () => {
@@ -23,6 +24,23 @@ test('预设名和说明跟随 DSH 的语言，支持未来内置预设动态键
   ])
   language.presetStandardDescription = 'Updated by DSH'
   assert.equal(presetText(items[0], t).description, 'Updated by DSH')
+})
+
+test('预设描述仅包含运行模式，默认和锁定状态使用独立徽章', () => {
+  const current = { id: 'a', name: '当前', preset: 'standard', models: [] }
+  const other = { id: 'b', name: '默认预设', preset: 'ptc', models: [] }
+  const data = { profileId: current.id, locked: true, preset: current.preset, models: [],
+    library: { defaultId: other.id, profiles: [current, other] },
+    presets: [{ id: 'standard', name: '标准' }, { id: 'ptc', name: '编程' }] }
+  const t = key => ({ defaultProfile: '默认', lockedTag: '已锁定' })[key] ?? key
+  const options = profileOptions(data, t, t)
+  assert.equal(options.current, current.id)
+  assert.deepEqual(options.items, [
+    { id: 'a', name: '当前', description: '标准', disabled: false, badges: [] },
+    { id: 'b', name: '默认预设', description: '编程', disabled: true, badges: [
+      { label: '默认', tone: 'default' }, { label: '已锁定', tone: 'locked' },
+    ] },
+  ])
 })
 
 test('捏合放大时最小宽度不能覆盖可见区域的最大宽度', () => {

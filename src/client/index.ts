@@ -8,9 +8,16 @@ import { createSettings } from './settings'
 import { SessionSettings, settingsTransport } from './store'
 import type { Transport } from './store'
 import { css } from './style'
+import { createSurfaces } from './surfaces'
+import type { SurfaceServices } from './surfaces'
+import { createEditor, css as editorCss } from './editor'
+import { css as cardsCss } from './cards'
+import { css as boardCss } from './board'
+import { css as decisionCss } from './decision'
 
 type ReactApi = typeof import('react')
 type PortalProps = { children?: ReactNode }
+export type DocumentPortal = ComponentType<PortalProps>
 type PortalApi = { createPortal(children: ReactNode, container: Element): ReactNode }
 type Dispose = () => void
 type CatalogEvent = 'llm/adapters-updated' | 'llm/models-updated' | 'credentials/record-updated' | 'credentials/reference-updated'
@@ -21,14 +28,15 @@ interface SessionSummaryLike {
   projectionValues?: { agentPreset?: string }
 }
 
-interface SlotProps {
+export interface SlotProps {
   sessionId: string; t: Translate
   useSessions<T>(pick: (state: { byId: Record<string, SessionSummaryLike> }) => T): T
   useProjection(key: 'agentPreset' | 'agentPresetSelectable'): string | boolean | null | undefined
+  useProjection(key: 'workingDirectoryHost'): { id: string } | null | undefined
   useDocumentPortal?(): ComponentType<PortalProps>
 }
 
-interface Client {
+export interface Client extends SurfaceServices {
   locale: {
     register(key: string, dict: { zh: typeof zh; en: typeof en }): Dispose
     resolveText(text: string | Record<string, string>): string
@@ -41,6 +49,7 @@ interface Client {
   effect(body: () => Dispose): void
   inject(keys: string[], run: (ctx: Client) => void): void
   remote: {
+    subagents: { interruptByUser(id: string): Promise<{ ok: true; value: { accepted: boolean } } | { ok: false }> }
     $on(event: 'settings/document-updated', fn: (namespace: string) => void): Dispose
     $on(event: CatalogEvent, fn: () => void): Dispose
     models: { catalog(): Promise<CatalogReply> }
@@ -76,7 +85,9 @@ window.__ModuleLoader__.load({
         if (typeof document === 'undefined' || !document.head) return () => {}
         const style = document.createElement('style')
         style.dataset.nexusStyle = 'true'
-        style.textContent = css
+        style.textContent = [css, boardCss, cardsCss, editorCss, decisionCss,
+          '.nexus-board-pane{box-sizing:border-box;min-width:0;height:100%;overflow:auto;overscroll-behavior:contain;padding:14px;color:var(--dsw-alias-label-primary)}',
+        ].join('\n')
         document.head.appendChild(style)
         return () => { style.remove() }
       })
@@ -108,26 +119,32 @@ window.__ModuleLoader__.load({
       const refresh = () => {
         for (const store of stores.values()) if (store.subscribers) void store.refresh()
       }
-      ctx.inject(['pluginNavigation', 'layout', 'remote.session'], scope => {
-        let modernCatalog: (() => Promise<CatalogReply>) | undefined
-        const catalog = modelCatalog(() => modernCatalog ? modernCatalog() : scope.remote.session.modelCatalog())
-        scope.inject(['remote.models'], modern => {
-          modern.effect(() => {
-            modernCatalog = () => modern.remote.models.catalog()
-            catalog.refresh()
-            return () => { modernCatalog = undefined; catalog.refresh(true) }
-          })
-        })
-        const { Bar, Settings } = createSettings(React, catalog.directory, presetLocale,
-          text => scope.locale.resolveText(text), scope.locale.bind('model'))
-        const events: CatalogEvent[] = ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']
-        for (const event of events) scope.effect(() => scope.remote.$on(event, () => catalog.refresh()))
-        scope.effect(() => scope.remote.$on('settings/document-updated', namespace => {
+      const BoardEntry = createSurfaces(React, ctx, locale, LegacyPortal)
+      let modernCatalog: (() => Promise<CatalogReply>) | undefined
+      const catalog = modelCatalog(() => modernCatalog ? modernCatalog() : ctx.remote.session.modelCatalog())
+      ctx.inject(['remote:models'], modern => {
+        modern.effect(() => {
+          modernCatalog = () => modern.remote.models.catalog()
           catalog.refresh()
-          if (namespace === 'subagent-model-selection-settings') refresh()
-        }))
-        scope.on('connection/reset', () => { catalog.refresh(true); refresh() })
+          return () => { modernCatalog = undefined; catalog.refresh(true) }
+        })
+      })
+      const { TemplateBar, TemplateSettings } = createEditor(React)
+      const { Bar, Settings } = createSettings(React, catalog.directory, presetLocale,
+        text => ctx.locale.resolveText(text), ctx.locale.bind('model'))
+      const events: CatalogEvent[] = ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']
+      for (const event of events) ctx.effect(() => ctx.remote.$on(event, () => catalog.refresh()))
+      ctx.effect(() => ctx.remote.$on('settings/document-updated', namespace => {
+        catalog.refresh()
+        if (namespace === 'subagent-model-selection-settings') refresh()
+      }))
+      ctx.on('connection/reset', () => { catalog.refresh(true); refresh() })
 
+      // Viewing a session does not require permission to manage plugin bundles.
+      let navigate: ((sessionId: string) => void) | undefined
+      const listeners = new Set<() => void>()
+      const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+      ctx.inject(['pluginNavigation', 'layout'], scope => {
         // Consume a gear navigation once. Opening the same bundle later from Plugins
         // edits the profile library alone, even if a Nexus session is still selected.
         let origin: string | undefined
@@ -138,31 +155,38 @@ window.__ModuleLoader__.load({
         function Configuration({ t }: { t: Translate }) {
           const [session] = React.useState(() => origin)
           React.useLayoutEffect(() => { origin = undefined }, [])
-          return h(Settings, { store: getStore(session ?? ''), t, back: session ? back : undefined })
+          const store = getStore(session ?? '')
+          return h(Settings, { store, t, back: session ? back : undefined }, h(TemplateSettings, { key: store.id, store, t }))
         }
         const config = 'plugins.bundle.config'
         scope.slots.inject(config, () => scope.slots.register({ name: config, key: bundle, locale }, Configuration))
-
-        function toolbar(header: boolean) {
-          return function NexusBar(props: SlotProps) {
-            const { sessionId, t } = props
-            const selected = props.useProjection('agentPreset')
-            const selectable = props.useProjection('agentPresetSelectable')
-            const session = props.useSessions(s => s.byId[sessionId])
-            const started = selectable == null ? session?.blank === false : selectable === false || selectable === 'started'
-            const inHeader = session?.blank === false || started
-            const Portal = props.useDocumentPortal?.() ?? LegacyPortal
-            if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId || header !== inHeader) return null
-            return h(Bar, { key: sessionId, t, started, store: getStore(sessionId), Portal, open() {
-              origin = sessionId
-              scope.pluginNavigation.openBundle(bundle)
-            } })
-          }
-        }
-        const hero = 'conversation.hero.options', header = 'conversation.session.header.utilities'
-        scope.slots.inject(hero, () => scope.slots.register({ name: hero, id: 'nexus-profiles', locale, order: -100 }, toolbar(false)))
-        scope.slots.inject(header, () => scope.slots.register({ name: header, id: 'nexus-header', locale, order: -50 }, toolbar(true)))
+        scope.effect(() => {
+          navigate = sessionId => { origin = sessionId; scope.pluginNavigation.openBundle(bundle) }
+          listeners.forEach(fn => fn())
+          return () => { navigate = undefined; listeners.forEach(fn => fn()) }
+        })
       })
+
+      function toolbar(header: boolean) {
+        return function NexusBar(props: SlotProps) {
+          const { sessionId, t } = props
+          const selected = props.useProjection('agentPreset')
+          const selectable = props.useProjection('agentPresetSelectable')
+          const hostId = props.useProjection('workingDirectoryHost')?.id
+          const open = React.useSyncExternalStore(subscribe, () => navigate)
+          const session = props.useSessions(s => s.byId[sessionId])
+          const started = selectable == null ? session?.blank === false : selectable === false || selectable === 'started'
+          const inHeader = session?.blank === false || started
+          const Portal = props.useDocumentPortal?.() ?? LegacyPortal
+          if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId || header !== inHeader) return null
+          const store = getStore(sessionId)
+          return h(Bar, { key: sessionId, t, started, store, Portal, open: open && (() => open(sessionId)) },
+            h(TemplateBar, { store, t, Portal }), h(BoardEntry, { sessionId, hostId, t, Portal }))
+        }
+      }
+      const hero = 'conversation.hero.options', header = 'conversation.session.header.utilities'
+      ctx.slots.inject(hero, () => ctx.slots.register({ name: hero, id: 'nexus-profiles', locale, order: -100 }, toolbar(false)))
+      ctx.slots.inject(header, () => ctx.slots.register({ name: header, id: 'nexus-header', locale, order: -50 }, toolbar(true)))
     } }
   },
 })

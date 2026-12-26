@@ -12,7 +12,7 @@ export interface WorkerMandate {
 
 // Shadow the preset contributions on this worker only. The host already sends
 // its final answer to the delegating agent when the turn settles.
-export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], mandate: WorkerMandate) {
+export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], mandate: WorkerMandate, fields?: () => string) {
   const prompt = agent.ctx.systemPrompt
   const progress = prompt.section({ name: 'behavior:progress-updates', order: 100, text: '' })
   const identity = prompt.context({
@@ -26,9 +26,12 @@ export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], man
     name: 'nexus:worker-mandate', order: 122, required: true, interpolate: false,
     text: () => {
       const lines = [
-        'Investigate and solve independently. Coordinate only with active peers. Return only findings, results or critical decisions you cannot make.',
+        'Investigate within the assignment. Coordinate only with active peers. Escalate uncertain trade-offs before making a consequential change.',
+        'Report succinctly: conclusion; key changes or evidence; boundary decisions with locations and reasons; unresolved choices for the coordinator. Omit empty headings.',
+        'Only verify directly affected paths. Do not repeat successful checks, narrate test runs or include private reasoning. Report failures that affect the result.',
         'Do not prompt the user or change host/plugin settings.',
       ]
+      if (fields) lines.push('Cover these delivery fields where relevant: ' + fields())
       if (mandate.mode === 'readonly') lines.push('Read-only assignment.')
       if (mandate.isolation === 'worktree') {
         lines.push(`Worktree: ${mandate.cwd ?? ''}${mandate.branch ? ` (${mandate.branch})` : ''}`)

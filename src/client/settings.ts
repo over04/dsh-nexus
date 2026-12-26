@@ -1,8 +1,10 @@
-import type { ChangeEvent, ComponentType, KeyboardEvent, ReactNode } from 'react'
+import type { ChangeEvent, ComponentType, FormEvent, ReactNode, RefObject } from 'react'
 import { matchesConfig, maxProfileName, profileById } from '../shared.ts'
 import type { Profile, ProfileAction, Snapshot } from '../shared.ts'
 import { presetText } from './locale.ts'
 import { createPresetMenu, noSystemMenu } from './menu.ts'
+import type { MenuBadge } from './menu.ts'
+import { createModal } from './modal.ts'
 import { errorLabel } from './models.ts'
 import type { Directory, Translate } from './models.ts'
 import { createCanvas, profileMark } from './canvas.ts'
@@ -10,7 +12,7 @@ import type { SessionSettings } from './store.ts'
 
 type Localize = (key: string) => string
 type Portal = ComponentType<{ children?: ReactNode }>
-type Props = { t: Translate; store: SessionSettings }
+type Props = { t: Translate; store: SessionSettings; children?: ReactNode }
 type EditorAction = 'create' | 'rename' | 'delete'
 
 export function profileName(row: Profile | undefined, t: Translate) {
@@ -23,9 +25,11 @@ export function profileOptions(data: Snapshot, t: Translate, localize: Localize)
   const items = data.library?.profiles.map(row => {
     const mode = data.presets.find(p => p.id === row.preset)
     const locked = data.locked && row.preset !== data.preset
-    const description = [mode ? presetText(mode, localize).name : t('missing'),
-      row.id === data.library?.defaultId && t('defaultProfile'), locked && t('lockedTag')].filter(Boolean).join(' · ')
-    return { id: row.id, name: profileName(row, t), description, disabled: locked }
+    const description = mode ? presetText(mode, localize).name : t('missing')
+    const badges: MenuBadge[] = []
+    if (row.id === data.library?.defaultId) badges.push({ label: t('defaultProfile'), tone: 'default' })
+    if (locked) badges.push({ label: t('lockedTag'), tone: 'locked' })
+    return { id: row.id, name: profileName(row, t), description, badges, disabled: locked }
   }) ?? []
   return { items, current, name: profileName(current ? active : undefined, t) }
 }
@@ -34,6 +38,7 @@ export function createSettings(React: typeof import('react'), directory: Directo
   resolve: (text: string | Record<string, string>) => string, modelText: Localize) {
   const h = React.createElement
   const Menu = createPresetMenu(React)
+  const Modal = createModal(React)
   function icon(id: string, size: number, className = '') {
     return h('svg', { width: size, height: size, className, 'data-icon': id, 'aria-hidden': true }, h('use', { href: '#' + id }))
   }
@@ -47,13 +52,13 @@ export function createSettings(React: typeof import('react'), directory: Directo
 
   function Picker({ store, t, data, busy, Portal }: Props & { data: Snapshot; busy: boolean; Portal?: Portal }) {
     const { items, current, name } = profileOptions(data, t, localize)
-    return h(Menu, { items, current, label: `${t('profile')}: ${name}`, busy, Portal, choose: id => {
+    return h(Menu, { items, current, label: `${t('profile')} ${name}`, busy, Portal, choose: id => {
       if (!store.id) store.browse(id)
       else void store.load({ profile: { kind: 'use', id } })
     } }, label(name))
   }
 
-  function Bar({ t, store, started, open, Portal }: Props & { started: boolean; open(): void; Portal: Portal }) {
+  function Bar({ t, store, started, open, Portal, children }: Props & { started: boolean; open?(): void; Portal: Portal }) {
     const { data, error, busy } = useSettings(store, started)
     const [showError, setShowError] = React.useState(false)
     React.useEffect(() => {
@@ -66,86 +71,90 @@ export function createSettings(React: typeof import('react'), directory: Directo
       data?.library ? h(Picker, { t, store, data, busy, Portal }) : error
         ? h('button', { type: 'button', className: 'nexus-action', onClick: () => void store.refresh() }, t('retry'))
         : h('span', { className: 'nexus-model-loader', role: 'status', 'aria-label': t('loading') }),
-      h('button', { type: 'button', className: 'nexus-action nexus-icon nexus-gear', 'aria-label': t('settings'),
+      children,
+      open && h('button', { type: 'button', className: 'nexus-action nexus-icon nexus-gear', 'aria-label': t('settings'),
         onClick: open }, icon('dsw-icon-settings-outline-medium', 16),
       h('span', { role: 'tooltip', className: 'nexus-tip' }, t('settings'))),
       error && showError && h(Portal, null, h('div', { className: 'nexus-model-toast', role: 'alert' }, t(errorLabel[error]))))
   }
 
-  function Controls({ store, t, data, busy, back, children }: Props & { data: Snapshot; busy: boolean; back?: () => void; children?: ReactNode }) {
+  function ProfileDialog({ store, t, data, busy, active, action, close, fallbackFocus }: Props & {
+    data: Snapshot; busy: boolean; active?: Profile; action: EditorAction; close(): void; fallbackFocus: RefObject<HTMLButtonElement | null>
+  }) {
+    const form = React.useId()
+    const deleting = action === 'delete'
+    const [value, setValue] = React.useState(() => action === 'rename' ? profileName(active, t) : '')
+    const [failure, setFailure] = React.useState<string>()
+    const duplicate = !deleting && data.library!.profiles.some(p => !(action === 'rename' && p.id === active?.id)
+      && profileName(p, t).toLowerCase() === value.trim().toLowerCase())
+    const invalid = action !== 'create' && !active
+    const issue = invalid ? t('stale') : duplicate ? t('duplicate') : failure
+    const disabled = busy || invalid || (deleting ? data.library!.profiles.length < 2 : !value.trim() || duplicate)
+    async function save(event: FormEvent<HTMLFormElement>) {
+      event.preventDefault()
+      if (disabled || store.snapshot().busy) return
+      const profile: ProfileAction = deleting ? { kind: 'delete' } : { kind: action, name: value.trim() }
+      setFailure(undefined)
+      await store.load({ profile })
+      const { error } = store.snapshot()
+      if (error) setFailure(t(errorLabel[error]))
+      else close()
+    }
+    return h(Modal, {
+      title: t(deleting ? 'presetDeleteTitle' : action === 'rename' ? 'presetRenameTitle' : 'create'),
+      closeLabel: t('close'), onClose: close, busy, fallbackFocus,
+      footer: h(React.Fragment, null,
+        h('button', { type: 'button', className: 'nexus-action', disabled: busy, onClick: close,
+          'data-modal-autofocus': deleting || undefined }, t('cancel')),
+        h('button', { type: 'submit', form, disabled, className: 'nexus-action ' + (deleting ? 'nexus-danger' : 'nexus-save') },
+          t(deleting ? 'remove' : 'save'))),
+    }, h('form', { id: form, className: 'nexus-config-form', onSubmit: save },
+      deleting ? h('span', { className: 'nexus-confirm' }, t('deleteProfile').replace('{name}', () => profileName(active, t)))
+        : h('label', null, t('name'), h('input', { value, autoComplete: 'off', maxLength: maxProfileName,
+          'data-modal-autofocus': 'select', readOnly: busy, 'aria-invalid': duplicate, 'aria-describedby': issue ? form + '-error' : undefined,
+          onChange: (event: ChangeEvent<HTMLInputElement>) => { setValue(event.target.value); setFailure(undefined) } })),
+      issue && h('span', { id: form + '-error', className: 'nexus-field-error', role: 'alert' }, issue)))
+  }
+
+  function Controls({ store, t, data, busy, back, children }: Props & { data: Snapshot; busy: boolean; back?: () => void }) {
     const book = data.library!
     const linked = profileById(book, data.profileId)
     const active = linked && matchesConfig(linked, data) ? linked : undefined
     const modes = data.presets.map(p => presetText(p, localize))
     const mode = modes.find(p => p.id === data.preset)?.name ?? t('missing')
     const [editing, setEditing] = React.useState<EditorAction>()
-    const [value, setValue] = React.useState('')
-    const field = React.useRef<HTMLInputElement>(null)
     const create = React.useRef<HTMLButtonElement>(null)
-    const duplicate = book.profiles.some(p => !(editing === 'rename' && p.id === active?.id)
-      && profileName(p, t).toLowerCase() === value.trim().toLowerCase())
-    const deleting = editing === 'delete'
-    const disabled = busy || (!deleting && (!value.trim() || duplicate))
-    React.useLayoutEffect(() => {
-      if (editing && !deleting) {
-        field.current?.focus()
-        field.current?.setSelectionRange(0, field.current.value.length)
-      }
-    }, [editing])
-    function start(action: EditorAction) {
-      setValue(action === 'rename' ? profileName(active, t) : '')
-      setEditing(action)
-    }
-    function cancel() { setEditing(undefined); create.current?.focus({ preventScroll: true }) }
-    async function save() {
-      if (disabled || !editing) return
-      const profile: ProfileAction = deleting ? { kind: 'delete' } : { kind: editing, name: value.trim() }
-      await store.load({ profile })
-      if (!store.snapshot().error) cancel()
-    }
-    function editorKey(event: KeyboardEvent<HTMLDivElement>) {
-      if (event.nativeEvent.isComposing || busy) return
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel() }
-      if (event.key === 'Enter' && event.target === field.current) { event.preventDefault(); void save() }
-    }
+    React.useLayoutEffect(() => { setEditing(undefined) }, [data.profileId])
     const actions = [
-      { id: 'rename', name: t('rename') },
+      { id: 'rename', name: t('rename'), dialog: true },
       ...(active?.id === book.defaultId ? [] : [{ id: 'default', name: t('makeDefault') }]),
-      { id: 'delete', name: t('remove'), disabled: book.profiles.length < 2 },
+      { id: 'delete', name: t('remove'), dialog: true, disabled: book.profiles.length < 2 },
     ]
-    const form = editing && h('div', { className: 'nexus-config-form', onKeyDown: editorKey },
-      deleting ? h('span', { className: 'nexus-confirm' }, t('deleteProfile').replace('{name}', () => profileName(active, t)))
-        : h('input', { ref: field, value, autoComplete: 'off', maxLength: maxProfileName, 'aria-label': t('name'),
-          readOnly: busy, placeholder: t('name'), 'aria-invalid': duplicate,
-          onChange: (e: ChangeEvent<HTMLInputElement>) => setValue(e.target.value) }),
-      h('button', { type: 'button', className: 'nexus-action', disabled: busy, onClick: cancel }, t('cancel')),
-      h('button', { type: 'button', className: 'nexus-action ' + (deleting ? 'nexus-danger' : 'nexus-save'),
-        disabled, onClick: () => void save() }, t(deleting ? 'remove' : 'save')),
-      !deleting && duplicate && h('span', { className: 'nexus-field-error', role: 'alert' }, t('duplicate')))
     return h(React.Fragment, null,
       h('div', { className: 'nexus-config-heading' },
         back && h('button', { type: 'button', className: 'nexus-action nexus-icon', onClick: back, 'aria-label': t('previous') },
           icon('dsw-icon-chevron-left-outline-regular', 16)),
         h('h3', null, t('settings')),
-        h('button', { type: 'button', ref: create, className: 'nexus-action nexus-new', disabled: busy || !!editing,
-          onClick: () => start('create') }, icon('dsw-icon-plus-outline-regular', 14), t('create'))),
+        h('button', { ref: create, type: 'button', className: 'nexus-action nexus-new', disabled: busy, 'aria-haspopup': 'dialog',
+          onClick: () => setEditing('create') }, icon('dsw-icon-plus-outline-regular', 14), t('create'))),
       h('div', { className: 'nexus-profile' }, profileMark(React, data.models),
-        h('div', { className: 'nexus-profile-title' }, h('span', { className: 'nexus-caption' },
-          [t(store.id ? 'sessionProfile' : 'library'), active?.id === book.defaultId && t('defaultProfileTag')].filter(Boolean).join(' · ')),
-          h(Picker, { store, t, data, busy: busy || !!editing })),
-        active && h(Menu, { label: t('manage'), busy: busy || !!editing, actions: true, items: actions, choose: action => {
+        h('div', { className: 'nexus-profile-title' }, h('div', { className: 'nexus-status' },
+          h('span', { className: 'nexus-caption' }, t(store.id ? 'sessionProfile' : 'library')),
+          active?.id === book.defaultId && h('span', { className: 'nexus-tag', 'data-tone': 'default' }, t('defaultProfileTag'))),
+          h(Picker, { store, t, data, busy })),
+        active && h(Menu, { label: t('manage'), busy, actions: true, items: actions, choose: action => {
           if (action === 'default') void store.load({ profile: { kind: 'default' } })
-          else if (action === 'rename' || action === 'delete') start(action)
+          else if (action === 'rename' || action === 'delete') setEditing(action)
         } }, icon('dsw-icon-ellipsis-outline-regular', 16)),
         h('div', { className: 'nexus-mode' }, h('span', { className: 'nexus-caption' }, t('preset')),
-        data.locked ? h('span', { className: 'nexus-locked', 'aria-label': `${mode} · ${t('lockedTag')}` }, label(mode),
-          h('span', { className: 'nexus-caption' }, t('lockedTag'))) : h(Menu, { label: `${t('preset')}: ${mode}`,
-          busy: busy || !!editing, items: modes, current: data.preset, choose: preset => void store.load({ preset }) }, label(mode)))),
-      form,
-      h('div', { inert: !!editing, className: 'nexus-catalog' }, children))
+          data.locked ? h('span', { className: 'nexus-locked' }, label(mode),
+            h('span', { className: 'nexus-tag', 'data-tone': 'locked' }, t('lockedTag'))) : h(Menu, { label: `${t('preset')} ${mode}`,
+            busy, items: modes, current: data.preset, choose: preset => void store.load({ preset }) }, label(mode)))),
+      editing && h(ProfileDialog, { t, store, data, busy, active, action: editing, fallbackFocus: create, close: () => setEditing(undefined) }),
+      h('div', { key: data.profileId, className: 'nexus-catalog' }, children))
   }
 
-  function Settings({ store, t, back }: Props & { back?: () => void }) {
+  function Settings({ store, t, back, children }: Props & { back?: () => void }) {
     const { data, busy, pending, error } = useSettings(store)
     const state = React.useSyncExternalStore(directory.store.subscribe, directory.store.getSnapshot)
     // A toolbar may keep the same store mounted across several dispatches.
@@ -183,7 +192,8 @@ export function createSettings(React: typeof import('react'), directory: Directo
         onClick: back }, icon('dsw-icon-chevron-left-outline-regular', 16)),
       issue && h('div', { className: 'nexus-model-error', role: 'alert' }, issue,
         h('button', { type: 'button', onClick: () => void store.refresh() }, t('retry'))),
-      ready ? h(Controls, { key: data.profileId, t, store, data, busy, back },
+      ready ? h(Controls, { t, store, data, busy, back },
+        children,
         h(Canvas, { store, directory, data, state, t, busy, pending, issue, reportFailure: setMessage }))
         : !issue && h('span', { role: 'status' }, t(busy ? 'loading' : 'unavailable')))
   }

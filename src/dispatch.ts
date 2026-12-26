@@ -1,6 +1,8 @@
 import type { Agent, Assignment, PresetContext, ToolRun } from './host'
 import { coordinatorTools } from './policy'
 import { validWorkerName } from './shared'
+import { registerDecision } from './decision'
+import { registerDelivery } from './delivery'
 import type { WorkerIsolation, WorkerMode } from './shared'
 
 export const name = 'nexus-dispatch'
@@ -17,6 +19,9 @@ const fields = {
     type: 'string',
     description: 'Goal, constraints, known findings and acceptance criteria.',
   },
+  verification: { type: 'string', description: 'Required for write. Minimum verification: only the specific behavior or affected paths to check.' },
+  persistent_tests: { type: 'string', enum: ['update', 'none'],
+    description: 'Required for write. update: add or update focused tests; none: verify temporarily without creating test files.' },
   name: {
     type: 'string',
     description: 'Optional unique lowercase name (1-32 chars: [a-z][a-z0-9-]*, not "lead").',
@@ -69,10 +74,17 @@ function assignment(value: unknown): Assignment {
     throw new Error('Invalid reasoning_effort')
   }
   const mode: WorkerMode = (args.mode as WorkerMode | undefined) ?? 'readonly'
+  const strategy = args.persistent_tests
+  if (mode === 'write' && (!args.verification || !strategy)) throw new Error('Write assignments require verification and persistent_tests')
+  if (strategy !== undefined && strategy !== 'update' && strategy !== 'none') throw new Error('Invalid persistent_tests')
+  if (mode === 'readonly' && strategy === 'update') throw new Error('Read-only assignments cannot change tests')
+  if (args.verification?.length > 1024) throw new Error('verification must be at most 1024 characters')
   const isolation = mode === 'readonly' ? 'shared' : args.isolation as WorkerIsolation | undefined
   return {
     description: args.description,
     prompt: args.prompt,
+    ...(args.verification ? { verification: args.verification } : {}),
+    ...(strategy ? { persistentTests: strategy } : {}),
     ...(args.name ? { name: args.name } : {}),
     mode,
     ...(isolation ? { isolation } : {}),
@@ -88,7 +100,9 @@ function caller(run: ToolRun): Agent {
 }
 
 export function apply(ctx: PresetContext) {
-  // Only the limit is an admission key. Usage belongs in an admitted snapshot or
+  registerDecision(ctx)
+  registerDelivery(ctx)
+  // Only the limit and reply format reopen the window. Usage belongs in an admitted snapshot or
   // a successful dispatch receipt, not a new full runtime reminder on each call.
   ctx.systemPrompt.context({
     name: 'nexus:dispatch-limit', order: 123, required: true, interpolate: false,

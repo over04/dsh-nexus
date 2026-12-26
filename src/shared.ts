@@ -1,3 +1,6 @@
+import type { Template } from './reply.ts'
+import { builtins, getTemplate, isTemplate } from './templates.ts'
+
 export const path = '/api/nexus/dispatch'
 export const presetId = 'nexus'
 
@@ -45,8 +48,8 @@ export interface ModelChange {
   setting?: ModelSetting
 }
 
-export interface GlobalDefaults extends ModelPreference { preset: string; dispatchLimit?: number }
-export type ConfigChange = ModelChange & { preset?: string; dispatchLimit?: number | null }
+export interface GlobalDefaults extends ModelPreference { preset: string; dispatchLimit?: number; templateId?: string }
+export type ConfigChange = ModelChange & { preset?: string; dispatchLimit?: number | null; templateId?: string }
 
 export function isDispatchValue(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -56,7 +59,7 @@ export function isDispatchValue(value: unknown): value is number {
 export const initialProfileId = 'initial'
 export const maxProfileName = 64
 export interface Profile extends GlobalDefaults { id: string; name: string }
-export interface ProfileLibrary { revision: number; defaultId: string; profiles: Profile[] }
+export interface ProfileLibrary { revision: number; defaultId: string; profiles: Profile[]; templates?: Template[] }
 export type ProfileAction = { kind: 'create' | 'rename'; name: string } | { kind: 'use'; id: string }
   | { kind: 'delete' | 'default' }
 
@@ -64,8 +67,26 @@ export function profileById(library: ProfileLibrary, id = library.defaultId) {
   return library.profiles.find(row => row.id === id)
 }
 
+// Stored references must resolve exactly. The display fallback is not a valid write target.
+export function validTemplateId(id: unknown, custom?: Template[]) {
+  return id === undefined || (typeof id === 'string' && getTemplate(id, custom).id === id)
+}
+
+export function validTemplates(value: unknown): value is Template[] {
+  if (!Array.isArray(value) || !value.every(isTemplate)) return false
+  const all = [...builtins, ...value]
+  return new Set(all.map(t => t.id)).size === all.length
+    && new Set(all.map(t => t.name.trim().toLowerCase())).size === all.length
+}
+
+export function upsertTemplate(template: Template, templates: Template[] = []) {
+  return templates.some(t => t.id === template.id)
+    ? templates.map(t => t.id === template.id ? template : t) : [...templates, template]
+}
+
 export interface Choice extends GlobalDefaults {
   profileId?: string
+  templateOverride?: string
   revision: number
   /** Lifetime total, independent of the bounded worker ledger and profile revisions. */
   dispatchCount?: number
@@ -75,6 +96,7 @@ export interface Choice extends GlobalDefaults {
 
 export interface Snapshot extends GlobalDefaults {
   profileId?: string
+  templateOverride?: string
   library?: ProfileLibrary
   revision: number
   presets: Preset[]
@@ -150,12 +172,13 @@ export function modelPreference(current: ModelPreference, change: ModelChange = 
 // A missing patch field keeps the cap; null explicitly restores unlimited dispatch.
 export function configOf(current: GlobalDefaults, change: ConfigChange = {}): GlobalDefaults {
   const limit = change.dispatchLimit === undefined ? current.dispatchLimit : change.dispatchLimit
+  const templateId = change.templateId ?? current.templateId
   return { preset: change.preset ?? current.preset, ...modelPreference(current, change),
-    ...(limit == null ? {} : { dispatchLimit: limit }) }
+    ...(limit == null ? {} : { dispatchLimit: limit }), ...(templateId ? { templateId } : {}) }
 }
 
 export function matchesConfig(expected: GlobalDefaults, after: GlobalDefaults) {
-  if (expected.dispatchLimit !== after.dispatchLimit) return false
+  if (expected.dispatchLimit !== after.dispatchLimit || expected.templateId !== after.templateId) return false
   const actual = modelPreference(after)
   const { models, modelSettings = [] } = modelPreference(expected)
   return after.preset === expected.preset && after.models.length === models.length && models.every((route, i) => sameRoute(route, after.models[i]))
@@ -198,6 +221,7 @@ export function parseGlobalDefaults(raw: string | null | undefined): GlobalDefau
     const modelSettings = Array.isArray(obj.modelSettings) ? obj.modelSettings.filter(isModelSetting)
       .filter((row, i, all) => all.findIndex(other => sameRoute(row, other)) === i) : []
     return { preset, ...modelPreference({ models, modelSettings, reasoningEffort: effort, followParent: obj.followParent === true }),
+      ...(typeof obj.templateId === 'string' && obj.templateId ? { templateId: obj.templateId } : {}),
       ...(isDispatchValue(obj.dispatchLimit) ? { dispatchLimit: obj.dispatchLimit } : {}) }
   } catch {
     return { preset: '', models: [] }

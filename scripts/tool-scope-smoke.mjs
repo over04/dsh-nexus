@@ -159,5 +159,5 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     assert.equal((await execute(other, direct)).isError, false)
     assert.deepEqual(executed, [direct])
   } finally { await control.dispose() }
-  console.log(`DSH ${version}: actual Nexus requests and headers 5 -> 5 -> 6 -> 5. PTC, late tools, independent and duplicate schemas excluded. Worker, wake and standard control OK.`)
+  console.log(`DSH ${version}: actual Nexus requests and headers ${base.length} -> ${base.length} -> ${multi.length} -> ${base.length}. PTC, late tools, independent and duplicate schemas excluded. Worker, wake and standard control OK.`)
 }

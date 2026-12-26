@@ -322,8 +322,9 @@ async function verify(ctx, agent, adapter) {
   assert.equal(assembled.sections[0].name, 'deployment:persona-prefix')
   const prompt = assembled.sections[0].text
   assert.match(prompt, /delegate read-only investigation first, then assign work from findings/i)
-  assert.doesNotMatch(prompt, /readonly|write|worktree|wait|silent|poll|notification|end your turn|list_agents|get_subagent_result/i)
-  assert(assembled.contexts.filter(c => c.name.startsWith('nexus:')).every(c => c.name === 'nexus:dispatch-limit' || c.name === 'nexus:dispatch-balance'))
+  assert.match(prompt, /nexus_decide.*nexus_deliver/)
+  assert.doesNotMatch(prompt, /worktree|poll|notification|end your turn|list_agents|get_subagent_result/i)
+  assert(assembled.contexts.some(c => c.name === 'nexus:reply-template' && c.text.includes('nexus_deliver')))
   assert.equal((await ctx.nexusDispatch.result(agent, 'reader')).text, 'worker OK')
   assert.equal((await request()).locked, true)
   assert.equal((await request({ revision: saved.revision, preset: target }, 409)).error, 'locked')
@@ -454,6 +455,10 @@ async function verifyCapacity(ctx, adapter) {
 }
 
 async function main() {
+  if (process.argv.includes('--experience')) {
+    const { verifyExperience } = await import('./experience-smoke.mjs')
+    return withHost((ctx, adapter) => verifyExperience({ ctx, adapter, createSession, createUserMessage, route, version, cwd: temp.path }))
+  }
   if (capacityOnly) return withHost(verifyCapacity)
   if (communicationOnly) {
     const { verifyCommunication } = await import('./session-smoke.mjs')

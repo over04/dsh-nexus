@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { randomUUID } from 'node:crypto'
+import { record } from './templates.ts'
 import type { Agent } from './host'
 
 // The log, not the current surface or an in-memory turn counter, owns admission.
@@ -9,31 +11,56 @@ const stateSchema = z.strictObject({
   dispatchPolicy: z.string().nullable(),
   compaction: z.string().nullable(),
   summarized: z.boolean(),
+  correction: z.enum(['none', 'needed', 'sent', 'delivered']),
 })
 type State = z.infer<typeof stateSchema>
 interface SessionEvent {
   seq: number
   type: string
-  data: { source?: { kind?: string; sections?: readonly unknown[] }; compactionId?: string; error?: unknown }
+  data: { source?: { kind?: string; sections?: readonly unknown[] }; compactionId?: string; error?: unknown
+    meta?: unknown; message?: { content?: unknown[]; isError?: boolean }; interrupted?: boolean }
 }
 export interface Admission { stateOf(session: object): State }
 
 function dispatchPolicy(sections: readonly unknown[] = []) {
+  const keys: string[] = []
   for (const row of sections) {
-    if (row && typeof row === 'object' && 'name' in row && row.name === 'nexus:dispatch-limit'
-      && 'text' in row && typeof row.text === 'string') return row.text
+    if (record(row) && (row.name === 'nexus:dispatch-limit' || row.name === 'nexus:reply-template')
+      && typeof row.text === 'string') keys.push(row.text)
   }
-  return null
+  return keys.length ? JSON.stringify(keys) : null
+}
+
+function needsCard(content: unknown[] = []) {
+  if (content.some(b => record(b) && b.type === 'tool-call')) return false
+  const text = content.flatMap(b => record(b) && b.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n').trim()
+  return text.length > 160 || /^(?:对不起|抱歉|很抱歉|sorry\b|i apologi[sz]e\b)|\n\s*\S|[。！？.!?]\s+\S|[。！？]\S/i.test(text)
+}
+
+export function correctReply(agent: Agent, windows: Admission) {
+  if (windows.stateOf(agent.session).correction !== 'needed') return
+  agent.inject({ role: 'user', id: randomUUID(), source: { kind: 'nexus-format', form: 'notice', summary: 'Nexus delivery format' },
+    content: [{ type: 'text', text: 'Give the final answer using nexus_deliver now. Complete the required sections of the active template from the available facts. No new work, extra tests, apologies, private reasoning or follow-up prose.' }] })
 }
 
 export const contextWindows = {
   key: 'nexusContextWindows',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema,
-  init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, dispatchPolicy: null, compaction: null, summarized: false }),
+  init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, dispatchPolicy: null, compaction: null,
+    summarized: false, correction: 'none' }),
   apply(state: State, event: SessionEvent): State {
     if (event.seq < state.inherited) return state
     const { type, data } = event
+    if (type === 'turn/start' && state.correction !== 'none') return { ...state, correction: 'none' }
+    if (type === 'user/message' && data.source?.kind === 'nexus-format') return { ...state, correction: 'sent' }
+    if (type === 'tool/result' && record(data.meta) && data.meta.nexusDelivery === 1 && !data.message?.isError) {
+      return { ...state, correction: 'delivered' }
+    }
+    if (type === 'assistant/message' && !data.interrupted && state.correction !== 'sent' && state.correction !== 'delivered') {
+      const correction = needsCard(data.message?.content) ? 'needed' : 'none'
+      return correction === state.correction ? state : { ...state, correction }
+    }
     if (type === 'user/message' && data.source?.kind === 'runtime-context') {
       const policy = dispatchPolicy(data.source.sections)
       return state.admitted && policy === state.dispatchPolicy ? state : { ...state, admitted: true, dispatchPolicy: policy }

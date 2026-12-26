@@ -75,7 +75,7 @@ try {
       if (viewport.width > 500) await click(preview)
       // The native preset menu can close once while the client adopts the first Session.
       for (let attempt = 0; ; attempt++) {
-        if (await page.locator('.nexus-preset').isVisible()) break
+        if (await page.locator('.nexus-preset').first().isVisible()) break
         if (await preset.getAttribute('aria-expanded') !== 'true') await click(preset)
         try {
           await click(page.getByText('Nexus', { exact: true }).first(), { timeout: 2000 })
@@ -92,12 +92,14 @@ try {
       const region = page.locator('.nexus-config')
       await region.waitFor({ state: 'visible' })
       if (limitsOnly) {
-        const form = region.locator('.nexus-limit')
+        const open = () => click(region.locator('.nexus-limit-trigger'))
+        await open()
+        const form = region.locator('dialog.nexus-limit[open]')
         const input = form.getByRole('textbox', { name: 'Session dispatch limit' })
         const save = form.getByRole('button', { name: 'Save' })
         const hint = form.locator('.nexus-caption, .nexus-field-error')
         await input.waitFor()
-        assert.equal(await form.innerText(), 'Session dispatch limit')
+        assert.equal(await form.getByRole('heading').innerText(), 'Session dispatch limit')
         assert.equal(await input.getAttribute('aria-describedby'), null)
         await input.fill('-1')
         assert.equal(await hint.innerText(), 'Enter a non-negative integer')
@@ -108,11 +110,13 @@ try {
         assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
         await click(save)
         await save.waitFor({ state: 'hidden' })
+        await open()
         assert.equal(await input.inputValue(), '0')
         assert.equal(await hint.count(), 0)
         await click(form.getByRole('button', { name: 'Set unlimited' }))
         await click(save)
         await save.waitFor({ state: 'hidden' })
+        await open()
         assert.equal(await input.inputValue(), '')
         assert.equal(await input.getAttribute('aria-describedby'), null)
         assert.deepEqual(failures, [])

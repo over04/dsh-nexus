@@ -21,7 +21,8 @@ function checkSnapshot(message, version) {
   }
   assert.equal(sections.get('smoke:optional'), `optional:${version}`)
   assert.equal(sections.get('smoke:required'), `required:${version}`)
-  assert.deepEqual([...sections.keys()].filter(key => key.startsWith('nexus:')), ['nexus:dispatch-limit'])
+  assert.deepEqual([...sections.keys()].filter(key => key.startsWith('nexus:')), ['nexus:dispatch-limit', 'nexus:reply-template'])
+  assert.match(sections.get('nexus:reply-template'), /nexus_deliver/)
   assert.match(sections.get('nexus:dispatch-limit'), /unlimited/)
   assert(!message.content.some(b => b.text?.includes('Worker ledger:')))
 }
@@ -87,7 +88,8 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
   const sent = Promise.withResolvers()
   const done = Promise.withResolvers()
   const starts = [], deliveries = [], workerRequests = []
-  const delegate = (name, prompt, mode) => call('subagent', { name, prompt, description: name, mode })
+  const delegate = (name, prompt, mode) => call('subagent', { name, prompt, description: name, mode,
+    ...(mode === 'write' ? { verification: 'Review A only', persistent_tests: 'none' } : {}) })
   const send = (agent, message) => call('send_message', { agent, message })
   const contains = (messages, value) => messages.some(m => m.content.some(b => b.text === value))
   try {

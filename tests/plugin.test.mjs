@@ -29,13 +29,16 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
   const { prefix } = plugins.find(row => row.id === 'persona').config
   assert.match(prefix, /delegate read-only investigation first, then assign work from findings/i)
-  assert.match(prefix, /ask the user only/i)
+  assert.match(prefix, /ask the user only via nexus_decide/i)
+  assert.match(prefix, /nexus_deliver alone/)
 })
 
-test('主代理仅开放五个协调工具和条件选模，子代理校准真实 DSH 禁用工具名', () => {
-  assert.deepEqual([...coreCoordinatorTools], ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result'])
-  assert.deepEqual(allowedCoordinatorTools(false), ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result'])
-  assert.deepEqual(allowedCoordinatorTools(true), ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result', 'list_subagent_models'])
+test('主代理开放协调、决策和交付工具，条件选模不变，子代理不参与用户决策', () => {
+  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'get_subagent_result', 'nexus_decide', 'nexus_deliver']
+  assert.deepEqual([...coreCoordinatorTools], base)
+  assert.deepEqual(allowedCoordinatorTools(false), base)
+  assert.deepEqual(allowedCoordinatorTools(true), [...base, 'list_subagent_models'])
+  for (const tool of ['nexus_decide', 'nexus_deliver']) assert(deniedWorkerTools('write').includes(tool))
 
   const writeDenied = deniedWorkerTools('write')
   for (const tool of ['ask_user_question', 'plan', 'schedule_edit', 'schedule_view', 'enter_worktree', 'exit_worktree', 'wait_agent']) {
@@ -159,6 +162,13 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
     ...a, description: 'Review', prompt: 'Read the brief',
     name: 'auditor-1', mode: 'readonly', isolation: 'shared', reasoningEffort: 'medium',
   })
+  const write = { ...job, mode: 'write', verification: 'Check save only', persistent_tests: 'none' }
+  assert.throws(() => call({ ...job, mode: 'write' }, run), /verification/)
+  assert.throws(() => call({ ...write, persistent_tests: 'all' }, run), /persistent_tests/)
+  assert.throws(() => call({ ...job, persistent_tests: 'update' }, run), /Read-only/)
+  await call(write, run)
+  assert.equal(calls.at(-1)[1].verification, write.verification)
+  assert.equal(calls.at(-1)[1].persistentTests, 'none')
 })
 
 test('前端 Store 队列合并等待真实结算、支持在途 reload、409 locked 自动同步与 503 错报', async () => {

@@ -1,10 +1,11 @@
-import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from 'react'
+import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject } from 'react'
 import { contains, maxScenarioLength, sameRoute, settingFor } from '../shared.ts'
 import type { Route, Snapshot } from '../shared.ts'
 import type { Change, SessionSettings } from './store.ts'
 import { effortOptions, modelGroups, modelOf } from './models.ts'
 import type { CatalogModel, Directory, DirectoryState, Edit, PreferenceTarget, Translate } from './models.ts'
 import { nextRow } from './menu.ts'
+import { createModal } from './modal.ts'
 
 type Icon = (id: string, size: number, className: string) => ReactNode
 type Resolve = (text: NonNullable<CatalogModel['badge']>['text']) => string
@@ -17,10 +18,20 @@ type BodyProps = DialogProps & { commit(edit: Edit): Promise<boolean>; dismiss()
 
 export function createModelPicker(React: typeof import('react'), resolve: Resolve, modelText: (key: string) => string, icon: Icon) {
   const h = React.createElement
+  const Modal = createModal(React)
   const check = () => icon('dsw-icon-check-outline-regular', 15, 'nexus-model-check')
   const spinner = () => h('span', { className: 'nexus-model-loader', 'aria-hidden': true })
 
-  function Catalog({ store, state, directory, t, target, busy, pending, commit, dismiss }: BodyProps) {
+  function Frame({ props, children, footer }: { props: BodyProps; children?: ReactNode; footer: ReactNode }) {
+    const { dialog, t, dismiss, pending, issue, fallback } = props
+    const adding = dialog === 'add'
+    return h(Modal, { className: 'nexus-model-dialog', wide: adding, title: t(adding ? 'addModel' : 'editModel'),
+      closeLabel: t('close'), onClose: dismiss, busy: !!pending, fallbackFocus: fallback, footer },
+      issue && h('div', { className: 'nexus-model-error', role: 'alert' }, issue), children)
+  }
+
+  function Catalog(props: BodyProps) {
+    const { store, state, directory, t, target, busy, pending, commit, dismiss } = props
     const [query, setQuery] = React.useState('')
     const [provider, setProvider] = React.useState<string>()
     const [images, setImages] = React.useState<{ groups: DirectoryState['groups']; routes: Route[] }>()
@@ -70,19 +81,26 @@ export function createModelPicker(React: typeof import('react'), resolve: Resolv
           const enabled = contains(target.models, route)
           const saving = pending?.models && enabled !== contains(pending.models, route)
           const image = model.inputModalities?.includes('image') ?? (images?.groups === state.groups && contains(images.routes, route))
-          const hints = [image && t('vision'), !!model.reasoning?.efforts.length && t('reasoning')].filter(Boolean).join(' · ')
+          const reasoning = !!model.reasoning?.efforts.length
+          const details = badge || image || reasoning ? `${searchId}-${index}-info` : undefined
           const disabled = busy || (state.status !== 'ready' && !enabled)
           return h('button', { key: model.id, type: 'button', id: `${searchId}-${index}`, tabIndex: selected === index ? 0 : -1,
-            className: 'nexus-option', role: 'option', 'aria-selected': enabled, 'aria-disabled': disabled, 'aria-description': hints,
-            'data-row': index, 'data-highlighted': selected === index, title: [model.name, hints].filter(Boolean).join(' · '),
+            className: 'nexus-option', role: 'option', 'aria-selected': enabled, 'aria-disabled': disabled,
+            'data-row': index, 'data-highlighted': selected === index, title: model.name, 'aria-label': model.name, 'aria-describedby': details,
             onFocus: () => setCursor(index), onClick: () => { if (!disabled) void commit({ kind: 'toggle', route }) } },
-            h('span', { className: 'nexus-truncate' }, model.name), badge && h('span', { className: 'nexus-caption' }, badge),
+            h('span', { className: 'nexus-option-copy' }, h('span', { className: 'nexus-truncate' }, model.name),
+              details && h('span', { id: details, className: 'nexus-status' },
+                badge && h('span', { className: 'nexus-tag', 'data-tone': model.badge?.tone }, badge),
+                image && h('span', { className: 'nexus-tag' }, t('vision')),
+                reasoning && h('span', { className: 'nexus-tag' }, t('reasoning')))),
             h('span', { className: 'nexus-pick' }, saving ? spinner() : enabled ? check() : icon('dsw-icon-plus-outline-regular', 14, '')))
         }))
     }
-    return h(React.Fragment, null,
+    return h(Frame, { props, footer: h(React.Fragment, null,
+      h('span', { role: 'status', className: 'nexus-selected-count' }, h('strong', null, target.models.length), t('modelSelectedLabel')),
+      h('button', { type: 'button', className: 'nexus-action nexus-save', onClick: dismiss, disabled: !!pending }, t('done'))) },
       h('div', { className: 'nexus-search', onKeyDown: keyDown },
-        h('input', { role: 'searchbox', ref: input, value: query, 'data-initial': true, autoComplete: 'off', spellCheck: false,
+        h('input', { role: 'searchbox', ref: input, value: query, 'data-modal-autofocus': true, autoComplete: 'off', spellCheck: false,
           'aria-label': modelText('search.placeholder'), placeholder: modelText('search.placeholder'), 'aria-controls': searchId,
           'aria-activedescendant': count ? `${searchId}-${selected}` : undefined,
           onChange: (event: ChangeEvent<HTMLInputElement>) => search(event.target.value) }),
@@ -98,13 +116,11 @@ export function createModelPicker(React: typeof import('react'), resolve: Resolv
         h('div', { id: searchId, className: 'nexus-options scrollable', ref: list, role: 'listbox', 'aria-multiselectable': true,
           'aria-label': t('models'), onKeyDown: keyDown }, shown.map(renderGroup),
           !count && !failed && h('span', { className: 'nexus-caption', role: 'status' },
-            modelText(loading ? 'status.loading' : query ? 'search.empty' : 'empty.models')))),
-      h('div', { className: 'nexus-dialog-actions' },
-        h('span', { role: 'status', className: 'nexus-caption' }, t('selectedCount').replace('{count}', String(target.models.length))),
-        h('button', { type: 'button', className: 'nexus-action nexus-save', onClick: dismiss, disabled: !!pending }, t('done'))))
+            modelText(loading ? 'status.loading' : query ? 'search.empty' : 'empty.models')))))
   }
 
-  function Editor({ store, data, state, directory, t, target, busy, commit, dismiss, route }: BodyProps & { route: Route }) {
+  function Editor(props: BodyProps & { route: Route }) {
+    const { store, data, state, directory, t, target, busy, commit, dismiss, route } = props
     const model = modelOf(state, route)
     const group = state.groups.find(g => g.id === route.provider)
     const provider = group?.id === 'deepseek-account' ? modelText('provider.account') : group?.name ?? route.provider
@@ -122,10 +138,15 @@ export function createModelPicker(React: typeof import('react'), resolve: Resolv
       if (busy || failed || loading || !model || !enabled) return
       if (await commit({ kind: 'configure', route, primary, effort, scenario: dirty ? draft : undefined })) dismiss()
     }
-    return h(React.Fragment, null,
+    return h(Frame, { props, footer: h(React.Fragment, null,
+      h('button', { type: 'button', className: 'nexus-action nexus-danger', disabled: busy || !enabled,
+        onClick: async () => { if (await commit({ kind: 'toggle', route })) dismiss() } }, t('removeModel')),
+      h('button', { type: 'button', className: 'nexus-action', disabled: !!store.snapshot().pending, onClick: dismiss }, t('cancel')),
+      h('button', { type: 'button', className: 'nexus-action nexus-save', disabled: busy || failed || loading || !model || !enabled,
+        onClick: () => void save() }, t('save'))) },
       h('div', { className: 'nexus-editor scrollable' },
         h('div', { className: 'nexus-node-title' }, h('strong', null, model?.name ?? route.model),
-          isPrimary && h('span', { className: 'nexus-primary' }, t('primary'))),
+          isPrimary && h('span', { className: 'nexus-tag', 'data-tone': 'default' }, t('primary'))),
         h('span', { className: 'nexus-caption' }, provider),
         failed && h('div', { className: 'nexus-model-error', role: 'alert' }, t('unavailable'),
           h('button', { type: 'button', onClick: () => void directory.load().catch(() => {}) }, t('retry'))),
@@ -146,34 +167,13 @@ export function createModelPicker(React: typeof import('react'), resolve: Resolv
               }
             } })),
         model && !isPrimary && enabled && h('button', { type: 'button', className: 'nexus-action nexus-make-primary',
-          'aria-pressed': primary, disabled: busy, onClick: () => setPrimary(!primary) }, primary && check(), t('makePrimary'))),
-      h('div', { className: 'nexus-dialog-actions' },
-        h('button', { type: 'button', className: 'nexus-action nexus-danger', disabled: busy || !enabled,
-          onClick: async () => { if (await commit({ kind: 'toggle', route })) dismiss() } }, t('removeModel')),
-        h('button', { type: 'button', className: 'nexus-action', disabled: !!store.snapshot().pending, onClick: dismiss }, t('cancel')),
-        h('button', { type: 'button', className: 'nexus-action nexus-save', disabled: busy || failed || loading || !model || !enabled,
-          onClick: () => void save() }, t('save'))))
+          'aria-pressed': primary, disabled: busy, onClick: () => setPrimary(!primary) }, primary && check(), t('makePrimary'))))
   }
 
   return function ModelDialog(props: DialogProps) {
-    const { dialog, t, target, close, busy, store, issue, reportFailure, fallback, pending } = props
-    const root = React.useRef<HTMLDialogElement>(null)
-    const title = React.useId()
-    const outside = React.useRef(false)
+    const { dialog, target, close, store, issue, reportFailure } = props
     const [failure, setFailure] = React.useState<string>()
     const adding = dialog === 'add'
-    React.useLayoutEffect(() => {
-      const modal = root.current!
-      const trigger = document.activeElement
-      const alternate = fallback.current
-      modal.showModal()
-      modal.querySelector<HTMLElement>('[data-initial]')?.focus({ preventScroll: true })
-      return () => {
-        modal.close()
-        const back = trigger instanceof HTMLButtonElement && trigger.isConnected ? trigger : alternate
-        back?.focus({ preventScroll: true })
-      }
-    }, [fallback])
     const dismiss = () => {
       if (store.snapshot().pending) return
       if (!adding) store.setScenarioDraft(dialog, undefined)
@@ -186,18 +186,7 @@ export function createModelPicker(React: typeof import('react'), resolve: Resolv
       if (error) { setFailure(error); reportFailure(error) }
       return !error
     }
-    const body = { ...props, commit, dismiss }
-    return h('dialog', { className: 'nexus-dialog', ref: root, role: 'dialog', 'aria-modal': true, 'aria-labelledby': title,
-      'aria-busy': busy, 'data-add': adding, onCancel: (event: SyntheticEvent<HTMLDialogElement>) => { event.preventDefault(); dismiss() },
-      onKeyDown: event => event.stopPropagation(),
-      onPointerDown: event => { outside.current = event.target === event.currentTarget },
-      onClick: event => { if (outside.current && event.target === event.currentTarget) dismiss(); outside.current = false } },
-    h('div', { className: 'nexus-dialog-panel' },
-      h('div', { className: 'nexus-dialog-heading' }, h('strong', { id: title }, t(adding ? 'addModel' : 'editModel')),
-        pending && h('span', { className: 'nexus-saving', role: 'status' }, spinner(), t('saving')),
-        h('button', { type: 'button', className: 'nexus-action nexus-icon', disabled: !!pending, 'aria-label': t('close'),
-          onClick: dismiss }, icon('dsw-icon-close-fill-regular', 17, ''))),
-      (failure || issue) && h('div', { className: 'nexus-model-error', role: 'alert' }, failure || issue),
-      adding ? h(Catalog, body) : h(Editor, { ...body, route: dialog })))
+    const body = { ...props, commit, dismiss, issue: failure || issue }
+    return adding ? h(Catalog, body) : h(Editor, { ...body, route: dialog })
   }
 }

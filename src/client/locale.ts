@@ -1,4 +1,9 @@
 import type { Preset } from '../shared'
+import { zh as boardZh, en as boardEn } from './board.ts'
+import { zh as decisionZh, en as decisionEn } from './decision.ts'
+import { zh as modalZh, en as modalEn } from './modal.ts'
+import { zh as cardsZh, en as cardsEn } from './cards.ts'
+import { zh as editorZh, en as editorEn } from './editor.ts'
 
 // Resolve built-in copy from the same live dictionary as the DSH preset picker.
 const presetKeys = new Map([
@@ -33,6 +38,8 @@ export function presetText(preset: Preset, t: (key: string) => string) {
 }
 
 export const zh = {
+  ...boardZh, ...decisionZh, ...modalZh, ...cardsZh, ...editorZh,
+  liveError: '任务状态暂不可用', fileError: '无法打开文件', visitError: '无法打开子代理会话',
   preset: '运行模式', loading: '加载中…', saving: '保存中…', settings: '子代理设置', profile: '预设',
   sessionProfile: '当前会话预设', library: '预设库',
   base: '基础预设', custom: '自定义', create: '新建预设', rename: '重命名', remove: '删除', manage: '管理预设',
@@ -53,13 +60,15 @@ export const zh = {
   sharedScope: '同步到预设', sessionOnly: '仅当前会话', confirmSwitch: '确认切换',
   clearSelection: '切换为「{source}」将取消当前选择的 {count} 个模型。',
   addModel: '添加模型', editModel: '编辑模型', removeModel: '移除模型', done: '完成', close: '关闭',
-  selectedCount: '已选 {count} 个', allProviders: '全部提供方', specify: '指定模型', coordinator: '主代理',
-  canvas: '派遣画布', sessionLimit: '会话派发上限', unlimited: '不限', used: '已派发 {count} 个',
-  remaining: '剩余 {count} 个', invalidLimit: '请输入非负整数', clearLimit: '设为不限',
+  allProviders: '全部提供方', specify: '指定模型', coordinator: '主代理',
+  canvas: '派遣画布', sessionLimit: '会话派发上限', unlimited: '不限',
+  invalidLimit: '请输入非负整数', clearLimit: '设为不限',
   defaultProfileTag: '新会话默认',
 }
 export type Label = keyof typeof zh
 export const en: Record<Label, string> = {
+  ...boardEn, ...decisionEn, ...modalEn, ...cardsEn, ...editorEn,
+  liveError: 'Task status unavailable', fileError: 'Could not open file', visitError: 'Could not open worker session',
   preset: 'Worker mode', loading: 'Loading…', saving: 'Saving…', settings: 'Worker settings', profile: 'Preset',
   sessionProfile: 'Session preset', library: 'Presets',
   base: 'Base preset', custom: 'Custom', create: 'New preset', rename: 'Rename', remove: 'Delete', manage: 'Manage preset',
@@ -80,8 +89,8 @@ export const en: Record<Label, string> = {
   sharedScope: 'Session and preset', sessionOnly: 'This session only', confirmSwitch: 'Switch',
   clearSelection: 'Switching to “{source}” will deselect {count} models.',
   addModel: 'Add models', editModel: 'Edit model', removeModel: 'Remove model', done: 'Done', close: 'Close',
-  selectedCount: '{count} selected', allProviders: 'All providers', specify: 'Selected models', coordinator: 'Coordinator',
-  canvas: 'Dispatch canvas', sessionLimit: 'Session dispatch limit', unlimited: 'Unlimited', used: '{count} dispatched',
-  remaining: '{count} left', invalidLimit: 'Enter a non-negative integer', clearLimit: 'Set unlimited',
+  allProviders: 'All providers', specify: 'Selected models', coordinator: 'Coordinator',
+  canvas: 'Dispatch canvas', sessionLimit: 'Session dispatch limit', unlimited: 'Unlimited',
+  invalidLimit: 'Enter a non-negative integer', clearLimit: 'Set unlimited',
   defaultProfileTag: 'New session default',
 }
