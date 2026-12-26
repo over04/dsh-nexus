@@ -15,7 +15,7 @@ const fields = {
   },
   prompt: {
     type: 'string',
-    description: 'Concise, self-contained task brief: user goal, explicit constraints, and relevant background. Let the worker inspect files and plan implementation.',
+    description: 'Self-contained task instructions.',
   },
   name: {
     type: 'string',
@@ -24,24 +24,22 @@ const fields = {
   mode: {
     type: 'string',
     enum: ['readonly', 'write'],
-    description: 'Execution scope. Defaults to "readonly" (fail-closed) for research, reading, analysis, planning, or reviews; set "write" only when edits or mutating commands are explicitly authorized.',
   },
   isolation: {
     type: 'string',
     enum: ['shared', 'worktree'],
-    description: 'Workspace isolation for write tasks. Omit or use "shared" for a single write worker; use "worktree" for an isolated git worktree when running concurrent write tasks.',
   },
   provider: {
     type: 'string',
-    description: 'Optional user-selected provider, only together with model.',
+    description: 'Required with model.',
   },
   model: {
     type: 'string',
-    description: 'Optional model from list_subagent_models; omit both fields for the session default.',
+    description: 'Required with provider.',
   },
   reasoning_effort: {
     type: 'string',
-    description: 'Optional effort advertised by the selected model. Requires both provider and model; omit for the default.',
+    description: 'Requires provider and model.',
   },
 }
 
@@ -98,7 +96,7 @@ export function apply(ctx: PresetContext) {
       const id = session?.id ?? agent?.session.id
       if (!id) return ''
       const { limit } = ctx.nexusDispatch.budget(id)
-      return `Nexus session dispatch limit (total new subagents, not concurrency): ${limit ?? 'unlimited'}.`
+      return `Session subagent limit: ${limit ?? 'unlimited'}.`
     },
   })
   ctx.systemPrompt.context({
@@ -108,7 +106,7 @@ export function apply(ctx: PresetContext) {
       if (!id) return ''
       const { limit, used } = ctx.nexusDispatch.budget(id)
       if (limit === undefined) return ''
-      return `Used: ${used}; remaining: ${Math.max(0, limit - used)}. Each new worker costs one slot permanently. Only you can spawn. Reuse workers via send_message. At zero do not spawn; if blocked, report the limit to the user.`
+      return `Used: ${used}; remaining: ${Math.max(0, limit - used)}.`
     },
   })
   ctx.tools.guard((run) => {
@@ -122,8 +120,7 @@ export function apply(ctx: PresetContext) {
   })
   ctx.tools.register({
     name: 'subagent', host: 'independent',
-    description:
-      'Delegate a self-contained assignment to a fresh worker using the user-selected preset. Returns a start receipt immediately. The host delivers completion or failure automatically.',
+    description: 'Delegate a task to a new subagent.',
     parameters: { type: 'object', properties: fields, required: ['description', 'prompt'], additionalProperties: false },
     isConcurrencySafe: () => true,
     output: {
@@ -155,7 +152,7 @@ export function apply(ctx: PresetContext) {
   })
   ctx.tools.register({
     name: 'get_subagent_result', host: 'independent',
-    description: 'Read recent worker outcomes in this session without messaging or waking anyone. Omit name for an index; a named result includes available closing text (up to 8192 characters). Never poll.',
+    description: 'Get a subagent’s result or list results if no name is given.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: { name: { type: 'string', description: 'Direct worker name.' } },
@@ -173,7 +170,7 @@ export function apply(ctx: PresetContext) {
   })
   ctx.tools.register({
     name: 'list_subagent_models', host: 'independent',
-    description: 'List enabled provider/model pairs and their optional user-described usage scenarios for choosing workers.',
+    description: 'List available subagent models.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     isConcurrencySafe: () => true,
     output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: String(value) }] },

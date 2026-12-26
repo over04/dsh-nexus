@@ -104,7 +104,13 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   const limit = contexts.get('nexus:dispatch-limit'), balance = contexts.get('nexus:dispatch-balance')
   assert.equal(limit.required, true)
   assert.match(limit.text({ session: run.agent }), /: 3[.]/)
-  assert.match(balance.text({ session: run.agent }), /Used: 2; remaining: 1/)
+  assert.equal(balance.text({ session: run.agent }), 'Used: 2; remaining: 1.')
+  for (const name of ['subagent', 'get_subagent_result']) {
+    assert.doesNotMatch(tools.get(name).description, /poll|waking|receipt|automatically/i)
+  }
+  const fields = tools.get('subagent').parameters.properties
+  assert.deepEqual(fields.mode, { type: 'string', enum: ['readonly', 'write'] })
+  assert.deepEqual(fields.isolation, { type: 'string', enum: ['shared', 'worktree'] })
   assert.match(limit.text({ session: { id: 'other' } }), /unlimited/)
   assert.equal(balance.text({ session: { id: 'other' } }), '')
   assert.match(tools.get('subagent').output.render({}, { remaining: 0 })[0].text, /remaining: 0/)
@@ -412,9 +418,10 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
     assert.equal(ro.mode, 'readonly')
     assert.equal(launches[3].delivery, 'parent')
     assert(workerContexts.every(entry => entry.name === 'nexus:worker-mandate'))
-    assert.match(workerContexts.at(-1).text(), /Work silently.*necessary coordination/)
-    assert.match(workerContexts.at(-1).text(), /host sends your final answer or failure automatically/)
-    assert.match(workerContexts.at(-1).text(), /MANDATE \(READ-ONLY\)/)
+    for (const entry of workerContexts) {
+      assert.doesNotMatch(entry.text(), /silently|waiting|send_message|automatically/i)
+    }
+    assert.match(workerContexts.at(-1).text(), /Read-only assignment/)
     assert(childSandboxEvents.some(e => e.id === roId && e.mode === 'read-only'))
     const roGuard = childGuards.find(g => g.id === roId).fn
     assert.equal(typeof roGuard({ name: 'run_code', signal, arguments: { sandbox_permissions: 'workspace-write' } }), 'string')

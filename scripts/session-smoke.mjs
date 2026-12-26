@@ -93,7 +93,7 @@ async function runWorker(ctx, agent, s, active) {
     return active ? finish('max-tokens') : text(answer)
   }
   const initial = clock.value
-  next(id, call('subagent', { description: 'Offline inspection', prompt: 'Inspect silently', name }), async () => {
+  next(id, call('subagent', { description: 'Offline inspection', prompt: 'Inspect the workspace', name }), async () => {
     clock.value++
     if (active) {
       await entered.promise
@@ -122,10 +122,14 @@ async function runWorker(ctx, agent, s, active) {
     for (const req of seen(id)) {
       assert.equal(contexts(req).length, 1)
       checkSnapshot(contexts(req)[0], initial)
-      assert(req.messages.some(m => m.role === 'system' && m.content.some(b => b.text?.includes('You are Nexus'))))
+      const persona = req.messages.filter(m => m.role === 'system').flatMap(m => m.content).find(b => b.text?.includes('You are Nexus'))
+      assert(persona)
+      assert.doesNotMatch(persona.text, /default to readonly|use write|wait silently|native notifications|never poll/i)
     }
     const worker = seen(info.id)[0]
-    assert(contexts(worker)[0].source.sections.some(s => s.name === 'nexus:worker-mandate' && /Work silently/.test(s.text)))
+    const mandate = contexts(worker)[0].source.sections.find(s => s.name === 'nexus:worker-mandate')
+    assert.match(mandate.text, /Read-only assignment/)
+    assert.doesNotMatch(mandate.text, /silently|waiting|send_message|automatically/i)
     assert(!worker.tools.some(t => ['write', 'edit', 'get_subagent_result'].includes(t.name)))
     const notice = notices(seen(id)[2])
     assert.equal(notice.length, 1)
