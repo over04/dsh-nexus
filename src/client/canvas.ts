@@ -41,11 +41,12 @@ export function createCanvas(React: ReactApi, resolve: (text: string | Record<st
     const [draft, setDraft] = React.useState<string>()
     const [failure, setFailure] = React.useState<string>()
     const profile = data.library && profileById(data.library, data.profileId)
-    const scope = store.id && t(profile && matchesConfig(profile, data) ? 'sharedScope' : 'sessionOnly')
     const field = React.useId()
     const value = draft ?? String(data.dispatchLimit ?? '')
     const limit = limitFromInput(value)
     const dirty = limit !== (data.dispatchLimit ?? null)
+    const feedback = limit === undefined ? t('invalidLimit')
+      : dirty && store.id && t(profile && matchesConfig(profile, data) ? 'sharedScope' : 'sessionOnly')
     const save = async (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
       if (limit === undefined || !dirty || busy) return
@@ -58,14 +59,13 @@ export function createCanvas(React: ReactApi, resolve: (text: string | Record<st
       h('label', { htmlFor: field }, t('sessionLimit')),
       h('div', { className: 'nexus-limit-field' },
         h('input', { id: field, type: 'text', inputMode: 'numeric', autoComplete: 'off', value, readOnly: busy,
-          placeholder: t('unlimited'), 'aria-invalid': limit === undefined, 'aria-describedby': field + '-hint',
+          placeholder: t('unlimited'), 'aria-invalid': limit === undefined, 'aria-describedby': feedback ? field + '-hint' : undefined,
           onChange: (event: ChangeEvent<HTMLInputElement>) => { setDraft(event.target.value); setFailure(undefined) },
           onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); setDraft(undefined); setFailure(undefined) } } }),
         value && h('button', { type: 'button', className: 'nexus-action nexus-icon', disabled: busy,
           'aria-label': t('clearLimit'), title: t('clearLimit'), onClick: () => { setDraft(''); setFailure(undefined) } }, icon('dsw-icon-close-fill-regular', 13))),
       dirty && h('button', { type: 'submit', className: 'nexus-action nexus-save', disabled: busy || limit === undefined }, t('save')),
-      h('span', { id: field + '-hint', className: limit === undefined ? 'nexus-field-error' : 'nexus-caption' },
-        limit === undefined ? t('invalidLimit') : [scope, t('limitHelp')].filter(Boolean).join(' · ')),
+      feedback && h('span', { id: field + '-hint', className: limit === undefined ? 'nexus-field-error' : 'nexus-caption' }, feedback),
       failure && h('span', { className: 'nexus-field-error', role: 'alert' }, failure))
   }
 

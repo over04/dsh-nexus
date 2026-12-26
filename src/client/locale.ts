@@ -56,7 +56,7 @@ export const zh = {
   selectedCount: '已选 {count} 个', allProviders: '全部提供方', specify: '指定模型', coordinator: '主代理',
   canvas: '派遣画布', sessionLimit: '会话派发上限', unlimited: '不限', used: '已派发 {count} 个',
   remaining: '剩余 {count} 个', invalidLimit: '请输入非负整数', clearLimit: '设为不限',
-  limitHelp: '留空不限，0 禁止新建。复用已有子代理不计入。', defaultProfileTag: '新会话默认',
+  defaultProfileTag: '新会话默认',
 }
 export type Label = keyof typeof zh
 export const en: Record<Label, string> = {
@@ -77,11 +77,11 @@ export const en: Record<Label, string> = {
   removed: 'Model unavailable', unsupported: 'Effort unavailable', session: 'Session unavailable', access: 'Connection not authorized',
   network: 'Connection lost', invalid: 'Invalid selection', response: 'Invalid response', storage: 'Could not write settings', unconfirmed: 'Selection not saved',
   effortDefault: 'Model default',
-  sharedScope: 'Also saved to preset', sessionOnly: 'This session only', confirmSwitch: 'Switch',
+  sharedScope: 'Session and preset', sessionOnly: 'This session only', confirmSwitch: 'Switch',
   clearSelection: 'Switching to “{source}” will deselect {count} models.',
   addModel: 'Add models', editModel: 'Edit model', removeModel: 'Remove model', done: 'Done', close: 'Close',
   selectedCount: '{count} selected', allProviders: 'All providers', specify: 'Selected models', coordinator: 'Coordinator',
   canvas: 'Dispatch canvas', sessionLimit: 'Session dispatch limit', unlimited: 'Unlimited', used: '{count} dispatched',
   remaining: '{count} left', invalidLimit: 'Enter a non-negative integer', clearLimit: 'Set unlimited',
-  limitHelp: 'Blank: unlimited. Zero: no new workers. Reusing workers does not count.', defaultProfileTag: 'New session default',
+  defaultProfileTag: 'New session default',
 }

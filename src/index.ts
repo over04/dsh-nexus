@@ -12,6 +12,7 @@ import type { Agent, Activation, Dispatch, Host, ToolRun } from './host'
 import { allowedCoordinatorTools, deniedWorkerTools } from './policy'
 import { bindRequestTools } from './request-tools'
 import { bindContextWindow, contextWindows } from './runtime-context'
+import { startWorker } from './activation'
 import { cleanupEmptyWorkerWorktree, createWorkerWorktree, removeWorkerWorktree } from './worktree'
 import type { WorktreeInfo } from './worktree'
 
@@ -896,7 +897,7 @@ export async function apply(ctx: Host) {
         if (worktree) worktreeInfos.set(childId, worktree)
 
         signal.throwIfAborted()
-        const result = await ctx.subagents.startActivation({
+        const result = await startWorker(ctx.subagents, {
           provider: 'spawn', parent: agent, agentPreset: config.preset, signal, delivery: 'parent',
           childId,
           label, prompt: [{ type: 'text', text: job.prompt }],

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Nexus · Coordinator",
-    "description": "Nexus coordinates tasks and delegates work to subagents. Switch presets in the conversation header. Open the gear to configure worker mode, models, reasoning effort and usage scenarios."
+    "description": "Nexus coordinates tasks and delegates them to workers using the selected preset."
   }
 }

@@ -10,6 +10,7 @@ import { SessionSettings } from '../src/client/store.ts'
 import { effortOptions, modelGroups, targetFor } from '../src/client/models.ts'
 
 const sessionsOnly = process.argv.includes('--sessions')
+const capacityOnly = process.argv.includes('--capacity')
 assert(process.env.DSH_CLI, 'Run with dsh-plugin-tools compat exec --offline')
 const host = createRequire(process.env.DSH_CLI)
 const load = name => import(pathToFileURL(host.resolve('@deepseek-ai/' + name)))
@@ -65,6 +66,7 @@ function entries() {
   const sp = rows.find(row => row.id === 'sandbox-policy')
   if (sp) sp.config = { mode: 'workspace-write', workspaceRoot: temp.path }
   rows.find(row => row.id === 'agent-default-model').config = { provider: route.provider, model: 'coordinator' }
+  if (capacityOnly) rows.find(row => row.id === 'subagent').config = { maxActiveSubagents: 1 }
   rows.find(row => row.id === 'subagent-model-selection-settings').config = { enabled: false, allowedModels: [] }
   const standard = rows.find(row => row.id === 'preset-standard').config
   standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent'].includes(row.id))
@@ -400,7 +402,60 @@ async function withHost(run) {
   }
 }
 
+async function verifyCapacity(ctx, adapter) {
+  const nexus = await createSession(ctx, 'nexus-capacity', 'nexus')
+  const standard = await createSession(ctx, 'standard-capacity', 'standard')
+  const { agent } = nexus
+  const api = ctx.connection.createSharedFetchHandler('/api')
+  const store = new SessionSettings(agent.id, (path, init) =>
+    api.fetch(new Request(new URL(path, 'http://localhost'), init), ctx.connection.browserPeer))
+  const gate = Promise.withResolvers()
+  const signal = new AbortController().signal
+  adapter.respond = async request => {
+    if (request.model === route.model) await gate.promise
+    return { type: 'text', text: 'OK' }
+  }
+  const native = (parent, name) => ctx.subagents.startActivation({
+    parent, name, label: name, provider: 'spawn', agentOptions: route, delivery: 'caller', signal,
+    prompt: [{ type: 'text', text: 'Wait' }],
+  })
+  try {
+    await store.load()
+    await store.load({ models: [route], dispatchLimit: 2 })
+    assert.equal(store.snapshot().error, undefined)
+    const control = await native(standard.agent, 'control')
+    const { results } = await ctx.tools.execute({
+      agent, signal,
+      calls: ['first', 'second'].map(name => ({
+        type: 'tool-call', id: name, name: 'subagent', arguments: JSON.stringify({ name, description: name, prompt: 'Wait' }),
+      })),
+    })
+    for (const { result } of results) assert(!result.isError, JSON.stringify(result.error))
+    assert.deepEqual(results.map(row => row.result.value.name).sort(), ['first', 'second'])
+    assert.deepEqual(ctx.subagents.capacityOf(agent), { running: 2, limit: 1 })
+    assert.deepEqual(ctx.subagents.capacityOf(standard.agent), { running: 1, limit: 1 })
+    for (const parent of [standard.agent, agent]) {
+      await assert.rejects(native(parent, 'extra'), { code: 'ACTIVATION_LIMIT_REACHED' })
+    }
+    await assert.rejects(ctx.nexusDispatch.start(agent, { description: 'Over', prompt: 'Stop' }, signal), /dispatch limit/i)
+    gate.resolve()
+    await control.result
+    await ctx.subagents.waitForTreeWork(agent)
+    await agent.whenIdle()
+    assert.equal(ctx.subagents.capacityOf(agent).running, 0)
+    assert.deepEqual(ctx.nexusDispatch.budget(agent.id), { used: 2, limit: 2 })
+    for (const name of ['first', 'second']) assert.equal((await ctx.nexusDispatch.result(agent, name)).text, 'OK')
+    console.log(`DSH ${version}: Nexus started 2 concurrent workers with host limit 1; native limit, session budget and settlement OK`)
+  } finally {
+    gate.resolve()
+    store.dispose()
+    await ctx.subagents.drainDescendants([agent, standard.agent])
+    await Promise.all([nexus.dispose(), standard.dispose()])
+  }
+}
+
 async function main() {
+  if (capacityOnly) return withHost(verifyCapacity)
   if (process.argv.includes('--model-http')) {
     const { verifyModelHttp } = await import('./model-http-smoke.mjs')
     return verifyModelHttp({ withHost, createSession, load, route, version, catalogOf, assertNoModelGrants })

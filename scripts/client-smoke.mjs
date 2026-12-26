@@ -49,6 +49,8 @@ try {
   assert(body.includes('searchbox') && body.includes('nexus-options') && body.includes('aria-multiselectable'))
   assert(body.includes('nexus-dialog') && body.includes('showModal()') && body.includes('aria-modal'))
   assert(body.includes('dispatchLimit') && body.includes('dispatchCount') && body.includes('nexus-limit-field'))
+  assert.doesNotMatch(body, /limitHelp|留空不限|Reusing workers does not count/)
+  assert(body.includes('invalidLimit') && body.includes('aria-describedby'))
   assert(body.includes('nexus-scenario') && body.includes('textarea') && body.includes('modelSettings'))
   assert(!body.includes('暂无已授权的子代理模型') && !body.includes('contextMenus'))
   assert(body.includes('settings.agentPreset') && body.includes('nexus-preset-description'))
