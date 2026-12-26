@@ -90,6 +90,7 @@ export interface Host {
   tools: {
     get(name: string, subject?: Agent): unknown
     getRegistration?(name: string, subject?: Agent): unknown
+    setRoot?: unknown
   }
   subagents: {
     rootOf(agent: Agent): Agent
@@ -109,7 +110,7 @@ export interface Host {
   get(key: 'llm'): {
     listProviders(): readonly { id: string }[]
     listModels(provider: string): Promise<readonly { id: string; inputModalities?: readonly string[] }[]>
-    isModelInCatalog(provider: string, model: string): Promise<boolean>
+    isModelInCatalog?(provider: string, model: string): Promise<boolean>
     resolveCallConfig(config: { provider: string; model: string; reasoningEffort?: string }, signal?: AbortSignal): Promise<unknown>
   } | undefined
   get(key: 'sandboxPolicy'): {
@@ -139,7 +140,7 @@ export interface PresetContext {
   systemPrompt: {
     context(entry: {
       name: string; order: number; required: boolean; interpolate: boolean
-      text(context: { session?: { id: string } }): string
+      text(context: { session?: { id: string }; agent?: Agent }): string
     }): () => void
   }
   tools: {
@@ -148,6 +149,6 @@ export interface PresetContext {
       output: { schema: Record<string, unknown>; render(args: unknown, result: unknown): { type: 'text'; text: string }[]; presentationMeta?(args: unknown, value: unknown): unknown }
       isConcurrencySafe(): boolean; execute(input: unknown, run: ToolRun): Promise<unknown>
     }): () => void
-    guard(check: (run: ToolRun & { name: string }) => string | undefined): () => void
+    guard(check: (run: ToolRun & { name: string }) => string | { reason: string; info: { name: string; code: string } } | undefined): () => void
   }
 }

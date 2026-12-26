@@ -25,12 +25,20 @@ const { composeEntries, loadOverlayPatches } = await load('dsh-app-boot')
 const { auditRows } = await load('dsh-agent-preset-registry')
 const { LlmAdapter, createUserMessage } = await load('dsh-llm')
 const { ModelController } = await load('dsh-api-settings-controller')
+const { SessionController } = await load('dsh-api-session-controller')
+process.env.DSH_INSTALL_DIR = fileURLToPath(new URL('../', pathToFileURL(process.env.DSH_CLI)))
 const connection = await load('dsh-client-connection')
 const route = { provider: 'offline', model: 'worker' }
 const route2 = { provider: 'offline', model: 'worker-fast' }
 const web = host('@deepseek-ai/dsh-web-app/package.json')
 const hasPtc = web.dsh.bundle.patch.includes('./presets/ptc.patch.yml')
 const target = web.dsh.bundle.patch.includes('./presets/chat.patch.yml') ? 'chat' : 'minimal'
+const catalogOf = ctx => ctx.modelController?.catalog() ?? SessionController.prototype.modelCatalog.call({ ctx })
+const assertNoModelGrants = ctx => {
+  const policy = ctx.subagentModelSelection
+  if (policy.allowedRoutes) assert.equal(policy.allowedRoutes(), undefined)
+  else assert.deepEqual(policy.current(), { enabled: false, allowedModels: [] })
+}
 
 function entries() {
   const layers = [
@@ -72,8 +80,9 @@ function entries() {
   for (const row of rows) {
     if (row.name === 'dsh-nexus') row.name = import.meta.resolve(row.name)
     if (row.id === 'preset-nexus') {
-      const plugin = row.config.plugins.find(item => item.name === 'dsh-nexus/dispatch')
-      plugin.name = import.meta.resolve(plugin.name)
+      for (const plugin of row.config.plugins.filter(item => item.name.startsWith('dsh-nexus/'))) {
+        plugin.name = import.meta.resolve(plugin.name)
+      }
     }
   }
   return rows
@@ -185,9 +194,9 @@ async function verify(ctx, agent, adapter) {
   assert.equal(initial.preset, 'standard')
   assert.equal(initial.locked, false)
   assert(!('allowed' in initial))
-  assert.deepEqual(ctx.subagentModelSelection.allowedRoutes() ?? [], [])
+  assertNoModelGrants(ctx)
   const before = agent.model.current()
-  const catalog = await ctx.modelController.catalog()
+  const catalog = await catalogOf(ctx)
   assert.deepEqual(catalog.failures, [])
   const state = { ...catalog, status: 'ready' }
   const groups = modelGroups(state, '', value => String(value), 'Account')
@@ -374,8 +383,8 @@ async function withHost(run) {
   try {
     await ctx.plugin(Loader, { baseUrl: pathToFileURL(process.env.DSH_CLI).href })
     ctx.loader.builtins.group = Group
-    if (connection.inject.includes('credentials')) new connection.HostConnectionService(ctx, [])
-    else await ctx.plugin(connection)
+    if (connection.inject.includes('credentials')) await ctx.plugin((await load('dsh-credentials-local')).default)
+    await ctx.plugin(connection)
     // Real harness-dev-context plugin; advertise a local fixture URL, never start a web server.
     if (sessionsOnly) ctx.provide('webApp', { getAdvertisedUrl: () => 'http://127.0.0.1:12345/' })
     await ctx.loader.root.update(entries())
@@ -384,7 +393,7 @@ async function withHost(run) {
     for (const preset of await ctx.agentPresets.list()) assert(!preset.broken, preset.broken)
     const adapter = new Offline()
     ctx.llm.registerAdapter([route.provider], adapter)
-    await ctx.plugin(ModelController)
+    if (ModelController) await ctx.plugin(ModelController)
     await run(ctx, adapter)
   } finally {
     await ctx.fiber.dispose()
@@ -394,7 +403,7 @@ async function withHost(run) {
 async function main() {
   if (process.argv.includes('--model-http')) {
     const { verifyModelHttp } = await import('./model-http-smoke.mjs')
-    return verifyModelHttp({ withHost, createSession, load, route, version })
+    return verifyModelHttp({ withHost, createSession, load, route, version, catalogOf, assertNoModelGrants })
   }
   if (process.argv.includes('--tool-scope')) {
     const { verifyToolScope } = await import('./tool-scope-smoke.mjs')

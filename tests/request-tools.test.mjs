@@ -14,7 +14,7 @@ test('单步声明保持原顺序与参数，排除重复和同名伪造，不�
   const off = bindRequestTools(a, () => allowed)
   const input = {
     kind: 'enter', startsRequestSeries: true, messages: [{ role: 'user' }],
-    toolStep: { agent: a, declarations: [main, extra] },
+    toolStep: { agent: a, declarations: [main, extra], declares: item => item === main || item === extra },
     assembly: { sections: [], contexts: [], systemUpdates() {}, tools: [
       item('third_party'), { ...main, parameters: {} }, { ...main, description: 'shadow' },
       { ...main, deferLoading: true }, extra, main, main,
@@ -23,7 +23,10 @@ test('单步声明保持原顺序与参数，排除重复和同名伪造，不�
   const result = a.step(input)
   assert.deepEqual(result.assembly.tools, [main])
   assert.equal(result.assembly.tools[0], main)
-  assert.equal(result.toolStep, input.toolStep)
+  assert.deepEqual(result.toolStep.declarations, [main])
+  assert.equal(result.toolStep.declares(main), true)
+  assert.equal(result.toolStep.declares({ ...main }), false)
+  assert.equal(result.toolStep.declares(extra), false)
   assert.equal(result.messages, input.messages)
   assert.equal(result.startsRequestSeries, true)
   assert.equal(result.assembly.sections, input.assembly.sections)
@@ -35,9 +38,27 @@ test('单步声明保持原顺序与参数，排除重复和同名伪造，不�
   allowed.push(extra.name)
   assert.deepEqual(a.step(input).assembly.tools, [extra, main])
   assert.equal(a.step(result), result)
+  const omitted = a.step({ ...input, assembly: { ...input.assembly, tools: [main] } })
+  assert.equal(omitted.toolStep.declares(extra), false, 'an allowed tool omitted by ordering is not callable')
   off()
   assert.equal(a.step, native)
   assert.equal(Object.hasOwn(a, 'step'), false)
+})
+
+test('旧端只执行同一次视图中原样保留的声明，撤销后不接受同名替代', () => {
+  const a = { step(value) { return value } }
+  const main = { name: 'subagent', description: 'delegate', parameters: {} }
+  const extra = { ...main, name: 'list_subagent_models' }
+  const live = new Map([['subagent', main], [extra.name, extra]])
+  const toolSet = { view: scope => scope === a ? live : new Map() }
+  bindRequestTools(a, () => [main.name, extra.name])
+  const result = a.step({ kind: 'enter', toolSet, assembly: { tools: [main, { ...main, parameters: { type: 'string' } }] } })
+  assert.deepEqual(result.assembly.tools, [main])
+  assert.deepEqual([...result.toolSet.view(a).values()], [main])
+  assert.equal(result.toolSet.view({}).size, 0)
+  assert.equal(result.toolSet.view(a).has(extra.name), false, 'an allowed tool omitted by ordering is not callable')
+  live.set('subagent', { ...main })
+  assert.equal(result.toolSet.view(a).size, 0)
 })
 
 test('拒绝不支持的步骤结构，解绑保留后装的代理包装方法', () => {

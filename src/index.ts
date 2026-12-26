@@ -229,8 +229,11 @@ export async function apply(ctx: Host) {
   const missing = new WeakMap<Agent, Route[]>()
   async function listed(route: Route) {
     const llm = ctx.get('llm')
-    if (!llm?.isModelInCatalog) throw new Error('Model catalog is not available')
-    return llm.isModelInCatalog(route.provider, route.model)
+    if (!llm) throw new Error('Model catalog is not available')
+    if (typeof llm.isModelInCatalog === 'function') return llm.isModelInCatalog(route.provider, route.model)
+    // The pre-registry LLM service exposes the exact same membership inputs separately.
+    if (!llm.listProviders().some(provider => provider.id === route.provider)) return false
+    return (await llm.listModels(route.provider)).some(entry => entry.id === route.model)
   }
   async function currentModels(agent: Agent, models: Route[]) {
     const present = await Promise.all(models.map(listed))
@@ -385,8 +388,11 @@ export async function apply(ctx: Host) {
     try {
       disposeLoop ??= bindCoordinatorLoop(agent)
       existing?.disposeMask()
-      const allow = desired.filter(tool => hasTool(ctx.tools, tool, agent))
-      const disposeMask = applyAllowMask(agent, allow)
+      // The Nexus registry already narrows both discovery and dispatch. A second mask
+      // would hide registrations from the native rejection path before approvals.
+      const registry = typeof ctx.tools.setRoot === 'function'
+      const allow = registry ? desired : desired.filter(tool => hasTool(ctx.tools, tool, agent))
+      const disposeMask = registry ? () => {} : applyAllowMask(agent, allow)
       coordinators.set(agent, { desiredKey, allow, disposeMask, disposeLoop })
     } catch (error) {
       if (!existing) disposeLoop?.()

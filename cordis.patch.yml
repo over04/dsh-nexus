@@ -9,16 +9,8 @@
         description: 主代理负责对话与协调，任务按只读/写入边界委派给指定预设的子代理。
         order: 10
         plugins:
-          - id: tool-registry-native
-            name: '@deepseek-ai/dsh-tool-registry-native'
-            config:
-              allow:
-                - subagent
-                - send_message
-                - interrupt_agent
-                - list_agents
-                - get_subagent_result
-                - list_subagent_models
+          - id: nexus-tools
+            name: dsh-nexus/tools
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:

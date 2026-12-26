@@ -12,20 +12,32 @@ const official = { provider: 'deepseek-official', model: account.model }
 const levels = { defaultEffort: 'high', efforts: [{ id: 'high', name: 'High' }, { id: 'max', name: 'Max' }] }
 const calls = []
 
-async function open({ ctx, adapter, load }) {
+async function open({ ctx, adapter, load, catalogOf, assertNoModelGrants }) {
   const { WebServer } = await load('dsh-host-webserver')
   const nonce = randomUUID()
-  ctx.connection.authentication.register({
+  ctx.connection.authentication?.register({
     authenticate: request => request.headers['x-nexus-fixture'] === nonce ? ctx.connection.browserPeer : undefined,
   })
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0, compression: 'gzip', compressionLevel: 1, compressionThresholdBytes: 1 })
   const origin = ctx.webServer.getOrigin()
+  const auth = { 'x-nexus-fixture': nonce }
+  if (!ctx.connection.authentication) {
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/', handler(req, res) {
+      if (ctx.connection.authorizeIndex(req, res)) res.end()
+    } }))
+    const response = await fetch(ctx.connection.authenticatedUrl(origin), { redirect: 'manual' })
+    assert.equal(response.status, 303)
+    const cookie = response.headers.getSetCookie()[0]
+    assert(cookie, 'native browser launch must set a cookie')
+    auth.cookie = cookie.split(';')[0]
+    delete auth['x-nexus-fixture']
+  }
   const send = settingsTransport({ fetch: async (path, init) => {
     assert.match(path, /^api\/nexus\/dispatch(?:\?|$)/)
     assert.equal(init.cache, 'no-store')
     const url = new URL(path, origin)
     assert.equal(url.origin, origin)
-    const response = await fetch(url, { ...init, headers: { ...init.headers, origin, 'x-nexus-fixture': nonce } })
+    const response = await fetch(url, { ...init, headers: { ...init.headers, origin, ...auth } })
     calls.push([init.method, response.status])
     return response
   } })
@@ -41,18 +53,18 @@ async function open({ ctx, adapter, load }) {
   }
   ctx.llm.registerAdapter([official.provider, account.provider], adapter)
   adapter.respond = async request => ({ type: 'text', text: request.model + ' OK' })
-  const catalog = { ...await ctx.modelController.catalog(), status: 'ready' }
+  const catalog = { ...await catalogOf(ctx), status: 'ready' }
   assert.deepEqual(catalog.failures, [])
-  assert.deepEqual(ctx.subagentModelSelection.allowedRoutes() ?? [], [])
+  assertNoModelGrants(ctx)
   const options = modelGroups(catalog, 'v4', String, 'DeepSeek 账号').flatMap(g => g.models)
   assert.deepEqual(options.map(r => r.route), [account, official])
   const entry = store => targetFor(store, store.snapshot().data, catalog, String, false)
   return { send, catalog, entry, hideAccount(value) { hide = value }, setOffline(value) { offline = value } }
 }
 
-export async function verifyModelHttp({ withHost, createSession, load, route, version }) {
+export async function verifyModelHttp({ withHost, createSession, load, route, version, catalogOf, assertNoModelGrants }) {
   await withHost(async (ctx, adapter) => {
-    const { send, entry, catalog, hideAccount, setOffline } = await open({ ctx, adapter, load })
+    const { send, entry, catalog, hideAccount, setOffline } = await open({ ctx, adapter, load, catalogOf, assertNoModelGrants })
     const handle = await createSession(ctx, id, 'standard')
     const { agent } = handle
     const store = new SessionSettings(id, send)
@@ -146,7 +158,7 @@ export async function verifyModelHttp({ withHost, createSession, load, route, ve
     } finally { store.dispose(); peer.dispose(); await handle.dispose() }
   })
   await withHost(async (ctx, adapter) => {
-    const { send, entry } = await open({ ctx, adapter, load })
+    const { send, entry } = await open({ ctx, adapter, load, catalogOf, assertNoModelGrants })
     const restored = await ctx.agents.resume({
       resumeSessionId: id, agentOptions: { provider: route.provider, model: 'coordinator' },
       setup: async scope => { await ctx.agentPresets.mount(scope, 'nexus') },

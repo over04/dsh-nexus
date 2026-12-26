@@ -10,6 +10,8 @@ import type { Transport } from './store'
 import { css } from './style'
 
 type ReactApi = typeof import('react')
+type PortalProps = { children?: ReactNode }
+type PortalApi = { createPortal(children: ReactNode, container: Element): ReactNode }
 type Dispose = () => void
 type CatalogEvent = 'llm/adapters-updated' | 'llm/models-updated' | 'credentials/record-updated' | 'credentials/reference-updated'
 
@@ -23,7 +25,7 @@ interface SlotProps {
   sessionId: string; t: Translate
   useSessions<T>(pick: (state: { byId: Record<string, SessionSummaryLike> }) => T): T
   useProjection(key: 'agentPreset' | 'agentPresetSelectable'): string | boolean | null | undefined
-  useDocumentPortal(): ComponentType<{ children?: ReactNode }>
+  useDocumentPortal?(): ComponentType<PortalProps>
 }
 
 interface Client {
@@ -42,6 +44,7 @@ interface Client {
     $on(event: 'settings/document-updated', fn: (namespace: string) => void): Dispose
     $on(event: CatalogEvent, fn: () => void): Dispose
     models: { catalog(): Promise<CatalogReply> }
+    session: { modelCatalog(): Promise<CatalogReply> }
   }
   on(event: 'connection/reset', fn: () => void): Dispose
   pluginNavigation: { openBundle(name: string): void }
@@ -50,7 +53,7 @@ interface Client {
 
 declare global {
   interface Window {
-    __ModuleLoader__: { load(module: { id: string; factory(require: (id: 'react') => ReactApi): { inject: string[]; apply(ctx: Client): void } }): void }
+    __ModuleLoader__: { load(module: { id: string; factory(require: { (id: 'react'): ReactApi; (id: 'react-dom'): PortalApi }): { inject: string[]; apply(ctx: Client): void } }): void }
     __DSH_TRANSPORT__?: { fetch?: Transport }
   }
 }
@@ -63,6 +66,8 @@ window.__ModuleLoader__.load({
   id: 'dsh-nexus',
   factory(require) {
     const React = require('react')
+    const { createPortal } = require('react-dom')
+    const LegacyPortal = ({ children }: PortalProps) => createPortal(children, document.body)
     const h = React.createElement
     return { inject: ['slots', 'locale', 'remote'], apply(ctx) {
       ctx.effect(() => ctx.locale.register(locale, { zh, en }))
@@ -103,8 +108,16 @@ window.__ModuleLoader__.load({
       const refresh = () => {
         for (const store of stores.values()) if (store.subscribers) void store.refresh()
       }
-      ctx.inject(['pluginNavigation', 'layout', 'remote.models'], scope => {
-        const catalog = modelCatalog(() => scope.remote.models.catalog())
+      ctx.inject(['pluginNavigation', 'layout', 'remote.session'], scope => {
+        let modernCatalog: (() => Promise<CatalogReply>) | undefined
+        const catalog = modelCatalog(() => modernCatalog ? modernCatalog() : scope.remote.session.modelCatalog())
+        scope.inject(['remote.models'], modern => {
+          modern.effect(() => {
+            modernCatalog = () => modern.remote.models.catalog()
+            catalog.refresh()
+            return () => { modernCatalog = undefined; catalog.refresh(true) }
+          })
+        })
         const { Bar, Settings } = createSettings(React, catalog.directory, presetLocale,
           text => scope.locale.resolveText(text), scope.locale.bind('model'))
         const events: CatalogEvent[] = ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']
@@ -136,9 +149,10 @@ window.__ModuleLoader__.load({
             const selected = props.useProjection('agentPreset')
             const selectable = props.useProjection('agentPresetSelectable')
             const session = props.useSessions(s => s.byId[sessionId])
-            const started = selectable === false || selectable === 'started' || session?.blank === false
-            const Portal = props.useDocumentPortal()
-            if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId || header !== started) return null
+            const started = selectable == null ? session?.blank === false : selectable === false || selectable === 'started'
+            const inHeader = session?.blank === false || started
+            const Portal = props.useDocumentPortal?.() ?? LegacyPortal
+            if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId || header !== inHeader) return null
             return h(Bar, { key: sessionId, t, started, store: getStore(sessionId), Portal, open() {
               origin = sessionId
               scope.pluginNavigation.openBundle(bundle)

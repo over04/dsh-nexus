@@ -94,17 +94,19 @@ export function apply(ctx: PresetContext) {
   // a successful dispatch receipt, not a new full runtime reminder on each call.
   ctx.systemPrompt.context({
     name: 'nexus:dispatch-limit', order: 123, required: true, interpolate: false,
-    text: ({ session }) => {
-      if (!session) return ''
-      const { limit } = ctx.nexusDispatch.budget(session.id)
+    text: ({ session, agent }) => {
+      const id = session?.id ?? agent?.session.id
+      if (!id) return ''
+      const { limit } = ctx.nexusDispatch.budget(id)
       return `Nexus session dispatch limit (total new subagents, not concurrency): ${limit ?? 'unlimited'}.`
     },
   })
   ctx.systemPrompt.context({
     name: 'nexus:dispatch-balance', order: 124, required: true, interpolate: false,
-    text: ({ session }) => {
-      if (!session) return ''
-      const { limit, used } = ctx.nexusDispatch.budget(session.id)
+    text: ({ session, agent }) => {
+      const id = session?.id ?? agent?.session.id
+      if (!id) return ''
+      const { limit, used } = ctx.nexusDispatch.budget(id)
       if (limit === undefined) return ''
       return `Used: ${used}; remaining: ${Math.max(0, limit - used)}. Each new worker costs one slot permanently. Only you can spawn. Reuse workers via send_message. At zero do not spawn; if blocked, report the limit to the user.`
     },
@@ -113,7 +115,9 @@ export function apply(ctx: PresetContext) {
     const allowed = run.agent && ctx.nexusDispatch.allowedTools
       ? ctx.nexusDispatch.allowedTools(run.agent)
       : coordinatorTools
-    if (!allowed.includes(run.name)) return 'Delegate this work to a subagent.'
+    if (!allowed.includes(run.name)) return {
+      reason: 'Delegate this work to a subagent.', info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
+    }
     return ctx.nexusDispatch.checkToolCall?.(run)
   })
   ctx.tools.register({

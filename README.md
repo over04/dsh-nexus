@@ -1,6 +1,6 @@
 # Nexus
 
-[![DSH >=0.2.2-rc.5 <=0.4.0-alpha.1](https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C%3D0.4.0--alpha.1-6d28d9)](docs/compatibility.md)
+[![DSH >=0.2.2-rc.5 <=0.4.0-alpha.2](https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C%3D0.4.0--alpha.2-6d28d9)](docs/compatibility.md)
 
 Nexus 是 DSH Web 和桌面端的主代理（协调者）预设。主代理以极简工具集负责与用户沟通、明确范围、派遣任务和汇总验收；子代理按会话指定的预设在只读/写入边界、只读文件沙箱与工作区隔离护栏下执行具体工作。
 

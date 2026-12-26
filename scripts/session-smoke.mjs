@@ -8,6 +8,7 @@ const call = (name, args) => ({ type: 'tool-call', name, id: `call-${++nextCall}
 const snapshots = events => events.filter(e => e.type === 'user/message' && e.data.source.kind === 'runtime-context')
 const contexts = request => request.messages.filter(m => m.source?.kind === 'runtime-context')
 const notices = request => request.messages.filter(m => m.source?.kind === 'subagent-settled')
+const readEvents = session => session.readEvents?.() ?? session.snapshotEvents()
 const user = (events, value) => events.find(e => e.type === 'user/message' && e.data.source.kind === 'user' && e.data.content[0].text === value)
 const large = 'Large user message for a real DSH compaction. '.repeat(185)
 const answer = 'Verified result.\n' + 'evidence:actual '.repeat(30) + 'end-of-proof'
@@ -55,7 +56,7 @@ function scenarios(ctx, adapter, createUserMessage) {
   const send = async (agent, input) => {
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text(input)] }))
     await agent.whenIdle()
-    const events = await agent.session.readEvents()
+    const events = await readEvents(agent.session)
     const end = events.findLast(event => event.type === 'turn/end')
     assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end?.data))
     assert(user(events, input))
@@ -113,7 +114,7 @@ async function runWorker(ctx, agent, s, active) {
     }
     const info = await ended.promise
     await agent.whenIdle()
-    const history = await agent.session.readEvents()
+    const history = await readEvents(agent.session)
     const reason = active ? 'max-tokens' : 'completed'
     assert.equal(info.stopReason, reason)
     assert.equal(children.filter(c => c.parentSessionId === id).length, 1)
@@ -185,20 +186,23 @@ async function verifyCompaction(ctx, agent, s) {
   assert.equal(snapshots(afterFailures).length, 1)
 
   // An ordinary attempt retry must not reopen admission, even if a required provider changes.
-  const retry = ctx.on('agent/request-error', async (event, next) => {
-    if (event.agent === agent && event.failure.message === 'Offline retry') {
+  const onRetry = async (event, next) => {
+    const failure = event.failure ?? event.reason?.failure
+    if (event.agent === agent && failure?.message === 'Offline retry') {
       clock.value++
       return { kind: 'retry' }
     }
     return next()
-  })
+  }
+  const retryError = ctx.on('agent/request-error', onRetry)
+  const retryFinish = ctx.on('agent/request-finish', onRetry)
   try {
     const n = seen(agent.id).length
     next(agent.id, finish('error', { failure: { code: 'UNKNOWN', message: 'Offline retry' } }), text('Retried'))
     const history = await send(agent, 'Retry once')
     assert.equal(seen(agent.id).length - n, 2)
     assert.equal(snapshots(history).length, 1)
-  } finally { retry() }
+  } finally { retryError(); retryFinish() }
 
   assert(await compact())
   clock.value++
@@ -285,7 +289,7 @@ async function verifyDispatchLimit(ctx, agent, s) {
     await agent.whenIdle()
     await assert.rejects(ctx.nexusDispatch.start(agent, { description: 'Over', prompt: 'Stop' }, signal), /dispatch limit/i)
   } finally { off() }
-  assert.equal(snapshots(await agent.session.readEvents()).length, 1)
+  assert.equal(snapshots(await readEvents(agent.session)).length, 1)
   const before = s.seen(agent.id).length
   assert.equal(await update(4), 1)
   assert.equal(await update(3), 1)

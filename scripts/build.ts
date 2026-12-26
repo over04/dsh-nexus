@@ -6,7 +6,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const banner = '// 由 npm run build 从 TypeScript 生成。\n'
 
 await build({
-  entryPoints: [join(root, 'src/index.ts'), join(root, 'src/dispatch.ts')],
+  entryPoints: ['index', 'dispatch', 'tools'].map(name => join(root, 'src', `${name}.ts`)),
   outdir: join(root, 'lib'),
   bundle: true,
   format: 'esm',

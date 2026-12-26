@@ -8,24 +8,54 @@ function record(value: unknown): value is Record<string, unknown> {
 // Keep only the schemas of this step’s actual callable entries. A provider can
 // also reuse an allowed name, so a name filter alone is not sufficient.
 function requestStep(agent: object, input: unknown, allowed: readonly string[]) {
-  if (!record(input) || input.kind !== 'enter' || !record(input.assembly) || !Array.isArray(input.assembly.tools)
-    || !record(input.toolStep) || input.toolStep.agent !== agent || !Array.isArray(input.toolStep.declarations)) {
+  if (!record(input) || input.kind !== 'enter' || !record(input.assembly) || !Array.isArray(input.assembly.tools)) {
     throw new Error('Nexus requires a prepared DSH step with captured tool declarations')
   }
-  const captured = new Map<string, Record<string, unknown>>()
-  for (const entry of input.toolStep.declarations) {
+  let entries: Iterable<unknown>
+  type Entry = Record<string, unknown>
+  let restrict: (matched: ReadonlyMap<string, Entry>) => Entry
+  if (record(input.toolStep) && input.toolStep.agent === agent && Array.isArray(input.toolStep.declarations)) {
+    const original = input.toolStep
+    const declarations = original.declarations as unknown[]
+    entries = declarations
+    restrict = matched => {
+      const exact = new Set<unknown>(matched.values())
+      if (declarations.length === exact.size) return input
+      if (typeof original.declares !== 'function') throw new Error('Nexus requires DSH tool-step identity checks')
+      const declares = original.declares as (entry: unknown) => boolean
+      return { ...input, toolStep: { agent, declarations: declarations.filter(entry => exact.has(entry)), declares(entry: unknown) {
+        return exact.has(entry) && declares.call(original, entry)
+      } } }
+    }
+  } else if (input.toolStep === undefined && record(input.toolSet) && typeof input.toolSet.view === 'function') {
+    const original = input.toolSet
+    const view = original.view as (scope: unknown) => ReadonlyMap<string, unknown>
+    entries = view.call(original, agent).values()
+    restrict = matched => ({ ...input, toolSet: { ...original, view(scope: unknown) {
+      if (scope !== agent) return new Map()
+      const current = view.call(original, agent)
+      return new Map([...matched].filter(([name, definition]) => current.get(name) === definition))
+    } } })
+  } else {
+    throw new Error('Nexus requires a prepared DSH step with captured tool declarations')
+  }
+  const captured = new Map<string, Entry>()
+  for (const entry of entries) {
     if (record(entry) && typeof entry.name === 'string' && allowed.includes(entry.name)) captured.set(entry.name, entry)
   }
+  const matched = new Map<string, Entry>()
   const tools = input.assembly.tools.filter((schema: unknown) => {
     if (!record(schema) || typeof schema.name !== 'string') return false
     const entry = captured.get(schema.name)
     if (!entry || schema.description !== entry.description || (schema.deferLoading === true) !== (entry.deferLoading === true)
       || !isDeepStrictEqual(schema.parameters, entry.parameters)) return false
     captured.delete(schema.name)
+    matched.set(schema.name, entry)
     return true
   })
-  if (tools.length === input.assembly.tools.length) return input
-  return { ...input, assembly: { ...input.assembly, tools } }
+  const admittedInput = restrict(matched)
+  if (tools.length === input.assembly.tools.length) return admittedInput
+  return { ...admittedInput, assembly: { ...input.assembly, tools } }
 }
 
 // rc.5 exposes no tool list to the presentation waterfall. Intercept only the

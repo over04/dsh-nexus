@@ -8,7 +8,7 @@ import { apply, name } from '../lib/index.js'
 import { apply as register } from '../lib/dispatch.js'
 import { SessionSettings } from '../src/client/store.ts'
 import { parse } from 'yaml'
-import { allowedCoordinatorTools, coordinatorTools, coreCoordinatorTools, deniedWorkerTools } from '../src/policy.ts'
+import { allowedCoordinatorTools, coreCoordinatorTools, deniedWorkerTools } from '../src/policy.ts'
 import {
   availablePresets, initialChoice, parseGlobalDefaults,
   resolveRoute, serializeGlobalDefaults, validWorkerName,
@@ -20,13 +20,12 @@ const b = { provider: 'two', model: 'shared' }
 const catalog = [{ id: 'nexus' }, { id: 'broken', broken: {} }, { id: 'review' }, { id: 'standard' }]
 const presets = availablePresets(catalog)
 
-test('Nexus 预设的原生工具根只允许协调工具与条件选模，不改变宿主默认工具根', () => {
+test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具根', () => {
   const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
-  const isNative = row => row.name === '@deepseek-ai/dsh-tool-registry-native'
-  assert.equal(insert.some(isNative), false)
-  const roots = insert.find(row => row.id === 'preset-nexus').config.plugins.filter(isNative)
-  assert.equal(roots.length, 1)
-  assert.deepEqual(roots[0].config.allow, coordinatorTools)
+  const provider = row => /tool-(?:executor|registry)-native$|^dsh-nexus\/tools$/.test(row.name)
+  assert.equal(insert.some(provider), false)
+  const roots = insert.find(row => row.id === 'preset-nexus').config.plugins.filter(provider)
+  assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
 })
 
 test('主代理仅开放五个协调工具和条件选模，子代理校准真实 DSH 禁用工具名', () => {
@@ -110,11 +109,11 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   assert.equal(balance.text({ session: { id: 'other' } }), '')
   assert.match(tools.get('subagent').output.render({}, { remaining: 0 })[0].text, /remaining: 0/)
   assert.equal(guard({ ...run, name: 'subagent' }), undefined)
-  assert.equal(typeof guard({ ...run, name: 'list_subagent_models' }), 'string')
+  assert.equal(guard({ ...run, name: 'list_subagent_models' }).info.code, 'UNKNOWN_TOOL')
   allowed = [...coreCoordinatorTools, 'list_subagent_models']
   assert.equal(guard({ ...run, name: 'list_subagent_models' }), undefined)
   for (const name of ['bash', 'task_create', 'cua_run_code', 'mcp__fixture__search']) {
-    assert.equal(typeof guard({ ...run, name }), 'string')
+    assert.equal(guard({ ...run, name }).info.code, 'UNKNOWN_TOOL')
   }
   sendMessageDenial = 'shared write lock held'
   assert.equal(guard({ ...run, name: 'send_message', arguments: { agent: 'w1' } }), 'shared write lock held')

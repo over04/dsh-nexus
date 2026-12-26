@@ -14,8 +14,12 @@ const schema = name => ({ name, description: 'offline fixture', parameters: { ty
 
 export async function verifyToolScope({ ctx, adapter, load, createSession, createUserMessage, route, route2, version }) {
   const { createScope } = await load('dsh-scope')
-  const { PtcToolRegistry } = await load('dsh-tool-registry-ptc')
+  const legacy = typeof ctx.tools.setExecutor === 'function'
+  const { PtcToolRegistry } = legacy ? {} : await load('dsh-tool-registry-ptc')
   const { NativeToolRegistry } = await load('dsh-tools/pipeline')
+  const read = agent => legacy ? ctx.tools.definitions(agent) : ctx.tools.getAll(agent)
+  const policyCalls = []
+  ctx.on('tools/pre-execute', (exec, next) => { policyCalls.push(exec.name); return next() })
   const executed = []
   const definition = name => ({
     ...schema(name), host: 'independent',
@@ -26,6 +30,10 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
   // Match the CUA plugin: a named PTC entry included from a scope for the same Agent.
   const include = agent => {
     const scope = createScope(agent.ctx, agent)
+    if (legacy) {
+      for (const name of [cua, direct]) scope.ctx.tools.register(definition(name))
+      return scope.ctx.tools
+    }
     const programs = new PtcToolRegistry(scope.ctx, { name: cua })
     scope.ctx.tools.include(programs)
     scope.ctx.tools.register(definition(direct))
@@ -50,9 +58,9 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     return names(request.tools)
   }
   const assertScope = async (agent, expected) => {
-    assert.deepEqual(names(ctx.tools.getAll(agent)), expected)
+    if (!legacy) assert.deepEqual(names(read(agent)), expected)
     for (const name of expected) assert(ctx.tools.get(name, agent))
-    for (const name of [cua, direct, late]) assert.equal(ctx.tools.get(name, agent), undefined)
+    if (!legacy) for (const name of [cua, direct, late]) assert.equal(ctx.tools.get(name, agent), undefined)
     assert.deepEqual(await send(agent), expected)
     const request = requests.at(-1)
     assert(request.messages.some(m => m.role === 'system' && m.content.some(b => b.text?.includes('You are Nexus'))))
@@ -96,10 +104,14 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
       assert.equal(result.isError, true, name)
       assert.equal(result.error.info?.code, 'UNKNOWN_TOOL', name)
     }
+    for (const denied of [cua, direct, late, 'late_direct', 'list_subagent_models']) {
+      assert(!policyCalls.includes(denied), `denied name must not reach approval policy: ${denied}`)
+    }
     assert.deepEqual(executed, [])
     await store.load({ models: [route, route2] })
     await assertScope(agent, multi)
     assert.deepEqual(JSON.parse((await execute(agent, 'list_subagent_models')).value), [route, route2])
+    assert(policyCalls.includes('list_subagent_models'))
     await store.load({ models: [route] })
     await assertScope(agent, base)
     assert.equal((await execute(agent, 'list_subagent_models')).isError, true)
@@ -135,11 +147,12 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     const nativeStep = other.step
     const included = include(other)
     included.register(definition(late))
-    const normal = names(ctx.tools.getAll(other))
+    const normal = names(read(other))
     for (const name of [cua, direct, late, 'late_global', 'read', 'write']) assert(normal.includes(name), name)
     await ctx.agentPresets.select(other, 'nexus')
     assert.notEqual(other.step, nativeStep)
-    assert.deepEqual(names(ctx.tools.getAll(other)), base)
+    if (!legacy) assert.deepEqual(names(read(other)), base)
+    assert.equal((await execute(other, direct)).error.info?.code, 'UNKNOWN_TOOL')
     await ctx.agentPresets.select(other, 'standard')
     assert.equal(other.step, nativeStep)
     assert.deepEqual(await send(other), [...normal, independent].sort())

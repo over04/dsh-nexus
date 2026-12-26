@@ -44,7 +44,7 @@ try {
   assert.doesNotMatch(body, /model\.preference|agentPreset\.pending|nexus-model-id|保存未确认|nexus-model-feature|label-dimmed/)
   assert(body.includes('reportFailure') && body.includes('useDocumentPortal') && body.includes('nexus-model-toast'))
   assert(body.includes('nexus-map') && body.includes('nexus-branch') && body.includes('--dsw-alias-label-primary'))
-  assert(body.includes('remote.models.catalog()') && body.includes('view=profiles'))
+  assert(body.includes('remote.models.catalog()') && body.includes('remote.session.modelCatalog()') && body.includes('view=profiles'))
   assert(body.includes('libraryRevision') && body.includes('profileId') && body.includes('nexus-config-form'))
   assert(body.includes('searchbox') && body.includes('nexus-options') && body.includes('aria-multiselectable'))
   assert(body.includes('nexus-dialog') && body.includes('showModal()') && body.includes('aria-modal'))
