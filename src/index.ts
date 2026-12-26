@@ -12,6 +12,8 @@ import type { Agent, Activation, Dispatch, Host, ToolRun } from './host'
 import { allowedCoordinatorTools, deniedWorkerTools } from './policy'
 import { bindRequestTools } from './request-tools'
 import { bindContextWindow, contextWindows } from './runtime-context'
+import { bindPeerMessages, bindWorkerPrompt } from './communication'
+import type { WorkerMandate } from './communication'
 import { startWorker } from './activation'
 import { cleanupEmptyWorkerWorktree, createWorkerWorktree, removeWorkerWorktree } from './worktree'
 import type { WorktreeInfo } from './worktree'
@@ -57,14 +59,6 @@ const choice = z.strictObject({
 const maxStoredWorkers = 32
 const maxStoredModes = 256
 
-interface WorkerMandate {
-  parentId: string
-  mode: WorkerMode
-  isolation: WorkerIsolation
-  cwd?: string
-  branch?: string
-}
-
 interface CoordinatorBinding {
   desiredKey: string
   allow: string[]
@@ -73,11 +67,12 @@ interface CoordinatorBinding {
 }
 
 interface WorkerBinding {
+  rootId: string
   mode: WorkerMode
   deny: string[]
   disposeMask?: () => void
-  disposeGuard?: () => void
-  disposeContext?: () => void
+  disposeGuard(): void
+  disposeContext(): void
 }
 
 function hasTool(tools: Host['tools'], toolName: string, agent: Agent): boolean {
@@ -405,14 +400,16 @@ export async function apply(ctx: Host) {
 
   // Worker bindings: SuperAgent-style boundary mask, readonly sandbox+mandate, defense-in-depth guard, context.
   const workers = new Map<Agent, WorkerBinding>()
+  const messages = bindPeerMessages(ctx, workers, liveWorkers)
   function detachWorker(agent: Agent) {
     const binding = workers.get(agent)
     if (!binding) return
     syncingMasks = true
     try {
+      messages.close(agent)
       binding.disposeMask?.()
-      binding.disposeGuard?.()
-      binding.disposeContext?.()
+      binding.disposeGuard()
+      binding.disposeContext()
       workers.delete(agent)
     } finally {
       syncingMasks = false
@@ -538,23 +535,24 @@ export async function apply(ctx: Host) {
       const modeChanged = existing !== undefined && existing.mode !== mandate.mode
       existing?.disposeMask?.()
       if (modeChanged) {
-        existing.disposeGuard?.()
-        existing.disposeContext?.()
+        existing.disposeGuard()
+        existing.disposeContext()
       }
       const { deny, disposeMask } = applyDenyMask(agent, denyList)
-      const disposeGuard = (!modeChanged && existing?.disposeGuard) || agent.ctx.tools.guard?.((run) => {
+      const disposeGuard = (!modeChanged && existing?.disposeGuard) || agent.ctx.tools.guard((run) => {
+        if (run.name === 'send_message') return messages.check(agent, mandate.parentId, run)
         // Only the coordinator can reserve a slot under a finite session budget.
         if ((run.name === 'subagent' || run.name === 'subagent_fork') && saved.get(mandate.parentId)?.dispatchLimit !== undefined) {
-          return 'This session has a dispatch limit. Ask the coordinator to delegate instead.'
+          return 'Worker delegation is disabled under a session dispatch limit.'
         }
         if (denySet.has(run.name)) {
           return mandate.mode === 'readonly'
-            ? `Tool "${run.name}" is disabled in readonly worker mode. Report required edits or blockers to lead.`
-            : `Tool "${run.name}" is reserved for Nexus or disabled for workers. Report questions or blockers to lead.`
+            ? `Tool "${run.name}" is disabled in readonly worker mode.`
+            : `Tool "${run.name}" is disabled for workers.`
         }
         if (mandate.mode === 'readonly' && run.name === 'run_code') {
           if (isRunCodeEscalation(run.arguments)) {
-            return 'Sandbox escalation for run_code is forbidden in readonly worker mode. Report required edits to lead.'
+            return 'Sandbox escalation is forbidden in readonly worker mode.'
           }
           const sandboxPolicy = ctx.get('sandboxPolicy')
           const resolvedMode = sandboxPolicy?.resolve?.({ session: agent.session })?.mode
@@ -564,21 +562,8 @@ export async function apply(ctx: Host) {
         }
         return undefined
       })
-      const disposeContext = (!modeChanged && existing?.disposeContext) || agent.ctx.systemPrompt?.context?.({
-        name: 'nexus:worker-mandate',
-        order: 122,
-        required: true,
-        interpolate: false,
-        text: () => {
-          const lines = ['Do not prompt the user or change host/plugin settings.']
-          if (mandate.mode === 'readonly') lines.push('Read-only assignment.')
-          if (mandate.isolation === 'worktree') {
-            lines.push(`Worktree: ${mandate.cwd ?? ''}${mandate.branch ? ` (${mandate.branch})` : ''}`)
-          }
-          return lines.join('\n')
-        },
-      })
-      workers.set(agent, { mode: mandate.mode, deny, disposeMask, disposeGuard, disposeContext })
+      const disposeContext = (!modeChanged && existing?.disposeContext) || bindWorkerPrompt(agent, ctx.subagents, mandate)
+      workers.set(agent, { rootId: mandate.parentId, mode: mandate.mode, deny, disposeMask, disposeGuard, disposeContext })
     } finally {
       syncingMasks = false
     }

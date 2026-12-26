@@ -15,7 +15,7 @@ const fields = {
   },
   prompt: {
     type: 'string',
-    description: 'Self-contained task instructions.',
+    description: 'Goal, constraints, known findings and acceptance criteria.',
   },
   name: {
     type: 'string',

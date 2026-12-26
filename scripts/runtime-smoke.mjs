@@ -10,6 +10,7 @@ import { SessionSettings } from '../src/client/store.ts'
 import { effortOptions, modelGroups, targetFor } from '../src/client/models.ts'
 
 const sessionsOnly = process.argv.includes('--sessions')
+const communicationOnly = process.argv.includes('--communication')
 const capacityOnly = process.argv.includes('--capacity')
 assert(process.env.DSH_CLI, 'Run with dsh-plugin-tools compat exec --offline')
 const host = createRequire(process.env.DSH_CLI)
@@ -53,6 +54,7 @@ function entries() {
     'working-directory', 'session-projection', 'storage', 'storage-json', 'storage-domain',
     'subprocess', 'sandbox', 'sandbox-policy', 'ptc-runtime',
     ...(sessionsOnly ? ['working-directory-context', 'harness-dev-context'] : []),
+    ...(communicationOnly ? ['session-query-sqlite'] : []),
     'commands', 'token-meter', 'subagent', 'subagent-spawn-in-process', 'web', 'tools',
     'tool-registry-native', 'tool-executor-native', 'system-prompt', 'agent-loop',
     'agent-preset-registry', 'subagent-model-selection-settings', 'preset-standard', `preset-${target}`,
@@ -69,7 +71,8 @@ function entries() {
   if (capacityOnly) rows.find(row => row.id === 'subagent').config = { maxActiveSubagents: 1 }
   rows.find(row => row.id === 'subagent-model-selection-settings').config = { enabled: false, allowedModels: [] }
   const standard = rows.find(row => row.id === 'preset-standard').config
-  standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent'].includes(row.id))
+  standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
+    ...(communicationOnly ? ['progress-updates', 'tool-subagent-control'] : [])].includes(row.id))
   if (sessionsOnly) standard.plugins.push({ id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' })
   if (hasPtc) {
     const ptc = rows.find(row => row.id === 'preset-ptc').config
@@ -318,7 +321,7 @@ async function verify(ctx, agent, adapter) {
   assert.equal(assembled.sections.length, 1)
   assert.equal(assembled.sections[0].name, 'deployment:persona-prefix')
   const prompt = assembled.sections[0].text
-  assert(prompt.includes('Delegate other work to subagents'))
+  assert.match(prompt, /delegate read-only investigation first, then assign work from findings/i)
   assert.doesNotMatch(prompt, /readonly|write|worktree|wait|silent|poll|notification|end your turn|list_agents|get_subagent_result/i)
   assert(assembled.contexts.filter(c => c.name.startsWith('nexus:')).every(c => c.name === 'nexus:dispatch-limit' || c.name === 'nexus:dispatch-balance'))
   assert.equal((await ctx.nexusDispatch.result(agent, 'reader')).text, 'worker OK')
@@ -452,6 +455,10 @@ async function verifyCapacity(ctx, adapter) {
 
 async function main() {
   if (capacityOnly) return withHost(verifyCapacity)
+  if (communicationOnly) {
+    const { verifyCommunication } = await import('./session-smoke.mjs')
+    return withHost((ctx, adapter) => verifyCommunication({ ctx, adapter, createSession, createUserMessage, route, version }))
+  }
   if (process.argv.includes('--model-http')) {
     const { verifyModelHttp } = await import('./model-http-smoke.mjs')
     return verifyModelHttp({ withHost, createSession, load, route, version, catalogOf, assertNoModelGrants })

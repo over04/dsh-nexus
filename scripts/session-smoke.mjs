@@ -79,6 +79,91 @@ async function configureWorker(ctx, agent, route) {
   assert.equal(response.status, 200, await response.text())
 }
 
+// Native tools, delivery, persistence and cold continuation; only model replies are scripted.
+export async function verifyCommunication({ ctx, adapter, createSession, createUserMessage, route, version }) {
+  const handle = await createSession(ctx, 'nexus-communication', 'nexus')
+  const { agent } = handle
+  const reviewReady = Promise.withResolvers()
+  const sent = Promise.withResolvers()
+  const done = Promise.withResolvers()
+  const starts = [], deliveries = [], workerRequests = []
+  const delegate = (name, prompt, mode) => call('subagent', { name, prompt, description: name, mode })
+  const send = (agent, message) => call('send_message', { agent, message })
+  const contains = (messages, value) => messages.some(m => m.content.some(b => b.text === value))
+  try {
+    await configureWorker(ctx, agent, route)
+    ctx.on('subagent/start', ({ id }) => starts.push(id))
+    ctx.on('tools/result', (run, result) => {
+      if (run.name === 'send_message') deliveries.push([run.arguments.agent, !result.isError])
+    })
+    let stage = 0, reviewerStep = 0, writerStep = 0
+    adapter.respond = async request => {
+      if (request.sessionId === agent.id) {
+        const received = notices(request)
+        if (stage === 0) { stage++; return delegate('probe', 'Inspect') }
+        if (stage === 1 && contains(received, 'Finding A')) { stage++; return delegate('review', 'Review A') }
+        if (stage === 2) {
+          await reviewReady.promise
+          stage++
+          return delegate('writer', 'Implement A', 'write')
+        }
+        if (stage === 3 && contains(received, 'Choose A or B?') && contains(received, 'Reviewed')) {
+          stage++
+          return send('writer', 'Choose A')
+        }
+        if (stage === 4 && contains(received, 'Done A')) { done.resolve(request); return text('Summary') }
+        return finish('stop')
+      }
+      workerRequests.push(request)
+      const { self } = ctx.subagents.namesOf(ctx.agents.get(request.sessionId))
+      if (self === 'probe') return text('Finding A')
+      if (self === 'review') {
+        if (reviewerStep++) return text('Reviewed')
+        reviewReady.resolve()
+        await sent.promise
+        return call('list_agents', {})
+      }
+      switch (++writerStep) {
+        case 1: return send('lead', 'Routine progress')
+        case 2: return send(agent.id, 'Next step')
+        case 3: return send('probe', 'Wake idle reader')
+        case 4: return send('review', 'Check field A')
+        case 5: sent.resolve(); return text('Choose A or B?')
+        default: return text('Done A')
+      }
+    }
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text('Implement the change')] }))
+    const last = await done.promise
+    await agent.whenIdle()
+    assert.deepEqual(deliveries, [['lead', false], [agent.id, false], ['probe', false], ['review', true], ['writer', true]])
+    assert.equal(starts.length, 4)
+    assert.equal(starts[2], starts[3])
+    assert.equal(ctx.nexusDispatch.budget(agent.id).used, 3)
+    assert.equal(notices(last).length, 4)
+    assert(!last.messages.some(m => m.source?.kind === 'agent-message'))
+    assert.match(JSON.stringify(last.messages), /delegate read-only investigation first/i)
+    assert(contains(workerRequests.findLast(r => r.sessionId === starts[1]).messages, 'Check field A'))
+    assert(contains(workerRequests.at(-1).messages, 'Choose A'))
+    for (const req of workerRequests) {
+      const messages = JSON.stringify(req.messages)
+      assert.doesNotMatch(messages, /When you finish, use send_message|Send the user a 1–2 sentence update/)
+      assert.match(messages, /active peers.*critical decisions/)
+    }
+    const control = await createSession(ctx, 'communication-control', 'standard')
+    try {
+      const baseline = await ctx.systemPrompt.assemble({ scope: control.agent, agent: control.agent })
+      assert(baseline.sections.some(s => s.name === 'behavior:progress-updates' && s.text))
+      assert(baseline.contexts.some(s => s.name === 'subagent:identity' && s.text.includes('send_message')))
+    } finally { await control.dispose() }
+    console.log(`DSH ${version}: 0 progress relays, live peer reached, idle peer rejected, decision resumed the same writer, other presets unchanged.`)
+  } finally {
+    reviewReady.resolve()
+    sent.resolve()
+    await ctx.subagents.drainDescendants([agent])
+    await handle.dispose()
+  }
+}
+
 async function runWorker(ctx, agent, s, active) {
   const { next, clock, seen, send, children } = s
   const id = agent.id

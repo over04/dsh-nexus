@@ -24,8 +24,12 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
   const provider = row => /tool-(?:executor|registry)-native$|^dsh-nexus\/tools$/.test(row.name)
   assert.equal(insert.some(provider), false)
-  const roots = insert.find(row => row.id === 'preset-nexus').config.plugins.filter(provider)
+  const { plugins } = insert.find(row => row.id === 'preset-nexus').config
+  const roots = plugins.filter(provider)
   assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
+  const { prefix } = plugins.find(row => row.id === 'persona').config
+  assert.match(prefix, /delegate read-only investigation first, then assign work from findings/i)
+  assert.match(prefix, /ask the user only/i)
 })
 
 test('主代理仅开放五个协调工具和条件选模，子代理校准真实 DSH 禁用工具名', () => {
@@ -109,6 +113,7 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
     assert.doesNotMatch(tools.get(name).description, /poll|waking|receipt|automatically/i)
   }
   const fields = tools.get('subagent').parameters.properties
+  assert.match(fields.prompt.description, /constraints, known findings and acceptance criteria/)
   assert.deepEqual(fields.mode, { type: 'string', enum: ['readonly', 'write'] })
   assert.deepEqual(fields.isolation, { type: 'string', enum: ['shared', 'worktree'] })
   assert.match(limit.text({ session: { id: 'other' } }), /unlimited/)
@@ -255,6 +260,11 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
   const childGuards = []
   const childSandboxEvents = []
   const workerContexts = []
+  const workerSections = []
+  const workerPrompt = {
+    context: entry => { workerContexts.push(entry); return () => {} },
+    section: entry => { workerSections.push(entry); return () => {} },
+  }
 
   const repo = mkdtempSync(join(tmpdir(), 'nexus-git-test-'))
   const subdir = join(repo, 'packages', 'app')
@@ -334,6 +344,7 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
       agentPresets: { list: async () => catalog, composedPreset: c => c === agent.ctx ? 'nexus' : 'review' },
       subagents: {
         rootOf: x => x === agent ? agent : agent,
+        namesOf: x => ({ self: launches.find(p => p.childId === x.id)?.name, parent: 'lead' }),
         resolveMaxDepth: () => 2,
         startActivation: async payload => {
           launches.push(payload)
@@ -350,13 +361,14 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
           }
           const child = {
             id: payload.childId,
+            status: 'running',
             session,
             ctx: {
               tools: {
                 restrict: filter => { childRestrictCalls.push({ id: payload.childId, filter }); return () => {} },
                 guard: fn => { childGuards.push({ id: payload.childId, fn }); return () => {} },
               },
-              systemPrompt: { context: entry => { workerContexts.push(entry); return () => {} } },
+              systemPrompt: workerPrompt,
             },
           }
           agentsMap.set(payload.childId, child)
@@ -417,15 +429,32 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
     const roId = launches[3].childId
     assert.equal(ro.mode, 'readonly')
     assert.equal(launches[3].delivery, 'parent')
-    assert(workerContexts.every(entry => entry.name === 'nexus:worker-mandate'))
+    assert.equal(workerSections.length, launches.length)
+    assert(workerSections.every(entry => entry.name === 'behavior:progress-updates' && entry.text === ''))
+    assert.deepEqual(workerContexts.slice(-2).map(entry => entry.name), ['subagent:identity', 'nexus:worker-mandate'])
+    assert.match(workerContexts.at(-2).text(), /"reader".*"lead"/)
+    assert.match(workerContexts.at(-1).text(), /active peers.*critical decisions/)
+    assert(workerContexts.some(entry => entry.text().includes(w2.cwd)))
     for (const entry of workerContexts) {
       assert.doesNotMatch(entry.text(), /silently|waiting|send_message|automatically/i)
     }
     assert.match(workerContexts.at(-1).text(), /Read-only assignment/)
     assert(childSandboxEvents.some(e => e.id === roId && e.mode === 'read-only'))
     const roGuard = childGuards.find(g => g.id === roId).fn
-    assert.equal(typeof roGuard({ name: 'run_code', signal, arguments: { sandbox_permissions: 'workspace-write' } }), 'string')
+    const writeGuard = childGuards.find(g => g.id === w1Id).fn
+    for (const denial of [roGuard({ name: 'edit', signal }), writeGuard({ name: 'ask_user_question', signal }),
+      roGuard({ name: 'run_code', signal, arguments: { sandbox_permissions: 'workspace-write' } })]) {
+      assert.equal(typeof denial, 'string')
+      assert.doesNotMatch(denial, /lead|coordinator|report/i)
+    }
     assert.equal(roGuard({ name: 'run_code', signal, arguments: { code: '1+1' } }), undefined)
+    const message = agent => ({ name: 'send_message', signal, arguments: { agent, message: 'Progress' } })
+    for (const guard of [roGuard, writeGuard]) {
+      for (const target of ['lead', agent.id]) assert.match(guard(message(target)), /final reply/)
+      assert.match(guard(message('writer-u')), /active peer/)
+    }
+    assert.equal(roGuard(message('writer-a')), undefined)
+    assert.equal(writeGuard(message(roId)), undefined)
 
     // [H4] depth >= 2 孙代理必须继承 workerDeniedTools（不逃逸 ask_user_question）
     const grandChild = {
@@ -436,10 +465,13 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
           restrict: filter => { childRestrictCalls.push({ id: 'grandchild-1', filter }); return () => {} },
           guard: fn => { childGuards.push({ id: 'grandchild-1', fn }); return () => {} },
         },
-        systemPrompt: { context: () => () => {} },
+        systemPrompt: workerPrompt,
       },
     }
     emit('agent/created', { agent: grandChild })
+    const grandchildGuard = childGuards.find(g => g.id === grandChild.id).fn
+    assert.match(grandchildGuard(message(agent.id)), /final reply/)
+    assert.equal(grandchildGuard(message('reader')), undefined)
     const gcRestrict = childRestrictCalls.find(c => c.id === 'grandchild-1')
     assert(gcRestrict && gcRestrict.filter.deny.includes('ask_user_question'))
 
@@ -448,8 +480,8 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
       id: 'evicted-ro',
       session: { header: { parentSession: 's-old' }, append: () => {} },
       ctx: {
-        tools: { restrict: filter => { childRestrictCalls.push({ id: 'evicted-ro', filter }); return () => {} } },
-        systemPrompt: { context: () => () => {} },
+        tools: { restrict: filter => { childRestrictCalls.push({ id: 'evicted-ro', filter }); return () => {} }, guard: () => () => {} },
+        systemPrompt: workerPrompt,
       },
     }
     emit('agent/created', { agent: evictedRo })
@@ -459,8 +491,8 @@ test('宿主修复全量回归：重启 stale 恢复、单轮并行双写原子�
       id: 'evicted-unknown',
       session: { header: { parentSession: 's-old' }, append: () => {} },
       ctx: {
-        tools: { restrict: filter => { childRestrictCalls.push({ id: 'evicted-unknown', filter }); return () => {} } },
-        systemPrompt: { context: () => () => {} },
+        tools: { restrict: filter => { childRestrictCalls.push({ id: 'evicted-unknown', filter }); return () => {} }, guard: () => () => {} },
+        systemPrompt: workerPrompt,
       },
     }
     emit('agent/created', { agent: unknownOld })

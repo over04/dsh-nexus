@@ -5,6 +5,7 @@ import type { Admission, contextWindows } from './runtime-context'
 // Structural subset shared by the supported DSH distributions. No second copy of Cordis.
 export interface Agent {
   readonly id: string
+  readonly status: 'running' | 'idle'
   readonly runtimeContext?: unknown
   readonly options?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string }
   readonly model?: { current?(): { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | undefined }
@@ -16,9 +17,10 @@ export interface Agent {
   readonly ctx: {
     tools: {
       restrict(filter: { allow?: string[]; deny?: string[] }): () => void
-      guard?(check: (run: ToolRun & { name: string }) => string | undefined): () => void
+      guard(check: (run: ToolRun & { name: string }) => string | undefined): () => void
     }
-    systemPrompt?: {
+    systemPrompt: {
+      section(entry: { name: string; order: number; text: string }): () => void
       context(entry: {
         name: string; order: number; text: string | (() => string)
         interpolate?: boolean; required?: boolean
@@ -94,6 +96,7 @@ export interface Host {
   }
   subagents: {
     rootOf(agent: Agent): Agent
+    namesOf(agent: Agent): { self: string; parent?: string }
     resolveMaxDepth(): number | undefined
     startActivation(options: {
       provider: 'spawn'; parent: Agent; agentPreset: string; signal: AbortSignal; label: string; name?: string
@@ -128,8 +131,10 @@ export interface Host {
   provide(key: 'nexusDispatch', service: Dispatch): () => void
   effect(setup: () => () => void | Promise<void>): void
   on(key: 'agent/created' | 'agent/disposed', fn: (event: { agent: Agent }) => void): void
+  on(key: 'agent/status', fn: (event: { agent: Agent; status: 'running' | 'idle' }) => void): void
   on(key: 'agent-preset/selected', fn: (id: string, preset: string) => void): void
   on(key: 'tools/change', fn: () => void): void
+  on(key: 'tools/execute', fn: (run: ToolRun, next: () => Promise<unknown>) => Promise<unknown>): void
   on(key: 'subagent/start', fn: (info: SubagentRunEvent) => void): void
   on(key: 'subagent/end', fn: (info: SubagentEndEvent) => void): void
   on(key: 'agent/pre-step', fn: (event: { agent: Agent }, next: () => Promise<unknown>) => Promise<unknown>): void

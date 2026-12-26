@@ -6,4 +6,5 @@
 - **模型选择**：[预设库](../src/profiles.ts)保存运行模式、模型顺序、思考强度、使用场景和派发上限。首个模型为默认项。会话单独保存配置和累计用量，首轮开始后锁定运行模式。
 - **设置**：[顶栏](../src/client/index.ts)绑定当前会话，插件页只编辑预设库。[画布](../src/client/canvas.ts)展示模型和用量，[客户端](../src/client/store.ts)写入后独立回读，冲突时刷新，不重放请求。
 - **会话恢复**：[快照](../src/runtime-context.ts)在首次请求、成功压缩和派发上限变化后更新。[结果查询](../src/dispatch.ts)读取当前会话记录，不唤醒子代理。
+- **代理通信**：[消息策略](../src/communication.ts)只允许子代理联系同一棵树中的活跃同伴。探查结论、关键决策和结果通过宿主完成通知交接，主代理可续派原子代理。宿主测试的 `--communication` 验证消息路由、提示词隔离和续派。
 - **专项回归**：[宿主测试](../scripts/runtime-smoke.mjs)的 `--capacity`、`--tool-scope`、`--sessions` 和 `--model-http` 分别验证并发、工具范围、会话恢复和模型设置。[界面测试](../scripts/browser-smoke.mjs)的 `--limit` 验证桌面和窄屏的上限输入、保存与清空。
