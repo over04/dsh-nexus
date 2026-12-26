@@ -14,7 +14,7 @@
 
 [客户端入口](../src/client/index.ts)在顶栏新会话选项中并列提供子代理预设与模型/推理强度选择，在已启动会话的顶栏展示锁定预设徽章与模型选择器，并同步保留主会话模型菜单入口。[菜单组件](../src/client/menu.ts)沿用 DSH 内置预设菜单的名称、说明、字号、行距、勾号和浮层样式，直接使用宿主的本地化文案、图标和主题变量。禁止另设一套视觉样式，或使用操作系统的选择器、提示和弹窗，包括用透明系统控件覆盖页面按钮。
 
-[模型动作](../src/client/models.ts)只读主会话的 `modelDirectories`，顶部通过 `useDocumentPortal` 打开[共享列表](../src/client/model-picker.ts)，底部使用原生 `openPane` 和 `reportFailure`。不依赖宿主源码扩展或补丁。选模按提供方和模型 ID 组合判断；同名项由原生分组区分，不显示冗余 ID 或能力图标。仅展示单一模型实际支持的推理等级。
+[模型动作](../src/client/models.ts)只读主会话的 `modelDirectories`，顶部通过 `useDocumentPortal` 打开[共享列表](../src/client/model-picker.ts)，底部使用原生 `openPane` 和 `reportFailure`。模型行仅进入设置，启用顺序与按提供方、模型 ID 保存的思考强度和使用场景分开管理。同名项由原生分组区分，不显示冗余 ID 或能力图标。仅展示当前模型实际支持的档位。
 
 [会话设置](../src/client/store.ts)合并读取，使用文档相对地址，提交后单独 GET 复核版本、路由顺序、预设、推理等级和跟随状态。冲突或异常后同步最新状态，不重放 POST。宿主按会话串行处理，写入新会话默认值时跨会话排序，更新失败时尝试恢复原会话记录。[模型选择说明](../docs/native-model-selection.md)记录入口、校验和恢复规则。
 
@@ -32,4 +32,4 @@
 
 `node --test tests/runtime-context.test.mjs` 覆盖准入、重放、未提交提案、压缩闭合和实例还原。在 Desktop 环境下，`DSH_CLI="$DSH_INSTALL_DIR/lib/bin.js" ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" scripts/runtime-smoke.mjs --sessions` 运行[会话专项验收](../scripts/session-smoke.mjs)：在临时目录使用本机 DSH、离线模型和固定的本地 GUI 地址，核对模型实际接收的消息和 JSONL 会话事件，验证原生完成唤醒、异常停止、手动及局部压缩、失败取消、重试、重建宿主后查询和标准预设对照。
 
-界面验收使用独立的 DSH 会话，在桌面和移动端检查主题、顶栏与模型菜单展开及边缘定位、勾选与取消、推理强度切换、键盘和触摸操作、首次消息后锁定徽章展示以及新会话默认值。资源分发和定位计算不能替代实际点选。
+界面验收使用独立的 DSH 会话，在桌面和移动端检查主题、顶栏与模型菜单展开及边缘定位、进入设置与返回、启用开关、按模型切换思考强度、场景保存与清空、键盘和触摸操作、首次消息后锁定徽章展示以及新会话默认值。资源分发和定位计算不能替代实际点选。

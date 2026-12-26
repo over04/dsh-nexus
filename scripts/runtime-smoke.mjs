@@ -232,7 +232,7 @@ async function verify(ctx, agent, adapter) {
 
   // Drop back to 1 model: list_subagent_models hides again.
   await choose({ kind: 'toggle', route: route2 })
-  await choose({ kind: 'effort', effort: 'deep' })
+  await choose({ kind: 'effort', route, effort: 'deep' })
   assert.equal(store.snapshot().data.reasoningEffort, 'deep')
   assert.equal(ctx.tools.get('list_subagent_models', agent), undefined)
   const saved = store.snapshot().data

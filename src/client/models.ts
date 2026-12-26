@@ -1,5 +1,5 @@
 import type { Route, Snapshot } from '../shared.ts'
-import { contains, sameRoute } from '../shared.ts'
+import { contains, maxScenarioLength, sameRoute, settingFor } from '../shared.ts'
 import type { Label } from './locale.ts'
 import type { Change, SessionSettings, SettingsError } from './store.ts'
 
@@ -27,7 +27,8 @@ export interface DirectoryState {
 // Deliberately read-only: directory.select() would change the main conversation.
 export interface Directory { store: Source<DirectoryState>; load(): Promise<unknown> }
 export type Translate = (key: Label) => string
-export type Edit = { kind: 'toggle'; route: Route } | { kind: 'effort'; effort?: string } | { kind: 'parent' | 'default' }
+export type Edit = { kind: 'toggle'; route: Route } | { kind: 'parent' | 'default' }
+  | { kind: 'effort'; route: Route; effort?: string } | { kind: 'scenario'; route: Route; scenario: string }
 export interface PreferenceTarget {
   locked: boolean; models: readonly Route[]
   resets: { id: 'default' | 'parent'; label: string; selected: boolean }[]
@@ -42,14 +43,15 @@ function ready(state: DirectoryState) {
   return state.status === 'ready' || state.status === 'selecting'
 }
 
-export function effortOptions(data: Snapshot, state: DirectoryState, t: Translate) {
-  if (!ready(state) || data.models.length !== 1) return []
-  const route = data.models[0]
+export function effortOptions(data: Snapshot, state: DirectoryState, t: Translate, route = data.models.length === 1 ? data.models[0] : undefined) {
+  if (!ready(state) || !route) return []
   const reasoning = modelOf(state, route)?.reasoning
   if (!reasoning?.efforts.length) return []
   const hideOff = route.provider === 'deepseek-account' || route.provider === 'deepseek-official'
   const offered = reasoning.efforts.filter(e => !hideOff || e.id !== 'off' || e.id === reasoning.defaultEffort)
-  const active = offered.find(e => e.id === data.reasoningEffort)?.id ?? reasoning.defaultEffort
+  const saved = data.models.length === 1 && sameRoute(data.models[0], route)
+    ? data.reasoningEffort : settingFor(data, route)?.reasoningEffort
+  const active = offered.find(e => e.id === saved)?.id ?? reasoning.defaultEffort
   const rows: { id?: string; name: string; selected: boolean }[] = offered.map(e => ({ ...e, selected: e.id === active }))
   if (reasoning.defaultEffort === undefined) rows.unshift({ name: t('effortDefault'), selected: active === undefined })
   return rows
@@ -107,7 +109,6 @@ export function modelGroups(state: DirectoryState, search: string, resolveText: 
 
 export function targetFor(store: SessionSettings, data: Snapshot, state: DirectoryState, t: Translate, locked: boolean): PreferenceTarget {
   const { models, followParent, defaultModel } = data
-  const options = effortOptions(data, state, t)
   const resets: PreferenceTarget['resets'] = []
   if (defaultModel) resets.push({ id: 'default', label: t('nativeDefault'), selected: !models.length && !followParent })
   resets.push({ id: 'parent', label: t('follow'), selected: !models.length && (!defaultModel || !!followParent) })
@@ -122,11 +123,23 @@ export function targetFor(store: SessionSettings, data: Snapshot, state: Directo
       if (edit.kind === 'toggle') {
         const route = { provider: edit.route.provider, model: edit.route.model }
         const checked = contains(models, route)
-        if (!checked && !modelOf(state, route)) return t('removed')
+        const model = modelOf(state, route)
+        if (!checked && !model) return t('removed')
         change = { models: checked ? models.filter(r => !sameRoute(r, route)) : [...models, route] }
+        // A disabled model can lose an effort (or all reasoning controls) before it is enabled again.
+        const saved = settingFor(data, route)?.reasoningEffort
+        if (!checked && ready(state) && saved && !model?.reasoning?.efforts.some(row => row.id === saved)) {
+          change.setting = { ...route, reasoningEffort: '' }
+        }
       } else if (edit.kind === 'effort') {
-        if (!options.some(row => row.id === edit.effort)) return t('removed')
-        change = { reasoningEffort: edit.effort ?? '' }
+        const { provider, model } = edit.route
+        if (!effortOptions(data, state, t, edit.route).some(row => row.id === edit.effort)) return t('unsupported')
+        change = { setting: { provider, model, reasoningEffort: edit.effort ?? '' } }
+      } else if (edit.kind === 'scenario') {
+        const { provider, model } = edit.route
+        if (!modelOf(state, edit.route)) return t('removed')
+        if (edit.scenario.length > maxScenarioLength) return t('invalid')
+        change = { setting: { provider, model, scenario: edit.scenario.trim() } }
       } else {
         change = { models: [], followParent: edit.kind === 'parent' }
       }

@@ -49,7 +49,7 @@ export interface Activation {
 
 export interface Dispatch {
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
-  models(agent: Agent): Promise<Route[]>
+  models(agent: Agent): Promise<(Route & { scenario?: string })[]>
   result(agent: Agent, name?: string): Promise<unknown>
   allowedTools?(agent: Agent): string[]
   checkToolCall?(run: ToolRun & { name: string }): string | undefined

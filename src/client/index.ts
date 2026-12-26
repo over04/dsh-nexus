@@ -187,7 +187,7 @@ window.__ModuleLoader__.load({
           const { data, pending, busy, error } = useSettings(store, started)
           const directory = scope.modelDirectories.directoryFor(store.id)
           const state = React.useSyncExternalStore(fn => directory.store.subscribe(fn), () => directory.store.getSnapshot())
-          const saving = !!pending && ('models' in pending || 'reasoningEffort' in pending)
+          const saving = !!pending && ('models' in pending || 'setting' in pending || 'reasoningEffort' in pending)
           const { name: caption, effort } = data ? modelLabel(data, state, t) : { name: t(error ? 'retry' : 'loading') }
           if (entry) return h('button', {
             type: 'button', className: 'nexus-model-cell', role: 'menuitem', 'data-model-menu-pane': key,

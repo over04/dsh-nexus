@@ -1,7 +1,7 @@
-import { path, sameRoute, sameSingle } from '../shared.ts'
-import type { Choice, Snapshot, Route, Preset } from '../shared.ts'
+import { isModelSetting, modelPreference, path, sameRoute, settingFor } from '../shared.ts'
+import type { ModelChange, Snapshot, Route, Preset } from '../shared.ts'
 
-export type Change = Partial<Pick<Choice, 'preset' | 'models' | 'reasoningEffort' | 'followParent'>>
+export type Change = ModelChange & { preset?: string }
 export type SettingsError = 'retry' | 'stale' | 'locked' | 'unavailable' | 'session' | 'models' | 'effort' | 'preset'
   | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed'
 type LoadState = { data?: Snapshot; busy: boolean; pending?: Change; error?: SettingsError }
@@ -31,6 +31,8 @@ function valid(value: unknown): value is Snapshot {
     && Number.isSafeInteger(value.revision) && value.revision >= 0 && typeof value.locked === 'boolean'
     && Array.isArray(value.models) && value.models.every(route)
     && value.models.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)
+    && (value.modelSettings === undefined || (Array.isArray(value.modelSettings) && value.modelSettings.every(isModelSetting)
+      && value.modelSettings.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)))
     && (!value.followParent || !value.models.length) && (!value.reasoningEffort || value.models.length === 1)
     && Array.isArray(value.presets) && value.presets.every(preset)
     && (value.defaultModel === undefined || route(value.defaultModel))
@@ -52,18 +54,23 @@ function problem(status: number, value: unknown): SettingsError {
 // A revision increase alone is not an acknowledgement: both the route order and the exact
 // provider matter, including when two providers publish identical names and model IDs.
 function confirms(before: Snapshot, change: Change, after: Snapshot, revision = before.revision + 1) {
-  const models = change.models ?? before.models
-  const parent = change.models === undefined ? before.followParent : change.followParent
-  const effort = change.reasoningEffort?.trim() ?? (sameSingle(before.models, models) ? before.reasoningEffort : undefined)
+  const expected = modelPreference(before, change)
+  const actual = modelPreference(after)
+  const { models, modelSettings = [] } = expected
   return after.revision === revision && after.preset === (change.preset ?? before.preset)
     && after.models.length === models.length && models.every((route, i) => sameRoute(route, after.models[i]))
-    && !!after.followParent === (!models.length && !!parent) && after.reasoningEffort === (effort || undefined)
+    && !!after.followParent === !!expected.followParent && after.reasoningEffort === expected.reasoningEffort
+    && modelSettings.length === (actual.modelSettings?.length ?? 0) && modelSettings.every(row => {
+      const found = settingFor(actual, row)
+      return found && found.reasoningEffort === row.reasoningEffort && found.scenario === row.scenario
+    })
 }
 
 function mergeChange(base: Change | undefined, next: Change): Change {
   if (next.models !== undefined) {
-    // A newer route selection supersedes any pending effort for the previous target.
-    return { ...(base?.preset === undefined ? {} : { preset: base.preset }), ...next }
+    // Changing the selection supersedes single-selection effort, not a named model edit.
+    const { models, reasoningEffort, followParent, ...other } = base ?? {}
+    return { ...other, ...next }
   }
   return { ...base, ...next }
 }
@@ -78,6 +85,8 @@ export class SessionSettings {
   private activeLoop?: Promise<void>
   private owners = 0
   private started = false
+  // Both entry points unmount their panel on outside clicks. Keep unsaved text local to this session.
+  private readonly drafts = new Map<string, string>()
   readonly id: string
   private readonly send: Transport
   constructor(id: string, send: Transport) { this.id = id; this.send = send }
@@ -95,6 +104,12 @@ export class SessionSettings {
   refresh() { return this.load(undefined, true) }
   subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn) } }
   get subscribers() { return this.listeners.size }
+  scenarioDraft(route: Route) { return this.drafts.get(JSON.stringify([route.provider, route.model])) }
+  setScenarioDraft(route: Route, text?: string) {
+    const key = JSON.stringify([route.provider, route.model])
+    if (text === undefined) this.drafts.delete(key)
+    else this.drafts.set(key, text)
+  }
   private set(state: LoadState) { this.current = state; this.listeners.forEach(fn => fn()) }
   // Cache only against the exact host directory generation shared by the two mounted entries.
   private readonly images = new WeakMap<object, Promise<Route[]>>()
@@ -113,6 +128,7 @@ export class SessionSettings {
     return task
   }
   dispose() {
+    this.drafts.clear()
     this.queued = undefined; this.queuedReload = false; this.abort?.abort(); this.lifetime.abort(); this.listeners.clear()
   }
   load(change?: Change, invalidate = false): Promise<void> {

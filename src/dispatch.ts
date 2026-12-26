@@ -148,7 +148,7 @@ export function apply(ctx: PresetContext) {
   })
   ctx.tools.register({
     name: 'list_subagent_models', host: 'independent',
-    description: 'List the provider/model pairs selected by the user for new workers in this session.',
+    description: 'List enabled provider/model pairs and their optional user-described usage scenarios for choosing workers.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     isConcurrencySafe: () => true,
     output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: String(value) }] },

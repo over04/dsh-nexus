@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
 import { modelGroups, targetFor, effortOptions } from '../src/client/models.ts'
+import { settingFor } from '../src/shared.ts'
 
 const id = 'session-' + randomUUID()
 const account = { provider: 'deepseek-account', model: 'deepseek-v4-pro' }
@@ -66,13 +67,19 @@ export async function verifyModelHttp({ withHost, createSession, load, route, ve
       const header = () => entry(store)
       const pane = () => entry(store)
       const toggle = route => ({ kind: 'toggle', route })
+      assert.equal(settingFor(store.snapshot().data, account)?.scenario, undefined)
+      assert.equal(await header().change({ kind: 'scenario', route: account, scenario: '代码审查' }), undefined)
+      assert.deepEqual(pane().models, [])
       assert.equal(await header().change(toggle(account)), undefined, JSON.stringify(calls))
       assert.deepEqual(pane().models, [account])
       assert.equal(await pane().change(toggle(official)), undefined)
       assert.deepEqual(header().models, [account, official])
       assert.deepEqual(effortOptions(store.snapshot().data, catalog, String), [])
+      assert.equal(await pane().change({ kind: 'effort', route: account, effort: 'high' }), undefined)
+      assert.equal(await header().change({ kind: 'effort', route: official, effort: 'max' }), undefined)
+      assert.equal(await pane().change({ kind: 'scenario', route: official, scenario: '界面设计' }), undefined)
+      assert.deepEqual(await ctx.nexusDispatch.models(agent), [{ ...account, scenario: '代码审查' }, { ...official, scenario: '界面设计' }])
       assert.equal(await header().change(toggle(account)), undefined)
-      assert.equal(await pane().change({ kind: 'effort', effort: 'max' }), undefined)
       closeHeader(); closePane()
       const closeReopened = store.mount(false)
       await store.load()
@@ -93,7 +100,8 @@ export async function verifyModelHttp({ withHost, createSession, load, route, ve
       assert.deepEqual(pane().models, [])
       setOffline(false)
       assert.equal(await pane().change(toggle(official)), undefined)
-      assert.equal(await header().change({ kind: 'effort', effort: 'max' }), undefined)
+      assert.equal(settingFor(store.snapshot().data, official).reasoningEffort, 'max')
+      assert.equal(await pane().change(toggle(account)), undefined)
       assert.deepEqual(agent.model.current(), parent)
       closeReopened()
     } finally { store.dispose(); peer.dispose(); await handle.dispose() }
@@ -107,8 +115,9 @@ export async function verifyModelHttp({ withHost, createSession, load, route, ve
     const store = new SessionSettings(id, send)
     try {
       await store.load()
-      assert.deepEqual(entry(store).models, [official])
-      assert.equal(store.snapshot().data.reasoningEffort, 'max')
+      assert.deepEqual(entry(store).models, [official, account])
+      assert.deepEqual(settingFor(store.snapshot().data, official), { ...official, reasoningEffort: 'max', scenario: '界面设计' })
+      assert.deepEqual(settingFor(store.snapshot().data, account), { ...account, reasoningEffort: 'high', scenario: '代码审查' })
       let worker
       const settled = Promise.withResolvers()
       ctx.on('subagent/start', info => { if (info.parentSessionId === id) worker = ctx.agents.get(info.id).model.current() })
@@ -124,5 +133,5 @@ export async function verifyModelHttp({ withHost, createSession, load, route, ve
   assert(calls.some(([method, status]) => method === 'POST' && status === 422))
   assert(calls.some(([method, status]) => method === 'POST' && status === 503))
   for (const [i, [method]] of calls.entries()) if (method === 'POST') assert.deepEqual(calls[i + 1], ['GET', 200])
-  console.log(`DSH ${version}: real HTTP ${JSON.stringify(calls)}; DeepSeek namesakes, reopen, conflict recovery, no grants, cold worker and unchanged parent OK`)
+  console.log(`DSH ${version}: ${calls.length} real HTTP requests; per-model scenarios/efforts, DeepSeek namesakes, reopen, conflict recovery, cold worker and unchanged parent OK`)
 }

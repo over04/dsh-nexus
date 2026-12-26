@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
-  availablePresets, contains, initialChoice, modelPreference, parseGlobalDefaults, path,
-  presetId, resolveRoute, sameSingle, sanitizeSummary, serializeGlobalDefaults,
+  availablePresets, contains, initialChoice, maxScenarioLength, modelPreference, parseGlobalDefaults, path,
+  presetId, resolveRoute, sanitizeSummary, serializeGlobalDefaults, settingFor, uniqueRoutes,
 } from './shared'
 import type { Choice, Route, Snapshot, WorkerIsolation, WorkerMode, WorkerRecord, WorkerStatus } from './shared'
 import type { Agent, Activation, Dispatch, Host, ToolRun } from './host'
@@ -19,6 +19,8 @@ export const inject = ['agents', 'agentPresets', 'tools', 'subagents', 'sessionP
 const id = z.string().min(1).max(1024)
 const effort = z.string().max(64)
 const route = z.strictObject({ provider: id, model: id })
+const setting = route.extend({ reasoningEffort: effort.optional(), scenario: z.string().max(maxScenarioLength).optional() })
+  .refine(row => row.reasoningEffort !== undefined || row.scenario !== undefined)
 const routes = z.array(route).refine(items => !items.some((item, i) => contains(items.slice(0, i), item)))
 const maxResultLength = 8192
 const workerMode = z.enum(['readonly', 'write'])
@@ -45,6 +47,7 @@ const workerRecord = z.strictObject({
 const choice = z.strictObject({
   preset: id,
   models: routes,
+  modelSettings: z.array(setting).optional(),
   followParent: z.boolean().optional(),
   revision: z.int().nonnegative(),
   reasoningEffort: id.max(64).optional(),
@@ -56,9 +59,11 @@ const mutation = z.strictObject({
   revision: z.int().nonnegative(),
   preset: id.optional(),
   models: routes.optional(),
+  setting: setting.optional(),
   followParent: z.boolean().optional(),
   reasoningEffort: effort.optional(),
-}).refine(v => (v.preset !== undefined || v.models !== undefined || v.reasoningEffort !== undefined)
+}).refine(v => (v.preset !== undefined || v.models !== undefined || v.reasoningEffort !== undefined || v.setting !== undefined)
+  && !(v.setting && v.reasoningEffort !== undefined)
   && (v.followParent === undefined || v.models?.length === 0))
 
 const maxStoredWorkers = 32
@@ -144,7 +149,8 @@ export async function apply(ctx: Host) {
   const storedDefaults = data.global.get()
   if (storedDefaults?.startsWith('{') && storedDefaults.includes('"reasoningEffort"')) {
     const defaults = parseGlobalDefaults(storedDefaults)
-    if (defaults.preset && !defaults.reasoningEffort) await data.global.set(serializeGlobalDefaults(defaults))
+    const normalized = serializeGlobalDefaults(defaults)
+    if (defaults.preset && !defaults.reasoningEffort && normalized !== storedDefaults) await data.global.set(normalized)
   }
 
   // Durable childId -> mandate index hydrated from persisted session ledgers so cold resumes keep boundaries.
@@ -266,10 +272,9 @@ export async function apply(ctx: Host) {
 
   function snapshotOf(current: Choice, presets: Snapshot['presets'], agent: Agent): Snapshot {
     const activeWorkers = (current.workers ?? []).filter(w => w.status === 'running' && liveWorkers.has(w.id)).length
-    const effort = current.models.length === 1 && !contains(missing.get(agent) ?? [], current.models[0]) ? current.reasoningEffort : undefined
     return {
       preset: current.preset,
-      ...modelPreference(current.models, effort, current.followParent),
+      ...modelPreference(current),
       defaultModel: defaultModel(),
       revision: current.revision,
       presets,
@@ -278,18 +283,29 @@ export async function apply(ctx: Host) {
     }
   }
 
+  function clearEfforts(current: Choice, routes: Route[]): Choice {
+    const { reasoningEffort: _single, modelSettings: _settings, ...rest } = current
+    let preference = modelPreference(current)
+    for (const route of routes) preference = modelPreference(preference, { setting: { ...route, reasoningEffort: '' } })
+    return { ...rest, ...preference, revision: current.revision + 1 }
+  }
+
   async function bind(agent: Agent, options: Snapshot['presets']): Promise<Choice> {
     const existing = saved.get(agent.id)
     const preference = existing ?? parseGlobalDefaults(data.global.get())
-    const route = preference.models[0]
-    const supported = preference.models.length === 1 && preference.reasoningEffort
-      ? await supportsEffort(route, preference.reasoningEffort).catch(() => undefined) : undefined
+    const settings = modelPreference(preference)
+    const supported = await Promise.all(settings.models.map(route => {
+      const value = settingFor(settings, route)?.reasoningEffort
+      return value ? supportsEffort(route, value).catch(() => undefined) : undefined
+    }))
     // A disconnected provider is not proof of removal. Settings remain editable offline.
     const available = await currentModels(agent, preference.models).catch(() => undefined)
     const current = existing ?? initialChoice(preference, options, available ?? preference.models)
-    if (current.reasoningEffort && (supported === false || (available && !contains(available, route)))) {
-      const { reasoningEffort: _discarded, ...clean } = current
-      if (existing) clean.revision++
+    const invalid = settings.models.filter((route, i) => settingFor(settings, route)?.reasoningEffort
+      && (supported[i] === false || (available && !contains(available, route))))
+    if (invalid.length) {
+      const clean = clearEfforts(current, invalid)
+      if (!existing) clean.revision = 0
       if (clean.preset) await saved.put(agent.id, clean)
       return clean
     }
@@ -626,16 +642,19 @@ export async function apply(ctx: Host) {
               if (!presets.some(p => p.id === change.preset)) return reply({ error: 'preset' }, 422)
             }
             const nextModels = change.models ?? current.models
-            const requestedEffort = change.reasoningEffort?.trim()
-            if (requestedEffort && nextModels.length !== 1) return reply({ error: 'effort' }, 422)
+            if (change.reasoningEffort?.trim() && nextModels.length !== 1) return reply({ error: 'effort' }, 422)
+            const next = modelPreference(current, change)
             // Removing an unavailable model stays possible, even if other old selections are also offline.
             const added = nextModels.filter(route => !contains(current.models, route))
-            const check = requestedEffort ? nextModels : added
+            const check = uniqueRoutes([...added, ...(change.setting ? [change.setting] : []),
+              ...(change.reasoningEffort?.trim() ? nextModels : [])])
             for (const route of check) {
               if (!await listed(route)) return reply({ error: 'models' }, 422)
+              if (!contains(added, route) && change.setting && change.setting.reasoningEffort === undefined) continue
+              const requestedEffort = settingFor(next, route)?.reasoningEffort
               if (requestedEffort) {
                 if (!await supportsEffort(route, requestedEffort, request.signal)) return reply({ error: 'effort' }, 422)
-              } else {
+              } else if (contains(added, route)) {
                 const llm = ctx.get('llm')
                 if (!llm) throw new Error('Model catalog is not available')
                 await llm.resolveCallConfig(route, request.signal)
@@ -645,9 +664,6 @@ export async function apply(ctx: Host) {
             if ((await Promise.all(check.map(listed))).includes(false)) return reply({ error: 'models' }, 422)
             if (ctx.agents.get(key) !== agent || !isNexus(agent)) return reply({ error: 'session' }, 409)
             if (change.preset !== undefined && locked(agent)) return reply({ error: 'locked' }, 409)
-            const savedEffort = sameSingle(current.models, nextModels) ? current.reasoningEffort : undefined
-            const next = modelPreference(nextModels, requestedEffort ?? savedEffort,
-              change.models === undefined ? current.followParent : change.followParent)
             const nextPreset = change.preset ?? current.preset
             const candidate = choice.parse({
               preset: nextPreset, ...next, revision: current.revision + 1,
@@ -660,7 +676,8 @@ export async function apply(ctx: Host) {
               if (request.signal.aborted || ctx.agents.get(key) !== agent || !isNexus(agent)) return 'session'
               if (change.preset !== undefined && locked(agent)) return 'locked'
               const previous = parseGlobalDefaults(data.global.get())
-              const defaults = change.models !== undefined || change.reasoningEffort !== undefined ? next : previous
+              // Editing one model in an older session must not replace another session's enabled list.
+              const defaults = change.models !== undefined || change.reasoningEffort !== undefined ? next : modelPreference(previous, change)
               const json = serializeGlobalDefaults({ ...defaults, preset: change.preset ?? (previous.preset || nextPreset) })
               try {
                 await saved.put(key, candidate)
@@ -707,8 +724,12 @@ export async function apply(ctx: Host) {
       return `Cannot resume shared write worker "${targetWorker.name}" while "${holder.name}" holds the shared workspace write lock. Wait for "${holder.name}" to finish or interrupt it first.`
     },
     async models(agent) {
-      const { models } = await settings(agent)
-      return currentModels(agent, models)
+      const config = await settings(agent)
+      const routes = await currentModels(agent, config.models)
+      return routes.map(route => {
+        const scenario = settingFor(config, route)?.scenario
+        return scenario ? { ...route, scenario } : route
+      })
     },
     result(agent, name) {
       return serial(agent.id, async () => {
@@ -746,15 +767,17 @@ export async function apply(ctx: Host) {
       const label = sanitizeSummary(job.description, 512) ?? 'task'
 
       // Preflight reasoning effort & depth limit BEFORE acquiring write locks or creating git worktrees.
-      let effortChoice = requested ? job.reasoningEffort : config.models.length === 1 ? config.reasoningEffort : undefined
+      const preference = selected && !useDefault ? settingFor(modelPreference(config), selected) : undefined
+      let effortChoice = job.reasoningEffort ?? preference?.reasoningEffort
       if (effortChoice && (!selected || !await supportsEffort(selected, effortChoice, signal))) {
         if (job.reasoningEffort) throw new Error('unsupported reasoning_effort for the selected model')
+        if (!preference) throw new Error('model-unavailable')
         await serial(agent.id, async () => {
           const live = saved.get(agent.id)
-          if (!live || live.revision !== config.revision || !sameSingle(live.models, config.models)) return
-          const { reasoningEffort: _discarded, ...rest } = live
-          revision = live.revision + 1
-          await saved.put(agent.id, { ...rest, revision })
+          if (!live || live.revision !== config.revision) return
+          const clean = clearEfforts(live, [preference])
+          revision = clean.revision
+          await saved.put(agent.id, clean)
         })
         effortChoice = undefined
       }

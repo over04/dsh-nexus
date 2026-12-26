@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply } from '../lib/index.js'
 import { effortOptions, modelGroups, modelSummary, targetFor } from '../src/client/models.ts'
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
-import { initialChoice, parseGlobalDefaults } from '../src/shared.ts'
+import { initialChoice, maxScenarioLength, parseGlobalDefaults, settingFor } from '../src/shared.ts'
 
 const a = { provider: 'one', model: 'shared' }
 const b = { provider: 'two', model: 'shared' }
@@ -121,25 +121,27 @@ test('两个入口的共享模型动作：选中、切换档位、追加同名�
   }
   assert.equal(modelSummary(data, { status: 'error', groups: [] }, t), 'removed')
   const old = current()
-  assert.equal(await old.change({ kind: 'effort', effort: 'not-advertised' }), 'removed')
+  assert.equal(await old.change({ kind: 'effort', route: a, effort: 'not-advertised' }), 'unsupported')
   assert.equal(await old.change({ kind: 'toggle', route: c }), 'removed')
   assert.equal(writes.length, 0)
-  data = { ...data, reasoningEffort: 'adaptive-x', revision: 1 }
-  await old.change({ kind: 'effort', effort: 'adaptive-x' })
-  assert.equal(writes.at(-1).reasoningEffort, 'adaptive-x')
+  const modelSettings = [{ ...a, reasoningEffort: 'adaptive-x' }]
+  data = { ...data, reasoningEffort: 'adaptive-x', modelSettings, revision: 1 }
+  assert.equal(await old.change({ kind: 'effort', route: a, effort: 'adaptive-x' }), undefined)
+  assert.deepEqual(writes.at(-1).setting, modelSettings[0])
   assert.equal(modelSummary(data, ready, t), 'A · 自适应')
   assert.equal(await old.change({ kind: 'parent' }), 'stale')
-  data = { ...base, models: [a, b], revision: 2 }
-  await current().change({ kind: 'toggle', route: b })
+  data = { ...base, models: [a, b], modelSettings, revision: 2 }
+  assert.equal(await current().change({ kind: 'toggle', route: b }), undefined)
   assert.deepEqual(writes.at(-1), { sessionId: 's', revision: 1, models: [a, b] })
   assert.equal(modelSummary(data, ready, t), 'A +1')
   assert.deepEqual(effortOptions(data, ready, t), [])
-  data = { ...base, models: [b], revision: 3 }
-  await current().change({ kind: 'toggle', route: a })
+  assert.equal(effortOptions(data, ready, t, a).find(row => row.selected).id, 'adaptive-x')
+  data = { ...base, models: [b], modelSettings, revision: 3 }
+  assert.equal(await current().change({ kind: 'toggle', route: a }), undefined)
   assert.deepEqual(writes.at(-1).models, [b])
   assert.deepEqual(effortOptions(data, ready, t), [])
-  data = { ...base, models: [], revision: 4, followParent: true }
-  await current().change({ kind: 'parent' })
+  data = { ...base, models: [], modelSettings, revision: 4, followParent: true }
+  assert.equal(await current().change({ kind: 'parent' }), undefined)
   assert.deepEqual(writes.at(-1), { sessionId: 's', revision: 3, models: [], followParent: true })
   assert.deepEqual(effortOptions(data, ready, t), [])
 })
@@ -201,6 +203,134 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
   host.ok = async change => { const r = await host.request(change); assert.equal(r.status, 200); return r.json() }
   return host
 }
+
+test('未启用时可单独设置，同名模型互不影响，停用和恢复不丢使用场景', async () => {
+  const host = await setup()
+  const store = new SessionSettings('s', async (_, init) => host.request(init.body ? JSON.parse(init.body) : undefined))
+  const catalog = { status: 'ready', groups: [groups[0], { ...groups[1], models: [{ ...groups[1].models[0], reasoning }] }] }
+  const data = () => store.snapshot().data
+  const change = edit => targetFor(store, data(), catalog, t, false).change(edit)
+  await store.load()
+  assert.equal(settingFor(data(), a)?.scenario ?? '', '')
+  assert.equal(await change({ kind: 'scenario', route: a, scenario: '  阅读代码\n定位问题  ' }), undefined)
+  assert.equal(await change({ kind: 'effort', route: a, effort: 'high' }), undefined)
+  assert.deepEqual(data().models, [])
+  assert.deepEqual(await host.models(), [])
+  await assert.rejects(host.start(a), /model-unavailable/)
+  assert.equal(await change({ kind: 'toggle', route: a }), undefined)
+  assert.equal(modelSummary(data(), catalog, t), 'A · 高')
+  assert.equal(await change({ kind: 'toggle', route: b }), undefined)
+  assert.equal(await change({ kind: 'effort', route: b, effort: 'adaptive-x' }), undefined)
+  assert.equal(await change({ kind: 'scenario', route: b, scenario: '文档' }), undefined)
+  assert.deepEqual(await host.models(), [{ ...a, scenario: '阅读代码\n定位问题' }, { ...b, scenario: '文档' }])
+  assert.equal(effortOptions(data(), catalog, t, a).find(r => r.selected).id, 'high')
+  assert.equal(effortOptions(data(), catalog, t, b).find(r => r.selected).id, 'adaptive-x')
+  await host.start()
+  assert.deepEqual(host.launches.at(-1).agentOptions, { ...a, reasoningEffort: 'high' })
+  await host.start(b)
+  assert.deepEqual(host.launches.at(-1).agentOptions, { ...b, reasoningEffort: 'adaptive-x' })
+  assert.deepEqual(host.rows.get('s').workers.at(-1).route, b)
+  assert.equal(await change({ kind: 'toggle', route: a }), undefined)
+  assert.deepEqual(await host.models(), [{ ...b, scenario: '文档' }])
+  const inherited = initialChoice(host.defaults, base.presets, [a, b])
+  assert.deepEqual(inherited.models, [b])
+  assert.deepEqual(settingFor(inherited, a), { ...a, scenario: '阅读代码\n定位问题', reasoningEffort: 'high' })
+  assert.equal(await change({ kind: 'toggle', route: a }), undefined)
+  assert.deepEqual(data().models, [b, a])
+  assert.equal(await change({ kind: 'scenario', route: a, scenario: '  ' }), undefined)
+  assert.deepEqual(settingFor(data(), a), { ...a, reasoningEffort: 'high' })
+  assert.equal(await change({ kind: 'effort', route: a, effort: undefined }), undefined)
+  assert.equal(settingFor(data(), a), undefined)
+  assert.deepEqual(await host.models(), [{ ...b, scenario: '文档' }, a])
+  assert.equal(await change({ kind: 'parent' }), undefined)
+  assert.deepEqual(await host.models(), [])
+  assert.equal(await change({ kind: 'scenario', route: b, scenario: '编辑文档' }), undefined)
+  assert.equal(data().followParent, true)
+  await host.start()
+  assert(!('agentOptions' in host.launches.at(-1)))
+  store.dispose()
+})
+
+test('使用场景草稿只在同一会话、同一提供方的同一模型之间共享', () => {
+  const store = new SessionSettings('one', assert.fail)
+  const other = new SessionSettings('two', assert.fail)
+  store.setScenarioDraft(a, '尚未保存')
+  store.setScenarioDraft(b, '')
+  assert.equal(store.scenarioDraft({ model: a.model, provider: a.provider }), '尚未保存')
+  assert.equal(store.scenarioDraft(b), '')
+  assert.equal(other.scenarioDraft(a), undefined)
+  store.setScenarioDraft(a, undefined)
+  assert.equal(store.scenarioDraft(a), undefined)
+  store.dispose(); other.dispose()
+  assert.equal(store.scenarioDraft(b), undefined)
+})
+
+test('停用期间档位消失仍可编辑场景，再次启用不携带失效档位', async () => {
+  const defaults = JSON.stringify({ preset: 'standard', models: [a], modelSettings: [{ ...a, scenario: '默认' }] })
+  const host = await setup({ defaults, saved: { models: [], modelSettings: [{ ...b, reasoningEffort: 'expired' }] } })
+  host.resolve = async cfg => { assert.equal(cfg.reasoningEffort, undefined); return cfg }
+  const store = new SessionSettings('s', async (_, init) => host.request(init.body ? JSON.parse(init.body) : undefined))
+  const edit = action => targetFor(store, store.snapshot().data, ready, t, false).change(action)
+  await store.load()
+  assert.equal(await edit({ kind: 'scenario', route: b, scenario: '说明' }), undefined)
+  const next = parseGlobalDefaults(host.defaults)
+  assert.deepEqual(next.models, [a])
+  assert.equal(settingFor(next, a).scenario, '默认')
+  assert.equal(settingFor(next, b).scenario, '说明')
+  assert.equal(await edit({ kind: 'toggle', route: b }), undefined)
+  assert.deepEqual(settingFor(store.snapshot().data, b), { ...b, scenario: '说明' })
+  await host.start()
+  assert.deepEqual(host.launches.at(-1).agentOptions, { ...b, reasoningEffort: undefined })
+  store.dispose()
+})
+
+test('场景和强度校验针对目标模型，能力变化仅清理受影响的档位', async () => {
+  const host = await setup()
+  await host.ok({ models: [a, b], setting: { ...a, scenario: '排查', reasoningEffort: 'high' } })
+  const saved = await host.ok({ setting: { ...b, scenario: '写作', reasoningEffort: 'adaptive-x' } })
+  for (const setting of [a, { ...b, scenario: 5 }, { ...b, scenario: 'x'.repeat(maxScenarioLength + 1) }, { ...b, enabled: true }]) {
+    assert.equal((await host.request({ setting })).status, 400)
+  }
+  assert.equal((await host.request({ setting: { provider: 'other', model: 'shared', scenario: 'x' } })).status, 422)
+  host.resolve = async cfg => {
+    if (cfg.provider === a.provider && cfg.reasoningEffort === 'adaptive-x') {
+      throw Object.assign(new Error('unsupported'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+    }
+    return cfg
+  }
+  assert.equal((await host.request({ setting: { ...a, reasoningEffort: 'adaptive-x' } })).status, 422)
+  assert.deepEqual(await host.ok(), saved)
+  host.rejectDefaults = true
+  assert.equal((await host.request({ setting: { ...a, scenario: '改写' } })).status, 503)
+  assert.deepEqual(await host.ok(), saved)
+  host.resolve = async cfg => {
+    if (cfg.provider === a.provider && cfg.reasoningEffort) throw Object.assign(new Error('removed'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
+    return cfg
+  }
+  const current = await host.ok()
+  assert.equal(current.revision, saved.revision + 1)
+  assert.deepEqual(settingFor(current, a), { ...a, scenario: '排查' })
+  assert.deepEqual(settingFor(current, b), settingFor(saved, b))
+  await host.start(a)
+  assert.deepEqual(host.launches.at(-1).agentOptions, { ...a, reasoningEffort: undefined })
+})
+
+test('场景的提供方和内容均须经独立读回确认，拒绝畸形与重复的设置', async () => {
+  const setting = { ...a, scenario: '代码' }
+  for (const [modelSettings, expected] of [
+    [[setting], undefined], [[], 'unconfirmed'], [[{ ...b, scenario: '代码' }], 'unconfirmed'],
+    [[{ ...a, scenario: '文档' }], 'unconfirmed'], [[setting, setting], 'response'], [[{ ...a, scenario: 0 }], 'response'],
+  ]) {
+    let submitted = false
+    const store = new SessionSettings('s', async (_, init) => {
+      if (init.method === 'POST') { submitted = true; return Response.json({ ...base, revision: 1, modelSettings: [setting] }) }
+      return Response.json(submitted ? { ...base, revision: 1, modelSettings } : base)
+    })
+    await store.load(); await store.load({ setting })
+    assert.equal(store.snapshot().error, expected)
+    store.dispose()
+  }
+})
 
 test('同源和桌面 transport 使用文档相对路径与最新载体，发送 JSON 后无缓存回读', async () => {
   const trace = []
@@ -369,13 +499,13 @@ test('DSH 默认路由与模型授权独立；明确跟随主代理不覆盖派�
   assert.equal(parseGlobalDefaults(host.defaults).followParent, true)
 })
 
-test('会话强度只对隐式单一路由生效，切换供应商、多选、取消和新会话均不串用', async () => {
+test('所选模型沿用自己的强度，单次显式档位可覆盖，切换供应商、多选和取消均不串用', async () => {
   const host = await setup()
   await host.ok({ models: [a], reasoningEffort: 'high' })
   await host.start()
   assert.deepEqual(host.launches.at(-1).agentOptions, { ...a, reasoningEffort: 'high' })
   await host.start(a)
-  assert.deepEqual(host.launches.at(-1).agentOptions, { ...a, reasoningEffort: undefined })
+  assert.deepEqual(host.launches.at(-1).agentOptions, { ...a, reasoningEffort: 'high' })
   await host.start({ ...a, reasoningEffort: 'adaptive-x' })
   assert.equal(host.launches.at(-1).agentOptions.reasoningEffort, 'adaptive-x')
   assert.equal((await host.ok({ models: [b] })).reasoningEffort, undefined)
