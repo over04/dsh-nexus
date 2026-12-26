@@ -1,4 +1,4 @@
-import type { KeyboardEvent, MouseEvent, ReactNode } from 'react'
+import type { ComponentType, KeyboardEvent, MouseEvent, ReactNode } from 'react'
 
 type Anchor = Pick<DOMRect, 'left' | 'top' | 'bottom'>
 type Viewport = Pick<VisualViewport, 'offsetLeft' | 'offsetTop' | 'width' | 'height'>
@@ -42,7 +42,8 @@ function focusRow(menu: HTMLElement, row: HTMLButtonElement) {
 
 interface MenuProps {
   label: string; current?: string; busy: boolean; children?: ReactNode
-  items: { id: string; name: string; description: string }[]
+  actions?: boolean; Portal?: ComponentType<{ children?: ReactNode }>
+  items: { id: string; name: string; description?: string; disabled?: boolean }[]
   choose(id: string): void
 }
 
@@ -55,7 +56,6 @@ export function useFloatingMenu(
   setOpened: (next: boolean) => void,
   trigger: { current: HTMLButtonElement | null },
   panel: { current: HTMLDivElement | null },
-  model = false,
 ) {
   React.useLayoutEffect(() => {
     if (disabled) setOpened(false)
@@ -71,18 +71,17 @@ export function useFloatingMenu(
       const view = viewport ?? { offsetLeft: 0, offsetTop: 0, width: window.innerWidth, height: window.innerHeight }
       const rect = button.getBoundingClientRect()
       if (rect.bottom < view.offsetTop || rect.top > view.offsetTop + view.height) return dismiss()
-      const width = Math.max(0, view.width - 24)
-      Object.assign(menu.style, model ? { minWidth: Math.min(240, width) + 'px', maxWidth: Math.min(420, width) + 'px' } : menuWidths(view.width))
+      Object.assign(menu.style, menuWidths(view.width))
       const inset = parseFloat(getComputedStyle(menu).getPropertyValue('--dsh-frame-overlay-top')) || 12
-      const { left, top, maxHeight } = placement(rect, view, menu.offsetWidth, model ? menu.offsetHeight : menu.scrollHeight, inset)
+      const { left, top, maxHeight } = placement(rect, view, menu.offsetWidth, menu.scrollHeight, inset)
       menu.style.left = left + 'px'
       menu.style.top = top + 'px'
-      menu.style.maxHeight = (model ? Math.min(360, maxHeight) : maxHeight) + 'px'
+      menu.style.maxHeight = maxHeight + 'px'
     }
     fit()
     const row = menu.querySelector<HTMLButtonElement>('button[aria-checked=true]:not(:disabled)')
       ?? menu.querySelector<HTMLButtonElement>('button:not(:disabled)')
-    if (row && !model) focusRow(menu, row)
+    if (row) focusRow(menu, row)
     const resize = new ResizeObserver(fit)
     resize.observe(button)
     resize.observe(menu)
@@ -107,7 +106,7 @@ export function useFloatingMenu(
       document.removeEventListener('focusin', outside, true)
       window.removeEventListener('blur', dismiss)
     }
-  }, [open, disabled, model])
+  }, [open, disabled])
 }
 
 export function createPresetMenu(React: typeof import('react')) {
@@ -116,7 +115,7 @@ export function createPresetMenu(React: typeof import('react')) {
     return h('svg', { width: size, height: size, className, 'data-icon': id, 'aria-hidden': true },
       h('use', { href: '#' + id }))
   }
-  return function PresetMenu({ label, current, busy, items, choose, children }: MenuProps) {
+  return function PresetMenu({ label, current, busy, items, choose, children, actions, Portal }: MenuProps) {
     const id = React.useId()
     const trigger = React.useRef<HTMLButtonElement>(null)
     const panel = React.useRef<HTMLDivElement>(null)
@@ -143,22 +142,22 @@ export function createPresetMenu(React: typeof import('react')) {
       if (next === undefined) return
       event.preventDefault(); event.stopPropagation(); focusRow(menu, rows[next])
     }
+    const popup = open && h('div', { ref: panel, id, role: 'menu', className: 'nexus-menu', 'aria-label': label,
+      'data-menu-material': 'translucent', onKeyDown: keyDown, onContextMenu: noSystemMenu },
+      items.map(item => h('button', { type: 'button', key: item.id, tabIndex: -1, disabled: item.disabled,
+        role: actions ? 'menuitem' : 'menuitemradio', 'aria-checked': actions ? undefined : current === item.id,
+        className: 'nexus-item', onClick: () => { close(); if (item.id !== current) choose(item.id) } },
+        h('span', { className: 'nexus-preset-label' },
+          h('span', { className: 'nexus-preset-copy' },
+            h('span', { className: 'nexus-preset-name' }, item.name),
+            item.description && h('span', { className: 'nexus-preset-description' }, item.description))),
+        current === item.id && icon('dsw-icon-check-outline-regular', 14, 'nexus-preset-check'))))
     return h(React.Fragment, null,
-      h('button', { ref: trigger, type: 'button', className: 'nexus-preset', 'aria-label': label,
+      h('button', { ref: trigger, type: 'button', className: actions ? 'nexus-action nexus-icon' : 'nexus-preset', 'aria-label': label,
         'aria-haspopup': 'menu', 'aria-expanded': open, 'aria-controls': open ? id : undefined,
         'aria-busy': busy, 'aria-disabled': disabled, onKeyDown: keyDown, onContextMenu: noSystemMenu,
-        onClick: () => { if (!disabled) setOpened(!open) } },
-        icon('dsw-icon-agent-preset-outline-regular', 16, 'nexus-preset-icon'), children,
-        icon('dsw-icon-chevron-down-outline-regular', 14, 'nexus-preset-chevron')),
-      open && h('div', { ref: panel, id, role: 'menu', className: 'nexus-menu', 'aria-label': label,
-        'data-menu-material': 'translucent', onKeyDown: keyDown, onContextMenu: noSystemMenu },
-        items.map(item => h('button', { type: 'button', key: item.id, tabIndex: -1, role: 'menuitemradio',
-          'aria-checked': current === item.id, className: 'nexus-item',
-          onClick: () => { close(); if (item.id !== current) choose(item.id) } },
-          h('span', { className: 'nexus-preset-label' },
-            h('span', { className: 'nexus-preset-copy' },
-              h('span', { className: 'nexus-preset-name' }, item.name),
-              h('span', { className: 'nexus-preset-description' }, item.description))),
-          current === item.id && icon('dsw-icon-check-outline-regular', 14, 'nexus-preset-check')))))
+        onClick: () => { if (!disabled) setOpened(!open) } }, children,
+        !actions && icon('dsw-icon-chevron-down-outline-regular', 14, 'nexus-preset-chevron')),
+      Portal && popup ? h(Portal, null, popup) : popup)
   }
 }

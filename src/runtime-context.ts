@@ -6,6 +6,7 @@ import type { Agent } from './host'
 const stateSchema = z.strictObject({
   inherited: z.int().nonnegative(),
   admitted: z.boolean(),
+  dispatchPolicy: z.string().nullable(),
   compaction: z.string().nullable(),
   summarized: z.boolean(),
 })
@@ -13,20 +14,29 @@ type State = z.infer<typeof stateSchema>
 interface SessionEvent {
   seq: number
   type: string
-  data: { source?: { kind?: string }; compactionId?: string; error?: unknown }
+  data: { source?: { kind?: string; sections?: readonly unknown[] }; compactionId?: string; error?: unknown }
 }
 export interface Admission { stateOf(session: object): State }
 
+function dispatchPolicy(sections: readonly unknown[] = []) {
+  for (const row of sections) {
+    if (row && typeof row === 'object' && 'name' in row && row.name === 'nexus:dispatch-limit'
+      && 'text' in row && typeof row.text === 'string') return row.text
+  }
+  return null
+}
+
 export const contextWindows = {
   key: 'nexusContextWindows',
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema,
-  init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, compaction: null, summarized: false }),
+  init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, dispatchPolicy: null, compaction: null, summarized: false }),
   apply(state: State, event: SessionEvent): State {
     if (event.seq < state.inherited) return state
     const { type, data } = event
     if (type === 'user/message' && data.source?.kind === 'runtime-context') {
-      return state.admitted ? state : { ...state, admitted: true }
+      const policy = dispatchPolicy(data.source.sections)
+      return state.admitted && policy === state.dispatchPolicy ? state : { ...state, admitted: true, dispatchPolicy: policy }
     }
     if (type === 'compaction/start' && data.compactionId) {
       return { ...state, compaction: data.compactionId, summarized: false }
@@ -58,7 +68,8 @@ export function bindContextWindow(agent: Agent, windows: Admission): () => void 
   let active = true
   const project = (sections: readonly unknown[]) => {
     if (!active) return native.call(target, sections)
-    if (windows.stateOf(agent.session).admitted) return undefined
+    const state = windows.stateOf(agent.session)
+    if (state.admitted && state.dispatchPolicy === dispatchPolicy(sections)) return undefined
     const candidate = native.call(target, sections)
     if (candidate !== undefined || !sections.length) return candidate
     // A successful partial compaction can retain an identical snapshot. Render

@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
-  availablePresets, contains, initialChoice, maxScenarioLength, modelPreference, parseGlobalDefaults, path,
+  availablePresets, configOf, contains, initialChoice, initialProfileId, modelPreference, parseGlobalDefaults, path, profileById,
   presetId, resolveRoute, sanitizeSummary, serializeGlobalDefaults, settingFor, uniqueRoutes,
 } from './shared'
-import type { Choice, Route, Snapshot, WorkerIsolation, WorkerMode, WorkerRecord, WorkerStatus } from './shared'
+import type { Choice, GlobalDefaults, ProfileLibrary, Route, Snapshot, WorkerIsolation, WorkerMode, WorkerRecord, WorkerStatus } from './shared'
+import { dispatchValue, editProfile, effort, id, mutation, readLibrary, route, routes, setting } from './profiles'
+import type { Mutation } from './profiles'
 import type { Agent, Activation, Dispatch, Host, ToolRun } from './host'
 import { allowedCoordinatorTools, deniedWorkerTools } from './policy'
 import { bindRequestTools } from './request-tools'
@@ -16,12 +18,6 @@ import type { WorktreeInfo } from './worktree'
 export const name = 'dsh-nexus'
 export const inject = ['agents', 'agentPresets', 'tools', 'subagents', 'sessionProjections', 'storageDomain', 'connection']
 
-const id = z.string().min(1).max(1024)
-const effort = z.string().max(64)
-const route = z.strictObject({ provider: id, model: id })
-const setting = route.extend({ reasoningEffort: effort.optional(), scenario: z.string().max(maxScenarioLength).optional() })
-  .refine(row => row.reasoningEffort !== undefined || row.scenario !== undefined)
-const routes = z.array(route).refine(items => !items.some((item, i) => contains(items.slice(0, i), item)))
 const maxResultLength = 8192
 const workerMode = z.enum(['readonly', 'write'])
 const workerIsolation = z.enum(['shared', 'worktree'])
@@ -45,6 +41,9 @@ const workerRecord = z.strictObject({
   endedAt: z.number().optional(),
 })
 const choice = z.strictObject({
+  profileId: id.optional(),
+  dispatchLimit: dispatchValue.optional(),
+  dispatchCount: dispatchValue.optional(),
   preset: id,
   models: routes,
   modelSettings: z.array(setting).optional(),
@@ -54,18 +53,6 @@ const choice = z.strictObject({
   workers: z.array(workerRecord).optional(),
   workerModes: z.record(id, workerMode).optional(),
 })
-const mutation = z.strictObject({
-  sessionId: id,
-  revision: z.int().nonnegative(),
-  preset: id.optional(),
-  models: routes.optional(),
-  setting: setting.optional(),
-  followParent: z.boolean().optional(),
-  reasoningEffort: effort.optional(),
-}).refine(v => (v.preset !== undefined || v.models !== undefined || v.reasoningEffort !== undefined || v.setting !== undefined)
-  && !(v.setting && v.reasoningEffort !== undefined)
-  && (v.followParent === undefined || v.models?.length === 0))
-
 const maxStoredWorkers = 32
 const maxStoredModes = 256
 
@@ -147,7 +134,7 @@ export async function apply(ctx: Host) {
 
   // Older Nexus settings could associate a single effort with no route or multiple routes.
   const storedDefaults = data.global.get()
-  if (storedDefaults?.startsWith('{') && storedDefaults.includes('"reasoningEffort"')) {
+  if (storedDefaults?.startsWith('{') && !storedDefaults.includes('"profiles":') && storedDefaults.includes('"reasoningEffort"')) {
     const defaults = parseGlobalDefaults(storedDefaults)
     const normalized = serializeGlobalDefaults(defaults)
     if (defaults.preset && !defaults.reasoningEffort && normalized !== storedDefaults) await data.global.set(normalized)
@@ -270,16 +257,12 @@ export async function apply(ctx: Host) {
     return running ? { id: running.id, name: running.name } : undefined
   }
 
-  function snapshotOf(current: Choice, presets: Snapshot['presets'], agent: Agent): Snapshot {
-    const activeWorkers = (current.workers ?? []).filter(w => w.status === 'running' && liveWorkers.has(w.id)).length
+  function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot {
     return {
-      preset: current.preset,
-      ...modelPreference(current),
-      defaultModel: defaultModel(),
-      revision: current.revision,
-      presets,
-      locked: locked(agent),
-      activeWorkers,
+      ...configOf(current), profileId: current.profileId ?? initialProfileId, library: book,
+      ...(agent ? { dispatchCount: current.dispatchCount ?? 0 } : {}),
+      defaultModel: defaultModel(), revision: current.revision, presets, locked: !!agent && locked(agent),
+      activeWorkers: (current.workers ?? []).filter(w => w.status === 'running' && liveWorkers.has(w.id)).length,
     }
   }
 
@@ -292,7 +275,8 @@ export async function apply(ctx: Host) {
 
   async function bind(agent: Agent, options: Snapshot['presets']): Promise<Choice> {
     const existing = saved.get(agent.id)
-    const preference = existing ?? parseGlobalDefaults(data.global.get())
+    const book = existing ? undefined : readLibrary(data.global.get(), options)
+    const preference = existing ?? profileById(book!)!
     const settings = modelPreference(preference)
     const supported = await Promise.all(settings.models.map(route => {
       const value = settingFor(settings, route)?.reasoningEffort
@@ -300,7 +284,7 @@ export async function apply(ctx: Host) {
     }))
     // A disconnected provider is not proof of removal. Settings remain editable offline.
     const available = await currentModels(agent, preference.models).catch(() => undefined)
-    const current = existing ?? initialChoice(preference, options, available ?? preference.models)
+    const current = existing ?? { ...initialChoice(preference, options, available ?? preference.models), profileId: book!.defaultId }
     const invalid = settings.models.filter((route, i) => settingFor(settings, route)?.reasoningEffort
       && (supported[i] === false || (available && !contains(available, route))))
     if (invalid.length) {
@@ -552,6 +536,10 @@ export async function apply(ctx: Host) {
       }
       const { deny, disposeMask } = applyDenyMask(agent, denyList)
       const disposeGuard = (!modeChanged && existing?.disposeGuard) || agent.ctx.tools.guard?.((run) => {
+        // Only the coordinator can reserve a slot under a finite session budget.
+        if ((run.name === 'subagent' || run.name === 'subagent_fork') && saved.get(mandate.parentId)?.dispatchLimit !== undefined) {
+          return 'This session has a dispatch limit. Ask the coordinator to delegate instead.'
+        }
         if (denySet.has(run.name)) {
           return mandate.mode === 'readonly'
             ? `Tool "${run.name}" is disabled in readonly worker mode. Report required edits or blockers to lead.`
@@ -595,6 +583,77 @@ export async function apply(ctx: Host) {
     }
   }
 
+  async function validateModels(current: GlobalDefaults, next: GlobalDefaults, change: Mutation, signal: AbortSignal) {
+    if (change.reasoningEffort?.trim() && next.models.length !== 1) return 'effort'
+    // Apply a saved profile as a unit: recheck every route, including ones already enabled.
+    const added = change.profile?.kind === 'use' ? next.models : next.models.filter(route => !contains(current.models, route))
+    const check = uniqueRoutes([...added, ...(change.setting ? [change.setting] : []),
+      ...(change.reasoningEffort?.trim() ? next.models : [])])
+    for (const route of check) {
+      if (!await listed(route)) return 'models'
+      if (!contains(added, route) && change.setting && change.setting.reasoningEffort === undefined) continue
+      const requested = settingFor(next, route)?.reasoningEffort
+      if (requested) {
+        if (!await supportsEffort(route, requested, signal)) return 'effort'
+      } else if (contains(added, route)) {
+        const llm = ctx.get('llm')
+        if (!llm) throw new Error('Model catalog is not available')
+        await llm.resolveCallConfig(route, signal)
+      }
+    }
+    if ((await Promise.all(check.map(listed))).includes(false)) return 'models'
+  }
+
+  async function edit(current: Choice, presets: Snapshot['presets'], change: Mutation | undefined, signal: AbortSignal, agent?: Agent) {
+    const raw = data.global.get()
+    const book = readLibrary(raw, presets)
+    if (!change) return reply(snapshotOf(current, presets, book, agent))
+    const profileId = current.profileId ?? initialProfileId
+    if (change.revision !== current.revision || (change.profileId !== undefined && change.profileId !== profileId)
+      || (change.libraryRevision !== undefined && change.libraryRevision !== book.revision)) return reply({ error: 'stale' }, 409)
+    const update = editProfile(book, profileId, current, change)
+    if (typeof update === 'string') return reply({ error: update }, update === 'stale' ? 409 : 422)
+    const next = update.config
+    const changesMode = change.preset !== undefined || next.preset !== current.preset
+    if (agent && changesMode && locked(agent)) return reply({ error: 'locked' }, 409)
+    if ((changesMode || change.profile?.kind === 'use' || !next.preset) && !presets.some(p => p.id === next.preset)) {
+      return reply({ error: 'preset' }, 422)
+    }
+    const problem = await validateModels(current, next, change, signal)
+    if (problem) return reply({ error: problem }, 422)
+    const candidate = choice.parse({
+      ...next, profileId: update.profileId, revision: current.revision + 1,
+      ...(current.dispatchCount !== undefined ? { dispatchCount: current.dispatchCount } : {}),
+      ...(current.workers ? { workers: current.workers } : {}),
+      ...(current.workerModes ? { workerModes: current.workerModes } : {}),
+    })
+    // Only the short commit uses the shared lock. Capability checks above may take time.
+    return serial(preferenceWrites, async () => {
+      if (signal.aborted || (agent && (ctx.agents.get(agent.id) !== agent || !isNexus(agent)))) return reply({ error: 'session' }, 409)
+      if (agent && changesMode && locked(agent)) return reply({ error: 'locked' }, 409)
+      if (data.global.get() !== raw) return reply({ error: 'stale' }, 409)
+      try {
+        if (agent) {
+          await saved.put(agent.id, candidate)
+          if (!isDeepStrictEqual(saved.get(agent.id), candidate)) throw new Error('Session write mismatch')
+        }
+        if (update.library !== book) {
+          const json = JSON.stringify(update.library)
+          await data.global.set(json)
+          if (data.global.get() !== json) throw new Error('Profile write mismatch')
+        }
+      } catch {
+        if (agent) await saved.put(agent.id, current)
+        return reply({ error: 'storage' }, 503)
+      }
+      if (agent && (change.models !== undefined || change.profile?.kind === 'use')) {
+        missing.set(agent, (missing.get(agent) ?? []).filter(route => contains(candidate.models, route)))
+        syncCoordinator(agent)
+      }
+      return reply(snapshotOf(candidate, presets, update.library, agent))
+    })
+  }
+
   ctx.connection.fetch.register({
     path, methods: ['GET', 'POST'], requestBody: 'buffered',
     async fetch(request) {
@@ -603,7 +662,17 @@ export async function apply(ctx: Host) {
         if (write && request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') return reply({ error: 'invalid' }, 415)
         const change = write ? mutation.parse(await request.json()) : undefined
         const params = new URL(request.url).searchParams
-        const key = change?.sessionId ?? id.parse(params.get('sessionId'))
+        if (params.get('view') === 'profiles') {
+          // The Plugins page has no Session binding. Never resolve or write the visible conversation here.
+          if (change && (change.sessionId || !change.profileId || change.profile?.kind === 'use')) return reply({ error: 'invalid' }, 400)
+          const presets = await roster()
+          const book = readLibrary(data.global.get(), presets)
+          const selected = profileById(book, change?.profileId ?? params.get('profileId') ?? book.defaultId)
+          if (change && !selected) return reply({ error: 'stale' }, 409)
+          const row = selected ?? profileById(book)!
+          return await edit({ ...configOf(row), profileId: row.id, revision: book.revision }, presets, change, request.signal)
+        }
+        const key = id.parse(change ? change.sessionId : params.get('sessionId'))
         // The browser catalog omits inputModalities. This read is optional, independent of settings and
         // outside their queue: a slow provider must never delay the menu, a selection or a dispatch.
         if (!write && params.get('view') === 'images') {
@@ -632,73 +701,10 @@ export async function apply(ctx: Host) {
           if (!agent || !isNexus(agent)) return reply({ error: 'session' }, 409)
           const presets = await roster()
           if (ctx.agents.get(key) !== agent || !isNexus(agent)) return reply({ error: 'session' }, 409)
-          let current = await bind(agent, presets)
+          const current = await bind(agent, presets)
           if (ctx.agents.get(key) !== agent || !isNexus(agent)) return reply({ error: 'session' }, 409)
           syncCoordinator(agent)
-          if (change) {
-            if (change.revision !== current.revision) return reply({ error: 'stale' }, 409)
-            if (change.preset !== undefined) {
-              if (locked(agent)) return reply({ error: 'locked' }, 409)
-              if (!presets.some(p => p.id === change.preset)) return reply({ error: 'preset' }, 422)
-            }
-            const nextModels = change.models ?? current.models
-            if (change.reasoningEffort?.trim() && nextModels.length !== 1) return reply({ error: 'effort' }, 422)
-            const next = modelPreference(current, change)
-            // Removing an unavailable model stays possible, even if other old selections are also offline.
-            const added = nextModels.filter(route => !contains(current.models, route))
-            const check = uniqueRoutes([...added, ...(change.setting ? [change.setting] : []),
-              ...(change.reasoningEffort?.trim() ? nextModels : [])])
-            for (const route of check) {
-              if (!await listed(route)) return reply({ error: 'models' }, 422)
-              if (!contains(added, route) && change.setting && change.setting.reasoningEffort === undefined) continue
-              const requestedEffort = settingFor(next, route)?.reasoningEffort
-              if (requestedEffort) {
-                if (!await supportsEffort(route, requestedEffort, request.signal)) return reply({ error: 'effort' }, 422)
-              } else if (contains(added, route)) {
-                const llm = ctx.get('llm')
-                if (!llm) throw new Error('Model catalog is not available')
-                await llm.resolveCallConfig(route, request.signal)
-              }
-            }
-            // Catalog changes during capability lookup cannot create a new selection.
-            if ((await Promise.all(check.map(listed))).includes(false)) return reply({ error: 'models' }, 422)
-            if (ctx.agents.get(key) !== agent || !isNexus(agent)) return reply({ error: 'session' }, 409)
-            if (change.preset !== undefined && locked(agent)) return reply({ error: 'locked' }, 409)
-            const nextPreset = change.preset ?? current.preset
-            const candidate = choice.parse({
-              preset: nextPreset, ...next, revision: current.revision + 1,
-              ...(current.workers ? { workers: current.workers } : {}),
-              ...(current.workerModes ? { workerModes: current.workerModes } : {}),
-            })
-            // StorageDomain has no multi-key transaction. Keep preference writes ordered across
-            // sessions, read back the committed record and compensate a rejected defaults write.
-            const committed = await serial(preferenceWrites, async () => {
-              if (request.signal.aborted || ctx.agents.get(key) !== agent || !isNexus(agent)) return 'session'
-              if (change.preset !== undefined && locked(agent)) return 'locked'
-              const previous = parseGlobalDefaults(data.global.get())
-              // Editing one model in an older session must not replace another session's enabled list.
-              const defaults = change.models !== undefined || change.reasoningEffort !== undefined ? next : modelPreference(previous, change)
-              const json = serializeGlobalDefaults({ ...defaults, preset: change.preset ?? (previous.preset || nextPreset) })
-              try {
-                await saved.put(key, candidate)
-                const stored = saved.get(key)
-                if (!stored || !isDeepStrictEqual(stored, candidate)) throw new Error('Session write mismatch')
-                if (data.global.get() !== json) await data.global.set(json)
-                if (data.global.get() !== json) throw new Error('Defaults write mismatch')
-                return stored
-              } catch {
-                await saved.put(key, current)
-                return 'storage'
-              }
-            })
-            if (typeof committed === 'string') return reply({ error: committed }, committed === 'storage' ? 503 : 409)
-            current = committed
-            if (change.models !== undefined) {
-              missing.set(agent, (missing.get(agent) ?? []).filter(route => contains(current.models, route)))
-              syncCoordinator(agent)
-            }
-          }
-          return reply(snapshotOf(current, presets, agent))
+          return edit(current, presets, change, request.signal, agent)
         })
       } catch (error) {
         return error instanceof z.ZodError || error instanceof SyntaxError ? reply({ error: 'invalid' }, 400) : reply({ error: 'unavailable' }, 503)
@@ -706,7 +712,40 @@ export async function apply(ctx: Host) {
     },
   })
 
+  function checkBudget(row: Choice) {
+    const used = row.dispatchCount ?? 0
+    if (row.dispatchLimit !== undefined && used >= row.dispatchLimit) {
+      throw new Error(`Session dispatch limit reached (${used} used, limit ${row.dispatchLimit}, 0 remaining). Reuse existing workers with send_message; do not retry a new dispatch unless the limit changes.`)
+    }
+  }
+
+  // Charge before publication, under the same lock as settings. Never hold it while
+  // starting the worker: lifecycle callbacks use this queue too. Ledger eviction,
+  // completion and send_message do not touch the lifetime count.
+  function reserveDispatch(agent: Agent, revision: number, signal: AbortSignal) {
+    return serial(agent.id, async () => {
+      signal.throwIfAborted()
+      const row = saved.get(agent.id)
+      if (ctx.agents.get(agent.id) !== agent || !isNexus(agent)) throw new Error('Session unavailable')
+      if (!row || row.revision !== revision) throw new Error('Worker selection changed; retry with the current session settings')
+      checkBudget(row)
+      const dispatchCount = dispatchValue.parse((row.dispatchCount ?? 0) + 1)
+      await saved.put(agent.id, { ...row, dispatchCount })
+    })
+  }
+
+  function refundDispatch(sessionId: string) {
+    return serial(sessionId, async () => {
+      const row = saved.get(sessionId)
+      if (row?.dispatchCount) await saved.put(sessionId, { ...row, dispatchCount: row.dispatchCount - 1 })
+    })
+  }
+
   const dispatch: Dispatch = {
+    budget(sessionId) {
+      const row = saved.get(sessionId)
+      return { limit: row?.dispatchLimit, used: row?.dispatchCount ?? 0 }
+    },
     allowedTools(agent) {
       return desiredTools(agent)
     },
@@ -753,6 +792,7 @@ export async function apply(ctx: Host) {
     },
     async start(agent, job, signal): Promise<Activation> {
       const config = await settings(agent)
+      checkBudget(config)
       const requested: Route | undefined = job.provider && job.model ? { provider: job.provider, model: job.model } : undefined
       if (Boolean(job.provider) !== Boolean(job.model) || (job.reasoningEffort && !requested)) {
         throw new Error('reasoning_effort requires provider and model together')
@@ -803,6 +843,7 @@ export async function apply(ctx: Host) {
       let worktree: WorktreeInfo | undefined
       let isolation: WorkerIsolation = 'shared'
       let published = false
+      let charged = false
 
       try {
         if (plan.kind === 'worktree') {
@@ -832,10 +873,9 @@ export async function apply(ctx: Host) {
 
         // Queueing and worktree setup may outlive the catalog entry or the user's selection.
         if (selected && !useDefault && !await listed(selected)) throw new Error('model-unavailable')
-        if (ctx.agents.get(agent.id) !== agent || !isNexus(agent)) throw new Error('Session unavailable')
-        const live = saved.get(agent.id)
-        if (!live || live.revision !== revision) throw new Error('Worker selection changed; retry with the current session settings')
-        selected = resolveRoute(live.models, requested, useDefault ? defaultModel() : undefined)
+        await reserveDispatch(agent, revision, signal)
+        charged = true
+        selected = resolveRoute(config.models, requested, useDefault ? defaultModel() : undefined)
         // An explicit undefined also clears the parent's effort when the selected route is identical.
         const agentOptions = selected ? { ...selected, reasoningEffort: effortChoice } : undefined
         const mandate: WorkerMandate = {
@@ -916,9 +956,11 @@ export async function apply(ctx: Host) {
         } catch {
           // Keep live worker & in-memory mandate intact even if ledger persistence fails.
         }
+        const { limit, used } = dispatch.budget(agent.id)
         return {
           kind: 'activation',
           name: result.name,
+          ...(limit === undefined ? {} : { remaining: Math.max(0, limit - used) }),
           mode,
           isolation,
           ...(worktree ? { branch: worktree.branch, cwd: worktree.cwd } : {}),
@@ -931,7 +973,8 @@ export async function apply(ctx: Host) {
           settledChildren.delete(childId)
           worktreeInfos.delete(childId)
           if (sharedWriteHolders.get(agent.id)?.id === childId) sharedWriteHolders.delete(agent.id)
-          if (worktree) await removeWorkerWorktree(worktree)
+          try { if (charged) await refundDispatch(agent.id) }
+          finally { if (worktree) await removeWorkerWorktree(worktree) }
         }
         throw error
       }

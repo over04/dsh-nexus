@@ -4,7 +4,7 @@ import { validWorkerName } from './shared'
 import type { WorkerIsolation, WorkerMode } from './shared'
 
 export const name = 'nexus-dispatch'
-export const inject = ['tools', 'nexusDispatch']
+export const inject = ['tools', 'nexusDispatch', 'systemPrompt']
 
 const maxDescriptionLength = 1024
 
@@ -90,6 +90,25 @@ function caller(run: ToolRun): Agent {
 }
 
 export function apply(ctx: PresetContext) {
+  // Only the limit is an admission key. Usage belongs in an admitted snapshot or
+  // a successful dispatch receipt, not a new full runtime reminder on each call.
+  ctx.systemPrompt.context({
+    name: 'nexus:dispatch-limit', order: 123, required: true, interpolate: false,
+    text: ({ session }) => {
+      if (!session) return ''
+      const { limit } = ctx.nexusDispatch.budget(session.id)
+      return `Nexus session dispatch limit (total new subagents, not concurrency): ${limit ?? 'unlimited'}.`
+    },
+  })
+  ctx.systemPrompt.context({
+    name: 'nexus:dispatch-balance', order: 124, required: true, interpolate: false,
+    text: ({ session }) => {
+      if (!session) return ''
+      const { limit, used } = ctx.nexusDispatch.budget(session.id)
+      if (limit === undefined) return ''
+      return `Used: ${used}; remaining: ${Math.max(0, limit - used)}. Each new worker costs one slot permanently. Only you can spawn. Reuse workers via send_message. At zero do not spawn; if blocked, report the limit to the user.`
+    },
+  })
   ctx.tools.guard((run) => {
     const allowed = run.agent && ctx.nexusDispatch.allowedTools
       ? ctx.nexusDispatch.allowedTools(run.agent)
@@ -111,6 +130,7 @@ export function apply(ctx: PresetContext) {
         properties: {
           kind: { type: 'string', const: 'activation' },
           name: { type: 'string' },
+          remaining: { type: 'integer' },
           mode: { type: 'string', enum: ['readonly', 'write'] },
           isolation: { type: 'string', enum: ['shared', 'worktree'] },
           branch: { type: 'string' },
@@ -119,9 +139,10 @@ export function apply(ctx: PresetContext) {
       },
       render: (_, value) => {
         if (!value || typeof value !== 'object') return [{ type: 'text', text: 'started subagent' }]
-        const v = value as { name?: string; mode?: string; isolation?: string; branch?: string }
+        const v = value as { name?: string; mode?: string; isolation?: string; branch?: string; remaining?: number }
         const parts = [`started subagent ${v.name ?? ''}`.trim()]
         if (v.mode) parts.push(`[${v.mode}${v.isolation === 'worktree' ? `, worktree${v.branch ? `:${v.branch}` : ''}` : ''}]`)
+        if (v.remaining !== undefined) parts.push(`Session dispatch slots remaining: ${v.remaining}.`)
         return [{ type: 'text', text: parts.join(' ') }]
       },
       presentationMeta: (_, value) => value,

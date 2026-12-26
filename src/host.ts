@@ -41,6 +41,7 @@ export interface Assignment {
 export interface Activation {
   kind: 'activation'
   name: string
+  remaining?: number
   mode: WorkerMode
   isolation: WorkerIsolation
   branch?: string
@@ -48,6 +49,7 @@ export interface Activation {
 }
 
 export interface Dispatch {
+  budget(sessionId: string): { limit?: number; used: number }
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
   models(agent: Agent): Promise<(Route & { scenario?: string })[]>
   result(agent: Agent, name?: string): Promise<unknown>
@@ -134,6 +136,12 @@ export interface Host {
 
 export interface PresetContext {
   nexusDispatch: Dispatch
+  systemPrompt: {
+    context(entry: {
+      name: string; order: number; required: boolean; interpolate: boolean
+      text(context: { session?: { id: string } }): string
+    }): () => void
+  }
   tools: {
     register(tool: {
       name: string; description: string; host: 'independent'; parameters: Record<string, unknown>

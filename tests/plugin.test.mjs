@@ -88,9 +88,12 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
   const calls = []
   let allowed = [...coreCoordinatorTools]
   let sendMessageDenial
+  const contexts = new Map()
   register({
+    systemPrompt: { context: entry => contexts.set(entry.name, entry) },
     tools: { register: tool => tools.set(tool.name, tool), guard: fn => { guard = fn } },
     nexusDispatch: {
+      budget: id => ({ limit: id === 'parent' ? 3 : undefined, used: 2 }),
       start: async (...args) => { calls.push(args); return { kind: 'activation', name: 'w', mode: 'readonly', isolation: 'shared' } },
       models: async () => [],
       result: async (agent, name) => ({ agent: agent.id, name, status: 'unknown' }),
@@ -99,6 +102,13 @@ test('派遣工具默认 fail-closed 为 readonly，校验名称、长度上限�
     },
   })
   const run = { agent: { id: 'parent' }, signal: new AbortController().signal }
+  const limit = contexts.get('nexus:dispatch-limit'), balance = contexts.get('nexus:dispatch-balance')
+  assert.equal(limit.required, true)
+  assert.match(limit.text({ session: run.agent }), /: 3[.]/)
+  assert.match(balance.text({ session: run.agent }), /Used: 2; remaining: 1/)
+  assert.match(limit.text({ session: { id: 'other' } }), /unlimited/)
+  assert.equal(balance.text({ session: { id: 'other' } }), '')
+  assert.match(tools.get('subagent').output.render({}, { remaining: 0 })[0].text, /remaining: 0/)
   assert.equal(guard({ ...run, name: 'subagent' }), undefined)
   assert.equal(typeof guard({ ...run, name: 'list_subagent_models' }), 'string')
   allowed = [...coreCoordinatorTools, 'list_subagent_models']

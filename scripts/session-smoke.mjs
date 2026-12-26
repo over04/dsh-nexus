@@ -20,7 +20,8 @@ function checkSnapshot(message, version) {
   }
   assert.equal(sections.get('smoke:optional'), `optional:${version}`)
   assert.equal(sections.get('smoke:required'), `required:${version}`)
-  assert(![...sections.keys()].some(key => key.startsWith('nexus:')))
+  assert.deepEqual([...sections.keys()].filter(key => key.startsWith('nexus:')), ['nexus:dispatch-limit'])
+  assert.match(sections.get('nexus:dispatch-limit'), /unlimited/)
   assert(!message.content.some(b => b.text?.includes('Worker ledger:')))
 }
 
@@ -254,6 +255,53 @@ async function comparePreset(ctx, createSession, s) {
   } finally { await handle.dispose() }
 }
 
+async function verifyDispatchLimit(ctx, agent, s) {
+  const handler = ctx.connection.createSharedFetchHandler('/api')
+  let revision = 0
+  const update = async dispatchLimit => {
+    const response = await handler.fetch(new Request('http://localhost/api/nexus/dispatch', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: agent.id, revision, dispatchLimit }),
+    }), ctx.connection.browserPeer)
+    assert.equal(response.status, 200)
+    const data = await response.json()
+    revision = data.revision
+    assert.equal(data.dispatchLimit, dispatchLimit ?? undefined)
+    return data.dispatchCount
+  }
+  const read = () => new Map(contexts(s.seen(agent.id).at(-1)).at(-1).source.sections.map(row => [row.name, row.text]))
+  assert.equal(await update(1), 0)
+  assert.equal(s.seen(agent.id).length, 0)
+  await s.send(agent, 'Budget start')
+  assert.match(read().get('nexus:dispatch-limit'), /: 1[.]/)
+  assert.match(read().get('nexus:dispatch-balance'), /Used: 0; remaining: 1/)
+  const signal = new AbortController().signal
+  const settled = Promise.withResolvers()
+  const off = ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) settled.resolve() })
+  try {
+    const result = await ctx.nexusDispatch.start(agent, { name: 'last-slot', description: 'Read', prompt: 'Offline check' }, signal)
+    assert.equal(result.remaining, 0)
+    await settled.promise
+    await agent.whenIdle()
+    await assert.rejects(ctx.nexusDispatch.start(agent, { description: 'Over', prompt: 'Stop' }, signal), /dispatch limit/i)
+  } finally { off() }
+  assert.equal(snapshots(await agent.session.readEvents()).length, 1)
+  const before = s.seen(agent.id).length
+  assert.equal(await update(4), 1)
+  assert.equal(await update(3), 1)
+  assert.equal(s.seen(agent.id).length, before)
+  assert.equal(agent.status, 'idle')
+  assert.equal(snapshots(await s.send(agent, 'Read edited budget')).length, 2)
+  assert.match(read().get('nexus:dispatch-limit'), /: 3[.]/)
+  assert.match(read().get('nexus:dispatch-balance'), /Used: 1; remaining: 2/)
+  assert.equal(snapshots(await s.send(agent, 'Same limit')).length, 2)
+  assert.equal(await update(null), 1)
+  assert.equal(snapshots(await s.send(agent, 'Unlimited again')).length, 3)
+  assert.match(read().get('nexus:dispatch-limit'), /unlimited/)
+  assert(!read().has('nexus:dispatch-balance'))
+  console.log('Nexus dispatch limit: initial 1, exhausted, idle edits coalesced, 2 remaining, unlimited; no extra wake.')
+}
+
 export async function verifySessions({ withHost, createSession, createUserMessage, route, version }) {
   const id = 'nexus-resumable'
   await withHost(async (ctx, adapter) => {
@@ -270,6 +318,8 @@ export async function verifySessions({ withHost, createSession, createUserMessag
       await runWorker(ctx, active.agent, s, true)
     } finally { await active.dispose() }
     await comparePreset(ctx, createSession, s)
+    const limited = await createSession(ctx, 'nexus-budget', 'nexus')
+    try { await verifyDispatchLimit(ctx, limited.agent, s) } finally { await limited.dispose() }
   })
 
   // Start a new Cordis host over the same temporary JSONL and storage-domain records.

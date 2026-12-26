@@ -1,18 +1,17 @@
 import type { ComponentType, ReactNode } from 'react'
 import { presetId } from '../shared'
-import { zh, en, presetText } from './locale'
-import type { Label } from './locale'
-import { createPresetMenu, noSystemMenu } from './menu'
-import { errorLabel, modelLabel, targetFor } from './models'
-import type { Directory, PreferenceTarget } from './models'
-import { createModelPicker } from './model-picker'
+import { zh, en } from './locale'
+import type { Translate, Source } from './models'
+import { modelCatalog } from './catalog'
+import type { CatalogReply } from './catalog'
+import { createSettings } from './settings'
 import { SessionSettings, settingsTransport } from './store'
-import type { SettingsError, Transport } from './store'
+import type { Transport } from './store'
 import { css } from './style'
 
 type ReactApi = typeof import('react')
 type Dispose = () => void
-type Translate = (label: Label) => string
+type CatalogEvent = 'llm/adapters-updated' | 'llm/models-updated' | 'credentials/record-updated' | 'credentials/reference-updated'
 
 interface SessionSummaryLike {
   origin?: string
@@ -21,14 +20,10 @@ interface SessionSummaryLike {
 }
 
 interface SlotProps {
-  sessionId: string; locked?: boolean; t: Translate
+  sessionId: string; t: Translate
   useSessions<T>(pick: (state: { byId: Record<string, SessionSummaryLike> }) => T): T
   useProjection(key: 'agentPreset' | 'agentPresetSelectable'): string | boolean | null | undefined
-  useMobile(): boolean
   useDocumentPortal(): ComponentType<{ children?: ReactNode }>
-  openPane?(pane: { key: string; title: string }): void
-  dismiss?(): void
-  reportFailure?(message: string): void
 }
 
 interface Client {
@@ -39,13 +34,18 @@ interface Client {
   }
   slots: {
     inject(slot: string, run: () => Dispose): Dispose
-    register<P extends SlotProps>(options: { name: string; locale: string; id?: string; key?: string; order?: number }, render: ComponentType<P>): Dispose
+    register<P>(options: { name: string; locale: string; id?: string; key?: string; order?: number }, render: ComponentType<P>): Dispose
   }
   effect(body: () => Dispose): void
   inject(keys: string[], run: (ctx: Client) => void): void
-  remote: { $on(event: 'settings/document-updated', fn: (namespace: string) => void): Dispose }
+  remote: {
+    $on(event: 'settings/document-updated', fn: (namespace: string) => void): Dispose
+    $on(event: CatalogEvent, fn: () => void): Dispose
+    models: { catalog(): Promise<CatalogReply> }
+  }
   on(event: 'connection/reset', fn: () => void): Dispose
-  modelDirectories: { directoryFor(id: string): Directory }
+  pluginNavigation: { openBundle(name: string): void }
+  layout: { panelInfo: Source<{ activePanelId: string | null }>; selectPanel(id: null): void }
 }
 
 declare global {
@@ -55,7 +55,7 @@ declare global {
   }
 }
 
-const key = 'nexus-worker-models'
+const bundle = 'dsh-nexus'
 const locale = 'dsh.nexus'
 const maxCachedStores = 64
 
@@ -64,7 +64,6 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const PresetMenu = createPresetMenu(React)
     return { inject: ['slots', 'locale', 'remote'], apply(ctx) {
       ctx.effect(() => ctx.locale.register(locale, { zh, en }))
       // Inject one shared stylesheet in document.head instead of duplicating <style> per mounted slot.
@@ -104,120 +103,51 @@ window.__ModuleLoader__.load({
       const refresh = () => {
         for (const store of stores.values()) if (store.subscribers) void store.refresh()
       }
-      ctx.effect(() => ctx.remote.$on('settings/document-updated', namespace => {
-        if (namespace === 'subagent-model-selection-settings') refresh()
-      }))
-      ctx.on('connection/reset', refresh)
+      ctx.inject(['pluginNavigation', 'layout', 'remote.models'], scope => {
+        const catalog = modelCatalog(() => scope.remote.models.catalog())
+        const { Bar, Settings } = createSettings(React, catalog.directory, presetLocale,
+          text => scope.locale.resolveText(text), scope.locale.bind('model'))
+        const events: CatalogEvent[] = ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']
+        for (const event of events) scope.effect(() => scope.remote.$on(event, () => catalog.refresh()))
+        scope.effect(() => scope.remote.$on('settings/document-updated', namespace => {
+          catalog.refresh()
+          if (namespace === 'subagent-model-selection-settings') refresh()
+        }))
+        scope.on('connection/reset', () => { catalog.refresh(true); refresh() })
 
-      type Details = SlotProps & { store: SessionSettings }
-      function visible(component: ComponentType<Details>) {
-        return function NexusOnly(props: SlotProps) {
-          const selected = props.useProjection('agentPreset')
-          const recorded = props.useSessions(s => s.byId[props.sessionId]?.projectionValues?.agentPreset)
-          const child = props.useSessions(s => s.byId[props.sessionId]?.origin === 'subagent')
-          if (child || (selected ?? recorded) !== presetId) return null
-          return h(component, { ...props, key: props.sessionId, store: getStore(props.sessionId) })
+        // Consume a gear navigation once. Opening the same bundle later from Plugins
+        // edits the profile library alone, even if a Nexus session is still selected.
+        let origin: string | undefined
+        const back = () => scope.layout.selectPanel(null)
+        scope.effect(() => scope.layout.panelInfo.subscribe(() => {
+          if (scope.layout.panelInfo.getSnapshot().activePanelId !== 'plugins') origin = undefined
+        }))
+        function Configuration({ t }: { t: Translate }) {
+          const [session] = React.useState(() => origin)
+          React.useLayoutEffect(() => { origin = undefined }, [])
+          return h(Settings, { store: getStore(session ?? ''), t, back: session ? back : undefined })
         }
-      }
+        const config = 'plugins.bundle.config'
+        scope.slots.inject(config, () => scope.slots.register({ name: config, key: bundle, locale }, Configuration))
 
-      function useSessionStarted(props: SlotProps): boolean {
-        const selectable = props.useProjection('agentPresetSelectable')
-        const blank = props.useSessions(s => s.byId[props.sessionId]?.blank)
-        return selectable === false || selectable === 'started' || blank === false
-      }
-
-      function useSettings(store: SessionSettings, started = false) {
-        const state = React.useSyncExternalStore(store.subscribe, store.snapshot)
-        React.useLayoutEffect(() => store.mount(started), [store, started])
-        return state
-      }
-
-      function iconSvg(id: string, size: number, className: string) {
-        return h('svg', { width: size, height: size, className, 'data-icon': id, 'aria-hidden': true },
-          h('use', { href: '#' + id }))
-      }
-
-      function retry(store: SessionSettings, t: Translate, error: SettingsError, label: Label) {
-        const text = `${t(label)} · ${t(errorLabel[error])} · ${t('retry')}`
-        return h('button', { type: 'button', className: 'nexus-action', onClick: () => void store.refresh(), onContextMenu: noSystemMenu },
-          h('span', { className: 'nexus-truncate', role: 'status' }, text))
-      }
-
-      function LockedPresetBadge({ text, t }: { text: string; t: Translate }) {
-        return h('span', {
-          className: 'nexus-badge',
-          'aria-label': `${t('preset')}: ${text} (${t('lockedTag')})`,
-          onContextMenu: noSystemMenu,
-        },
-        iconSvg('dsw-icon-agent-preset-outline-regular', 15, 'nexus-preset-icon'),
-        h('span', { className: 'nexus-title' }, t('workers')),
-        h('span', { className: 'nexus-truncate' }, text))
-      }
-
-      function WorkerPreset(props: Details) {
-        const { store, t } = props
-        const started = useSessionStarted(props)
-        const { data, error, pending } = useSettings(store, started)
-        const [presetError, setPresetError] = React.useState(false)
-        const items = data?.presets.map(p => presetText(p, presetLocale)) ?? []
-        const active = items.find(p => p.id === (pending?.preset ?? data?.preset))
-        const saving = Boolean(pending && 'preset' in pending)
-        const text = !data ? t('loading') : saving ? t('saving') : active?.name ?? t(items.length ? 'missing' : 'none')
-        if (data?.locked || (started && data)) {
-          return h(LockedPresetBadge, { text, t })
-        }
-        return error && (!data || presetError) ? retry(store, t, error, 'workers') :
-          h(PresetMenu, { label: t('preset') + ': ' + text, current: active?.id, busy: saving || !data, items,
-            choose: preset => void store.load({ preset }).then(() => setPresetError(!!store.snapshot().error)) },
-            h('span', { className: 'nexus-title' }, t('workers')), h('span', { className: 'nexus-truncate' }, text))
-      }
-
-      const hero = 'conversation.hero.options'
-      const headerUtilities = 'conversation.session.header.utilities'
-      const menu = 'conversation.input.model.options'
-      ctx.slots.inject(hero, () => ctx.slots.register({ name: hero, id: 'nexus-worker', locale, order: -100 }, visible(WorkerPreset)))
-
-      ctx.inject(['modelDirectories'], scope => {
-        const { Header, Panel } = createModelPicker(React, text => scope.locale.resolveText(text), scope.locale.bind('model'), iconSvg)
-        const pane = 'conversation.input.model.pane'
-        function ModelControl(props: Details & { entry?: boolean; pane?: boolean }) {
-          const { store, t, entry, locked } = props
-          const mobile = props.useMobile()
-          const started = useSessionStarted(props)
-          const { data, pending, busy, error } = useSettings(store, started)
-          const directory = scope.modelDirectories.directoryFor(store.id)
-          const state = React.useSyncExternalStore(fn => directory.store.subscribe(fn), () => directory.store.getSnapshot())
-          const saving = !!pending && ('models' in pending || 'setting' in pending || 'reasoningEffort' in pending)
-          const { name: caption, effort } = data ? modelLabel(data, state, t) : { name: t(error ? 'retry' : 'loading') }
-          if (entry) return h('button', {
-            type: 'button', className: 'nexus-model-cell', role: 'menuitem', 'data-model-menu-pane': key,
-            disabled: !!locked, 'aria-haspopup': 'menu', 'aria-label': `${t('models')}: ${caption}`,
-            onClick: () => props.openPane?.({ key, title: t('models') }), onContextMenu: noSystemMenu,
-          }, h('span', { className: 'nexus-model-label' }, t('models')),
-          h('span', { className: 'nexus-model-value' }, caption), iconSvg('dsw-icon-chevron-right-outline-regular', 12, 'nexus-model-chevron'))
-          const target: PreferenceTarget = data ? targetFor(store, data, state, t, !!locked || !!pending) : {
-            locked: true, models: [], resets: [], change: async () => t('stale'),
+        function toolbar(header: boolean) {
+          return function NexusBar(props: SlotProps) {
+            const { sessionId, t } = props
+            const selected = props.useProjection('agentPreset')
+            const selectable = props.useProjection('agentPresetSelectable')
+            const session = props.useSessions(s => s.byId[sessionId])
+            const started = selectable === false || selectable === 'started' || session?.blank === false
+            const Portal = props.useDocumentPortal()
+            if (session?.origin === 'subagent' || (selected ?? session?.projectionValues?.agentPreset) !== presetId || header !== started) return null
+            return h(Bar, { key: sessionId, t, started, store: getStore(sessionId), Portal, open() {
+              origin = sessionId
+              scope.pluginNavigation.openBundle(bundle)
+            } })
           }
-          const common = { store, t, state, target, data, directory, mobile, busy, pending,
-            loadError: !data && error ? t(errorLabel[error]) : undefined }
-          if (props.pane) return h(Panel, { ...common, embedded: true, reportFailure: props.reportFailure, close: () => props.dismiss?.() })
-          return h(Header, { ...common, caption, effort, saving, useDocumentPortal: props.useDocumentPortal })
         }
-
-        function ActiveSessionBar(props: Details) {
-          const started = useSessionStarted(props)
-          const { data, error } = useSettings(props.store, started)
-          if (!data?.locked && !started) return null
-          if (error && !data) return retry(props.store, props.t, error, 'workers')
-          const preset = data?.presets.find(p => p.id === data.preset)
-          const text = preset ? presetText(preset, presetLocale).name : data?.preset ?? props.t('loading')
-          return h('div', { className: 'nexus-header-group', onContextMenu: noSystemMenu },
-            h(LockedPresetBadge, { text, t: props.t }), h(ModelControl, props))
-        }
-        scope.slots.inject(hero, () => scope.slots.register({ name: hero, id: key, locale, order: -90 }, visible(ModelControl)))
-        scope.slots.inject(headerUtilities, () => scope.slots.register({ name: headerUtilities, id: 'nexus-header', locale, order: -50 }, visible(ActiveSessionBar)))
-        scope.slots.inject(menu, () => scope.slots.register({ name: menu, id: key, locale }, visible(props => h(ModelControl, { ...props, entry: true }))))
-        scope.slots.inject(pane, () => scope.slots.register({ name: pane, key, locale }, visible(props => h(ModelControl, { ...props, pane: true }))))
+        const hero = 'conversation.hero.options', header = 'conversation.session.header.utilities'
+        scope.slots.inject(hero, () => scope.slots.register({ name: hero, id: 'nexus-profiles', locale, order: -100 }, toolbar(false)))
+        scope.slots.inject(header, () => scope.slots.register({ name: header, id: 'nexus-header', locale, order: -50 }, toolbar(true)))
       })
     } }
   },

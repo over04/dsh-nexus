@@ -6,7 +6,7 @@ import type { Change, SessionSettings, SettingsError } from './store.ts'
 export const errorLabel = {
   retry: 'network', stale: 'stale', locked: 'locked', unavailable: 'unavailable', session: 'session',
   models: 'removed', effort: 'unsupported', preset: 'missing', invalid: 'invalid', response: 'response',
-  storage: 'storage', access: 'access', unconfirmed: 'unconfirmed',
+  storage: 'storage', access: 'access', unconfirmed: 'unconfirmed', duplicate: 'duplicate', last: 'last',
 } as const satisfies Record<SettingsError, Label>
 
 export interface Source<T> {
@@ -27,7 +27,8 @@ export interface DirectoryState {
 // Deliberately read-only: directory.select() would change the main conversation.
 export interface Directory { store: Source<DirectoryState>; load(): Promise<unknown> }
 export type Translate = (key: Label) => string
-export type Edit = { kind: 'toggle'; route: Route } | { kind: 'parent' | 'default' }
+export type Edit = { kind: 'toggle' | 'primary'; route: Route } | { kind: 'parent' | 'default' }
+  | { kind: 'configure'; route: Route; primary: boolean; effort?: string; scenario?: string }
   | { kind: 'effort'; route: Route; effort?: string } | { kind: 'scenario'; route: Route; scenario: string }
 export interface PreferenceTarget {
   locked: boolean; models: readonly Route[]
@@ -118,7 +119,8 @@ export function targetFor(store: SessionSettings, data: Snapshot, state: Directo
       // Reopening a pane refreshes the store. Wait for that GET, but never overwrite a newer revision.
       if (store.snapshot().busy && !store.snapshot().pending) await store.load()
       const live = store.snapshot()
-      if (locked || live.busy || live.data?.revision !== data.revision) return t('stale')
+      if (locked || live.busy || live.data?.revision !== data.revision || live.data?.profileId !== data.profileId
+        || live.data?.library?.revision !== data.library?.revision) return t('stale')
       let change: Change
       if (edit.kind === 'toggle') {
         const route = { provider: edit.route.provider, model: edit.route.model }
@@ -131,6 +133,18 @@ export function targetFor(store: SessionSettings, data: Snapshot, state: Directo
         if (!checked && ready(state) && saved && !model?.reasoning?.efforts.some(row => row.id === saved)) {
           change.setting = { ...route, reasoningEffort: '' }
         }
+      } else if (edit.kind === 'configure') {
+        const { route, effort, scenario } = edit
+        if (!contains(models, route) || !modelOf(state, route)) return t('removed')
+        if (scenario !== undefined && scenario.length > maxScenarioLength) return t('invalid')
+        if (effort !== undefined && !effortOptions(data, state, t, route).some(row => (row.id ?? '') === effort)) return t('unsupported')
+        if (!edit.primary && effort === undefined && scenario === undefined) return
+        change = {}
+        if (edit.primary) change.models = [route, ...models.filter(r => !sameRoute(r, route))]
+        if (effort !== undefined || scenario !== undefined) change.setting = { ...route, reasoningEffort: effort, scenario: scenario?.trim() }
+      } else if (edit.kind === 'primary') {
+        if (!contains(models, edit.route) || !modelOf(state, edit.route)) return t('removed')
+        change = { models: [edit.route, ...models.filter(r => !sameRoute(r, edit.route))] }
       } else if (edit.kind === 'effort') {
         const { provider, model } = edit.route
         if (!effortOptions(data, state, t, edit.route).some(row => row.id === edit.effort)) return t('unsupported')

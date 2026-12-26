@@ -45,20 +45,43 @@ export interface ModelChange {
   setting?: ModelSetting
 }
 
-export interface GlobalDefaults extends ModelPreference { preset: string }
+export interface GlobalDefaults extends ModelPreference { preset: string; dispatchLimit?: number }
+export type ConfigChange = ModelChange & { preset?: string; dispatchLimit?: number | null }
+
+export function isDispatchValue(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+// A Nexus profile is a named configuration, not a DSH agent preset (the preset field).
+export const initialProfileId = 'initial'
+export const maxProfileName = 64
+export interface Profile extends GlobalDefaults { id: string; name: string }
+export interface ProfileLibrary { revision: number; defaultId: string; profiles: Profile[] }
+export type ProfileAction = { kind: 'create' | 'rename'; name: string } | { kind: 'use'; id: string }
+  | { kind: 'delete' | 'default' }
+
+export function profileById(library: ProfileLibrary, id = library.defaultId) {
+  return library.profiles.find(row => row.id === id)
+}
 
 export interface Choice extends GlobalDefaults {
+  profileId?: string
   revision: number
+  /** Lifetime total, independent of the bounded worker ledger and profile revisions. */
+  dispatchCount?: number
   workers?: WorkerRecord[]
   workerModes?: Record<string, WorkerMode>
 }
 
 export interface Snapshot extends GlobalDefaults {
+  profileId?: string
+  library?: ProfileLibrary
   revision: number
   presets: Preset[]
   defaultModel?: Route
   locked: boolean
   activeWorkers?: number
+  dispatchCount?: number
 }
 
 const workerNamePattern = /^[a-z][a-z0-9-]{0,31}$/
@@ -124,6 +147,25 @@ export function modelPreference(current: ModelPreference, change: ModelChange = 
     ...(!models.length && followParent ? { followParent: true } : {}) }
 }
 
+// A missing patch field keeps the cap; null explicitly restores unlimited dispatch.
+export function configOf(current: GlobalDefaults, change: ConfigChange = {}): GlobalDefaults {
+  const limit = change.dispatchLimit === undefined ? current.dispatchLimit : change.dispatchLimit
+  return { preset: change.preset ?? current.preset, ...modelPreference(current, change),
+    ...(limit == null ? {} : { dispatchLimit: limit }) }
+}
+
+export function matchesConfig(expected: GlobalDefaults, after: GlobalDefaults) {
+  if (expected.dispatchLimit !== after.dispatchLimit) return false
+  const actual = modelPreference(after)
+  const { models, modelSettings = [] } = modelPreference(expected)
+  return after.preset === expected.preset && after.models.length === models.length && models.every((route, i) => sameRoute(route, after.models[i]))
+    && !!after.followParent === !!expected.followParent && after.reasoningEffort === expected.reasoningEffort
+    && modelSettings.length === (actual.modelSettings?.length ?? 0) && modelSettings.every(row => {
+      const found = settingFor(actual, row)
+      return found && found.reasoningEffort === row.reasoningEffort && found.scenario === row.scenario
+    })
+}
+
 export function isModelSetting(value: unknown): value is ModelSetting {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const row = value as Record<string, unknown>
@@ -140,7 +182,11 @@ export function parseGlobalDefaults(raw: string | null | undefined): GlobalDefau
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { preset: '', models: [] }
-    const obj = parsed as Record<string, unknown>
+    const stored = parsed as Record<string, unknown>
+    const selected: unknown = Array.isArray(stored.profiles)
+      ? stored.profiles.find(item => item?.id === stored.defaultId) : stored
+    if (!selected || typeof selected !== 'object') return { preset: '', models: [] }
+    const obj = selected as Record<string, unknown>
     const preset = typeof obj.preset === 'string' ? obj.preset : ''
     const models = Array.isArray(obj.models)
       ? uniqueRoutes(obj.models.filter((item): item is Route =>
@@ -151,18 +197,15 @@ export function parseGlobalDefaults(raw: string | null | undefined): GlobalDefau
     const effort = typeof obj.reasoningEffort === 'string' ? obj.reasoningEffort : undefined
     const modelSettings = Array.isArray(obj.modelSettings) ? obj.modelSettings.filter(isModelSetting)
       .filter((row, i, all) => all.findIndex(other => sameRoute(row, other)) === i) : []
-    return { preset, ...modelPreference({ models, modelSettings, reasoningEffort: effort, followParent: obj.followParent === true }) }
+    return { preset, ...modelPreference({ models, modelSettings, reasoningEffort: effort, followParent: obj.followParent === true }),
+      ...(isDispatchValue(obj.dispatchLimit) ? { dispatchLimit: obj.dispatchLimit } : {}) }
   } catch {
     return { preset: '', models: [] }
   }
 }
 
 export function serializeGlobalDefaults(defaults: GlobalDefaults): string {
-  const payload: GlobalDefaults = {
-    preset: defaults.preset,
-    ...modelPreference({ ...defaults, models: uniqueRoutes(defaults.models) }),
-  }
-  return JSON.stringify(payload)
+  return JSON.stringify(configOf({ ...defaults, models: uniqueRoutes(defaults.models) }))
 }
 
 export function initialChoice(
@@ -175,8 +218,7 @@ export function initialChoice(
   const preset = defaults.preset && has(defaults.preset) ? defaults.preset : has('standard') ? 'standard' : presets[0]?.id ?? ''
   const models = defaults.models.filter(r => contains(available, r))
   return {
-    preset,
-    ...modelPreference(defaults, { models, followParent: defaults.followParent }),
+    ...configOf(defaults, { preset, models, followParent: defaults.followParent }),
     revision: 0,
   }
 }

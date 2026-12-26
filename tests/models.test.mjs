@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply } from '../lib/index.js'
+import { limitFromInput } from '../src/client/canvas.ts'
+import { profileOptions } from '../src/client/settings.ts'
+import { modelCatalog } from '../src/client/catalog.ts'
 import { effortOptions, modelGroups, modelSummary, targetFor } from '../src/client/models.ts'
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
 import { initialChoice, maxScenarioLength, parseGlobalDefaults, settingFor } from '../src/shared.ts'
@@ -172,8 +175,8 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
         isModelInCatalog: async (provider, model) => host.catalog.some(r => r.provider === provider && r.model === model),
       }
     },
-    agents: { get: id => !host.cold && id === agent.id ? agent : undefined, turnBoundaryOf: () => ({ lastTurn: 0 }) },
-    agentPresets: { list: async () => base.presets, composedPreset: () => 'nexus' },
+    agents: { get: id => !host.cold && id === agent.id ? agent : undefined, turnBoundaryOf: () => ({ lastTurn: host.started ? 1 : 0 }) },
+    agentPresets: { list: async () => host.presets ?? base.presets, composedPreset: () => 'nexus' },
     connection: { fetch: { register: spec => { host.fetch = spec.fetch } } },
     tools: { get: () => ({}) },
     sessionProjections: { register: async definition => {
@@ -182,7 +185,11 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
     } },
     subagents: {
       rootOf: value => value, resolveMaxDepth: () => 2,
-      startActivation: async args => { launches.push(args); return { childId: args.childId, name: 'worker-' + launches.length } },
+      startActivation: async args => {
+        const n = launches.push(args)
+        await host.beforeStart?.(args)
+        return { childId: args.childId, name: 'worker-' + n }
+      },
     },
     storageDomain: { open: async () => ({
       global: { get: () => host.defaults, set: async value => {
@@ -194,6 +201,9 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
     }) },
   })
   host.models = () => host.api.models(agent)
+  host.workerEvent = (event, stopReason) => events.get('subagent/' + event)({
+    id: launches.at(-1).childId, parentSessionId: agent.id, stopReason,
+  })
   host.preStep = () => events.get('agent/pre-step')({ agent }, () => {})
   host.start = job => host.api.start(agent, { description: 'task', prompt: 'task', ...job }, new AbortController().signal)
   host.request = change => host.fetch(new Request('http://local/?sessionId=s', change ? {
@@ -203,6 +213,333 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
   host.ok = async change => { const r = await host.request(change); assert.equal(r.status, 200); return r.json() }
   return host
 }
+
+function settingsFor(host, sessionId = 's') {
+  return new SessionSettings(sessionId, (url, init) => host.fetch(new Request(new URL(url, 'http://local'), init)))
+}
+const profile = (kind, arg = {}) => ({ profile: { kind, ...arg } })
+async function applyOk(store, change) {
+  await store.load(change)
+  const { data, error } = store.snapshot()
+  assert.equal(error, undefined, JSON.stringify({ change, error }))
+  return data
+}
+
+test('派发上限按成功新建计数，失败释放，并行请求不能重复使用最后一个名额', async () => {
+  const host = await setup()
+  await host.ok({ dispatchLimit: 1 })
+  host.beforeStart = async () => { throw new Error('activation failed') }
+  await assert.rejects(host.start(), /activation failed/)
+  assert.equal((await host.ok()).dispatchCount, 0)
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers()
+  host.beforeStart = () => { entered.resolve(); return gate.promise }
+  const pending = host.start()
+  await entered.promise
+  host.beforeStart = undefined
+  try { await assert.rejects(host.start(), /dispatch limit/i) }
+  finally { gate.resolve(); assert.equal((await pending).remaining, 0) }
+  assert.equal(host.launches.length, 2)
+  assert.equal((await host.ok()).dispatchCount, 1)
+  await assert.rejects(host.start(), /dispatch limit/i)
+})
+
+test('派发上限校验、零额度、开局后下调和解除不重置用量', async () => {
+  const host = await setup()
+  const initial = await host.ok()
+  assert.equal(initial.dispatchLimit, undefined)
+  assert.equal(initial.dispatchCount, 0)
+  for (const dispatchLimit of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '2', true, [], {}]) {
+    assert.equal((await host.request({ dispatchLimit })).status, 400)
+  }
+  assert.equal((await host.request({ dispatchLimit: 1, dispatchCount: 0 })).status, 400)
+  assert.deepEqual(await host.ok(), initial)
+  await host.ok({ dispatchLimit: 0 })
+  await assert.rejects(host.start(), /dispatch limit/i)
+  assert.equal(host.launches.length, 0)
+  host.started = true
+  const raised = await host.ok({ dispatchLimit: 2 })
+  assert.equal(raised.locked, true)
+  assert.equal((await host.start()).remaining, 1)
+  await host.start()
+  assert.equal((await host.ok({ dispatchLimit: 1 })).dispatchCount, 2)
+  await assert.rejects(host.start(), /dispatch limit/i)
+  assert.equal((await host.ok({ dispatchLimit: null })).dispatchLimit, undefined)
+  assert.equal(parseGlobalDefaults(host.defaults).dispatchLimit, undefined)
+  await host.start()
+  assert.equal((await host.ok()).dispatchCount, 3)
+})
+
+test('派发上限随预设切换，累计用量与预设库和新会话隔离', async () => {
+  const host = await setup()
+  const session = settingsFor(host), page = settingsFor(host, '')
+  await applyOk(session)
+  const first = await applyOk(session, { dispatchLimit: 2 })
+  await host.start()
+  const second = await applyOk(session, profile('create', { name: '审查' }))
+  assert.equal(second.dispatchLimit, 2)
+  assert.equal(second.dispatchCount, 1)
+  await applyOk(session, { dispatchLimit: 0 })
+  const library = await applyOk(page)
+  assert.equal(library.dispatchLimit, 2)
+  assert.equal(library.dispatchCount, undefined)
+  page.browse(second.profileId)
+  assert.equal(page.snapshot().data.dispatchLimit, 0)
+  await applyOk(page, { dispatchLimit: 3 })
+  const detached = await applyOk(session)
+  assert.equal(detached.dispatchLimit, 0)
+  assert.equal(profileOptions(detached, t, t).name, 'custom')
+  await applyOk(session, { dispatchLimit: 1 })
+  assert.equal((await applyOk(page)).dispatchLimit, 3)
+  await assert.rejects(host.start(), /dispatch limit/i)
+  host.started = true
+  const switched = await applyOk(session, profile('use', { id: first.profileId }))
+  assert.equal(switched.dispatchLimit, 2)
+  assert.equal(switched.dispatchCount, 1)
+  assert(switched.library.profiles.every(row => !('dispatchCount' in row)))
+  await host.start()
+  await assert.rejects(host.start(), /dispatch limit/i)
+  const fresh = await setup({ defaults: host.defaults })
+  const inherited = await fresh.ok()
+  assert.equal(inherited.dispatchLimit, 2)
+  assert.equal(inherited.dispatchCount, 0)
+  session.dispose(); page.dispose()
+})
+
+test('派发上限独立回读拒绝错值、未清除和畸形计数', async () => {
+  for (const [dispatchLimit, read, expected] of [
+    [0, {}, 'unconfirmed'], [2, { dispatchLimit: 3 }, 'unconfirmed'],
+    [null, { dispatchLimit: 1 }, 'unconfirmed'], [null, {}, undefined],
+    [0, { dispatchLimit: 0, dispatchCount: 2 }, undefined],
+    [0, { dispatchLimit: -1 }, 'response'], [0, { dispatchLimit: 0, dispatchCount: 1.5 }, 'response'],
+  ]) {
+    let submitted = false
+    const store = new SessionSettings('s', async (_, init) => {
+      if (init.method === 'POST') {
+        submitted = true
+        return Response.json({ ...base, revision: 1, dispatchLimit: dispatchLimit ?? undefined, dispatchCount: 1 })
+      }
+      return Response.json(submitted ? { ...base, revision: 1, dispatchCount: 1, ...read }
+        : { ...base, dispatchLimit: 1, dispatchCount: 1 })
+    })
+    await applyOk(store)
+    await store.load({ dispatchLimit })
+    assert.equal(store.snapshot().error, expected)
+    store.dispose()
+  }
+})
+
+test('派发上限独立于 32 条结果账本，完成、续用或冷恢复不重置', async () => {
+  const host = await setup()
+  await host.ok({ dispatchLimit: 33 })
+  for (let i = 0; i < 33; i++) {
+    await host.start()
+    host.workerEvent('end', 'completed')
+  }
+  const ended = await host.ok()
+  assert.equal(ended.activeWorkers, 0)
+  assert.equal(ended.dispatchCount, 33)
+  assert.equal(host.rows.get('s').workers.length, 32)
+  await assert.rejects(host.start(), /dispatch limit/i)
+  host.workerEvent('start')
+  const resumed = await host.ok()
+  assert.equal(resumed.activeWorkers, 1)
+  assert.equal(resumed.dispatchCount, 33)
+  const cold = await setup({ defaults: host.defaults, saved: structuredClone(host.rows.get('s')) })
+  cold.cold = true
+  const restored = await cold.ok()
+  assert.equal(restored.dispatchCount, 33)
+  assert.equal(restored.dispatchLimit, 33)
+  await assert.rejects(cold.start(), /dispatch limit/i)
+  assert.equal(cold.launches.length, 0)
+})
+
+test('画布限额输入与编辑弹窗整笔保存默认项、档位和场景', async () => {
+  assert.equal(limitFromInput(''), null)
+  assert.equal(limitFromInput('0'), 0)
+  assert.equal(limitFromInput(' 42 '), 42)
+  for (const value of ['-1', '1.2', '3e2', '10x', '999999999999999999']) assert.equal(limitFromInput(value), undefined)
+  const host = await setup(), store = settingsFor(host)
+  await applyOk(store)
+  const before = await applyOk(store, { models: [b, a], dispatchLimit: 2 })
+  const edit = change => targetFor(store, store.snapshot().data, ready, t, false).change({ kind: 'configure', route: a, primary: true, ...change })
+  assert.equal(await edit({ effort: 'not-found' }), 'unsupported')
+  assert.equal(await edit({ effort: 'high', scenario: ' 代码检查 ' }), undefined)
+  const after = store.snapshot().data
+  assert.equal(after.revision, before.revision + 1)
+  assert.deepEqual(after.models, [a, b])
+  assert.equal(after.dispatchLimit, 2)
+  assert.deepEqual(settingFor(after, a), { ...a, reasoningEffort: 'high', scenario: '代码检查' })
+  store.dispose()
+})
+
+test('独立插件页无需会话即可增删改预设、指定默认项，浏览与改名不改变当前会话', async () => {
+  const host = await setup()
+  host.presets = [...base.presets, { id: 'ptc' }]
+  host.cold = true
+  const page = settingsFor(host, '')
+  const first = await applyOk(page)
+  assert.equal(first.preset, 'standard')
+  assert.equal(first.library.profiles.length, 1)
+  await applyOk(page, profile('rename', { name: ' 基准 ' }))
+  const created = await applyOk(page, profile('create', { name: '开发' }))
+  assert.notEqual(created.profileId, first.profileId)
+  assert.equal(created.library.defaultId, first.profileId)
+  await applyOk(page, { preset: 'ptc' })
+  await applyOk(page, { models: [b, a] })
+  await applyOk(page, { setting: { ...a, scenario: '读代码', reasoningEffort: 'high' } })
+  await applyOk(page, profile('default'))
+  page.browse(first.profileId)
+  assert.equal(page.snapshot().data.preset, 'standard')
+  assert.deepEqual(page.snapshot().data.models, [])
+  assert.equal(host.rows.size, 0)
+  assert.equal(host.resumes, undefined)
+  host.cold = false
+  const session = settingsFor(host)
+  const live = await applyOk(session)
+  assert.equal(live.profileId, created.profileId)
+  assert.equal(live.preset, 'ptc')
+  assert.deepEqual(live.models, [b, a])
+  const original = structuredClone(host.rows.get('s'))
+  page.browse(created.profileId)
+  await applyOk(page, profile('rename', { name: '审查' }))
+  await applyOk(page, { models: [], followParent: true })
+  const last = await applyOk(page, profile('delete'))
+  assert.equal(last.profileId, first.profileId)
+  assert.equal(last.library.defaultId, first.profileId)
+  assert.equal(last.library.profiles[0].name, '基准')
+  assert.deepEqual(host.rows.get('s'), original)
+  await page.load(profile('delete'))
+  assert.equal(page.snapshot().error, 'last')
+  const detached = await applyOk(session)
+  assert.equal(profileOptions(detached, t, t).name, 'custom')
+  assert.deepEqual(detached.models, [b, a])
+  await applyOk(session, { setting: { ...a, scenario: '新的场景' } })
+  assert.deepEqual(parseGlobalDefaults(host.defaults).models, [])
+  const clone = await applyOk(session, profile('create', { name: '恢复' }))
+  assert.equal(settingFor(clone, a).scenario, '新的场景')
+  assert.notEqual(clone.profileId, created.profileId)
+  page.dispose(); session.dispose()
+})
+
+test('切换整套预设隔离草稿、场景、档位和默认模型，保留账本并遵守运行模式锁定', async () => {
+  const host = await setup()
+  host.presets = [...base.presets, { id: 'ptc' }]
+  const session = settingsFor(host)
+  const first = await applyOk(session)
+  await applyOk(session, { models: [a, b] })
+  await applyOk(session, { setting: { ...a, scenario: '基础', reasoningEffort: 'high' } })
+  session.setScenarioDraft(a, '尚未保存')
+  const second = await applyOk(session, profile('create', { name: 'Review' }))
+  assert.equal(session.scenarioDraft(a), undefined)
+  assert.deepEqual(second.models, [a, b])
+  const edit = action => targetFor(session, session.snapshot().data, ready, t, false).change(action)
+  assert.equal(await edit({ kind: 'primary', route: b }), undefined)
+  assert.equal(await edit({ kind: 'primary', route: c }), 'removed')
+  await applyOk(session, { setting: { ...a, scenario: '审查', reasoningEffort: 'adaptive-x' } })
+  await host.start()
+  assert.equal(host.launches.at(-1).agentOptions.provider, b.provider)
+  const ledger = structuredClone(host.rows.get('s').workers)
+  const third = await applyOk(session, profile('create', { name: '命令' }))
+  await applyOk(session, { preset: 'ptc' })
+  const restore = await applyOk(session, profile('use', { id: first.profileId }))
+  assert.equal(restore.preset, 'standard')
+  assert.deepEqual(restore.models, [a, b])
+  assert.equal(settingFor(restore, a).reasoningEffort, 'high')
+  assert.equal(session.scenarioDraft(a), '尚未保存')
+  assert.deepEqual(host.rows.get('s').workers, ledger)
+  assert.equal(restore.library.defaultId, first.profileId)
+  host.started = true
+  await session.load(profile('use', { id: third.profileId }))
+  assert.equal(session.snapshot().error, 'locked')
+  const options = profileOptions(session.snapshot().data, t, t)
+  assert.equal(options.items.find(p => p.id === third.profileId).disabled, true)
+  const active = await applyOk(session, profile('use', { id: second.profileId }))
+  assert.deepEqual(active.models, [b, a])
+  assert.equal(settingFor(active, a).scenario, '审查')
+  assert.equal(settingFor(active, a).reasoningEffort, 'adaptive-x')
+  assert.equal(active.locked, true)
+  assert.deepEqual(await host.models(), [b, { ...a, scenario: '审查' }])
+  assert.deepEqual(host.rows.get('s').workers, ledger)
+  session.dispose()
+})
+
+test('预设版本冲突、重名、失效模型、非法混合写入和存储失败均不留下部分选择', async () => {
+  const host = await setup()
+  const session = settingsFor(host)
+  const page = settingsFor(host, '')
+  const initial = await applyOk(session)
+  await applyOk(page)
+  const created = await applyOk(page, profile('create', { name: 'Code' }))
+  await applyOk(page, { models: [b] })
+  await session.load(profile('rename', { name: 'stale' }))
+  assert.equal(session.snapshot().error, 'stale')
+  const before = host.defaults
+  for (const [change, expected] of [[profile('create', { name: ' CODE ' }), 'duplicate'],
+    [profile('rename', { name: '  ' }), 'invalid'], [profile('rename', { name: 'x'.repeat(65) }), 'invalid'],
+    [{ ...profile('delete'), models: [] }, 'invalid'], [profile('use', { id: 'not-here' }), 'stale']]) {
+    await session.load(change)
+    assert.equal(session.snapshot().error, expected)
+  }
+  host.catalog = [a]
+  await session.load(profile('use', { id: created.profileId }))
+  assert.equal(session.snapshot().error, 'models')
+  host.rejectDefaults = true
+  await session.load(profile('create', { name: '失败' }))
+  assert.equal(session.snapshot().error, 'storage')
+  assert.equal(session.snapshot().data.profileId, initial.profileId)
+  assert.equal(host.rows.get('s').revision, initial.revision)
+  assert.equal(host.defaults, before)
+  session.dispose(); page.dispose()
+})
+
+test('独立修改预设后，旧会话显示自定义且不会覆盖刚保存的配置，重新选择才整套应用', async () => {
+  const host = await setup()
+  const session = settingsFor(host), page = settingsFor(host, '')
+  const initial = await applyOk(session)
+  await applyOk(page)
+  await applyOk(page, { models: [a] })
+  const prior = await applyOk(session)
+  assert.equal(profileOptions(prior, t, t).name, 'custom')
+  assert.equal(profileOptions(prior, t, t).current, undefined)
+  await applyOk(session, { models: [b] })
+  assert.deepEqual((await applyOk(page)).models, [a])
+  const applied = await applyOk(session, profile('use', { id: initial.profileId }))
+  assert.equal(profileOptions(applied, t, t).current, initial.profileId)
+  assert.deepEqual(applied.models, [a])
+  session.dispose(); page.dispose()
+})
+
+test('切换预设的异步校验期间如果运行模式锁定，既不应用模型也不改变预设', async () => {
+  const host = await setup()
+  host.presets = [...base.presets, { id: 'ptc' }]
+  const session = settingsFor(host)
+  const baseProfile = await applyOk(session)
+  const next = await applyOk(session, profile('create', { name: 'PTC' }))
+  await applyOk(session, { preset: 'ptc', models: [b] })
+  await applyOk(session, profile('use', { id: baseProfile.profileId }))
+  host.resolve = async cfg => { host.started = true; return cfg }
+  await session.load(profile('use', { id: next.profileId }))
+  assert.equal(session.snapshot().error, 'locked')
+  assert.equal(session.snapshot().data.profileId, baseProfile.profileId)
+  assert.deepEqual(session.snapshot().data.models, [])
+  session.dispose()
+})
+
+test('插件页模型目录不依赖会话，断线重连后忽略前一代的迟到目录', async () => {
+  const pending = []
+  const catalog = modelCatalog(() => new Promise(resolve => pending.push(resolve)))
+  const { store } = catalog.directory
+  const off = store.subscribe(() => {})
+  catalog.refresh(true)
+  pending[1]({ ok: true, value: { groups } })
+  await Promise.resolve()
+  pending[0]({ ok: true, value: { groups: [] } })
+  await Promise.resolve()
+  assert.deepEqual(store.getSnapshot(), ready)
+  off(); catalog.refresh(true)
+  assert.equal(store.getSnapshot().status, 'idle')
+  assert.equal(pending.length, 2)
+})
 
 test('未启用时可单独设置，同名模型互不影响，停用和恢复不丢使用场景', async () => {
   const host = await setup()

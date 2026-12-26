@@ -204,7 +204,7 @@ async function verify(ctx, agent, adapter) {
   assert.deepEqual(effortOptions(initial, state, String), [])
   assert.equal((await request({ revision: initial.revision, preset: 'nexus' }, 422)).error, 'preset')
 
-  // Use the same action target as both entries. No subagent model authorization is configured.
+  // Use the settings panel's model actions. No subagent model authorization is configured.
   await choose({ kind: 'toggle', route: available[0].route })
   assert.deepEqual(store.snapshot().data.models, [route])
   assert.deepEqual(effortOptions(store.snapshot().data, state, String).map(level => level.id), ['deep', 'fast'])
@@ -313,7 +313,7 @@ async function verify(ctx, agent, adapter) {
   assert(prompt.includes('wait silently for native notifications'))
   assert(prompt.includes('get_subagent_result'))
   assert(!/end your turn/i.test(prompt))
-  assert(!assembled.contexts.some(c => c.name.startsWith('nexus:')))
+  assert(assembled.contexts.filter(c => c.name.startsWith('nexus:')).every(c => c.name === 'nexus:dispatch-limit' || c.name === 'nexus:dispatch-balance'))
   assert.equal((await ctx.nexusDispatch.result(agent, 'reader')).text, 'worker OK')
   assert.equal((await request()).locked, true)
   assert.equal((await request({ revision: saved.revision, preset: target }, 409)).error, 'locked')
@@ -350,6 +350,8 @@ async function verify(ctx, agent, adapter) {
     }
   }
 
+  // Returning from the other sessions remounts the bar and refreshes the library revision.
+  await store.refresh()
   await choose({ kind: 'parent' })
   assert.equal(store.snapshot().data.followParent, true)
   assert.deepEqual(store.snapshot().data.models, [])

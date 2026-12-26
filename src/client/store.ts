@@ -1,9 +1,9 @@
-import { isModelSetting, modelPreference, path, sameRoute, settingFor } from '../shared.ts'
-import type { ModelChange, Snapshot, Route, Preset } from '../shared.ts'
+import { configOf, isDispatchValue, isModelSetting, matchesConfig, maxProfileName, path, profileById, sameRoute } from '../shared.ts'
+import type { ConfigChange, ProfileAction, ProfileLibrary, Snapshot, Route, Preset } from '../shared.ts'
 
-export type Change = ModelChange & { preset?: string }
+export type Change = ConfigChange & { profile?: ProfileAction }
 export type SettingsError = 'retry' | 'stale' | 'locked' | 'unavailable' | 'session' | 'models' | 'effort' | 'preset'
-  | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed'
+  | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed' | 'duplicate' | 'last'
 type LoadState = { data?: Snapshot; busy: boolean; pending?: Change; error?: SettingsError }
 type Outcome = { data: Snapshot; error?: never } | { error: SettingsError; data?: never }
 export type Transport = (input: string, init: RequestInit) => Promise<Response>
@@ -26,18 +26,30 @@ function preset(value: unknown): value is Preset {
   return record(value) && typeof value.id === 'string' && (value.name === undefined || typeof value.name === 'string')
     && (value.description === undefined || typeof value.description === 'string')
 }
-function valid(value: unknown): value is Snapshot {
-  return record(value) && typeof value.preset === 'string' && typeof value.revision === 'number'
-    && Number.isSafeInteger(value.revision) && value.revision >= 0 && typeof value.locked === 'boolean'
-    && Array.isArray(value.models) && value.models.every(route)
+function preference(value: Record<string, unknown>) {
+  return typeof value.preset === 'string' && Array.isArray(value.models) && value.models.every(route)
+    && (value.dispatchLimit === undefined || isDispatchValue(value.dispatchLimit))
     && value.models.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)
     && (value.modelSettings === undefined || (Array.isArray(value.modelSettings) && value.modelSettings.every(isModelSetting)
       && value.modelSettings.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)))
     && (!value.followParent || !value.models.length) && (!value.reasoningEffort || value.models.length === 1)
-    && Array.isArray(value.presets) && value.presets.every(preset)
-    && (value.defaultModel === undefined || route(value.defaultModel))
     && (value.followParent === undefined || typeof value.followParent === 'boolean')
     && (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string')
+}
+function validLibrary(library: unknown): library is ProfileLibrary {
+  return record(library) && typeof library.revision === 'number' && Number.isSafeInteger(library.revision) && library.revision >= 0
+    && Array.isArray(library.profiles) && library.profiles.every(p => record(p) && typeof p.id === 'string' && !!p.id
+      && typeof p.name === 'string' && p.name.length <= maxProfileName && preference(p))
+    && library.profiles.some(p => p.id === library.defaultId)
+    && new Set(library.profiles.map(p => p.id)).size === library.profiles.length
+}
+function valid(value: unknown): value is Snapshot {
+  return record(value) && preference(value) && typeof value.revision === 'number'
+    && Number.isSafeInteger(value.revision) && value.revision >= 0 && typeof value.locked === 'boolean'
+    && (value.library === undefined ? value.profileId === undefined : (validLibrary(value.library) && typeof value.profileId === 'string'))
+    && Array.isArray(value.presets) && value.presets.every(preset)
+    && (value.defaultModel === undefined || route(value.defaultModel))
+    && (value.dispatchCount === undefined || isDispatchValue(value.dispatchCount))
     && (value.activeWorkers === undefined || Number.isSafeInteger(value.activeWorkers))
 }
 
@@ -45,7 +57,7 @@ function problem(status: number, value: unknown): SettingsError {
   const code = record(value) ? value.error : undefined
   if (status === 401 || status === 403) return 'access'
   if (status === 409 && (code === 'locked' || code === 'stale' || code === 'session')) return code
-  if (status === 422 && (code === 'models' || code === 'effort' || code === 'preset')) return code
+  if (status === 422 && (code === 'models' || code === 'effort' || code === 'preset' || code === 'duplicate' || code === 'last')) return code
   if (status === 400 || status === 415 || status === 422) return 'invalid'
   if (status === 503 && code === 'storage') return 'storage'
   return 'unavailable'
@@ -53,17 +65,33 @@ function problem(status: number, value: unknown): SettingsError {
 
 // A revision increase alone is not an acknowledgement: both the route order and the exact
 // provider matter, including when two providers publish identical names and model IDs.
-function confirms(before: Snapshot, change: Change, after: Snapshot, revision = before.revision + 1) {
-  const expected = modelPreference(before, change)
-  const actual = modelPreference(after)
-  const { models, modelSettings = [] } = expected
-  return after.revision === revision && after.preset === (change.preset ?? before.preset)
-    && after.models.length === models.length && models.every((route, i) => sameRoute(route, after.models[i]))
-    && !!after.followParent === !!expected.followParent && after.reasoningEffort === expected.reasoningEffort
-    && modelSettings.length === (actual.modelSettings?.length ?? 0) && modelSettings.every(row => {
-      const found = settingFor(actual, row)
-      return found && found.reasoningEffort === row.reasoningEffort && found.scenario === row.scenario
-    })
+function confirms(before: Snapshot, change: Change, after: Snapshot, standalone: boolean) {
+  if (after.revision !== before.revision + 1) return false
+  const op = change.profile
+  const prev = before.library, book = after.library
+  if (prev) {
+    if (!book || !after.profileId) return false
+    const selected = profileById(book, after.profileId)
+    const source = profileById(prev, before.profileId)
+    const linked = source && matchesConfig(source, before)
+    const writesBook = op?.kind !== 'use' && (op || linked)
+    if (writesBook && book.revision !== prev.revision + 1) return false
+    if (!writesBook && (op || !source) && book.revision !== prev.revision) return false
+    if (!op && linked && (!selected || !matchesConfig(selected, after))) return false
+    if (op?.kind === 'use') {
+      const expected = profileById(prev, op.id)
+      return !!expected && after.profileId === op.id && matchesConfig(expected, after)
+    }
+    if (op?.kind === 'create') return !!selected && !profileById(prev, selected.id) && selected.name === op.name.trim()
+      && matchesConfig(before, selected) && matchesConfig(before, after)
+    if (op?.kind === 'delete') return !profileById(book, before.profileId) && (standalone
+      ? !!selected && selected.id === book.defaultId && matchesConfig(selected, after)
+      : after.profileId === before.profileId && matchesConfig(before, after))
+    if (before.profileId !== after.profileId) return false
+    if (op?.kind === 'rename' && selected?.name !== op.name.trim()) return false
+    if (op?.kind === 'default' && book.defaultId !== after.profileId) return false
+  } else if (op) return false
+  return matchesConfig(configOf(before, change), after)
 }
 
 function mergeChange(base: Change | undefined, next: Change): Change {
@@ -75,7 +103,7 @@ function mergeChange(base: Change | undefined, next: Change): Change {
   return { ...base, ...next }
 }
 
-// A store belongs to one session, shared between the hero row, header utilities, and the model menu.
+// A blank id denotes the standalone Plugins page, which never addresses a session.
 export class SessionSettings {
   private current: LoadState = { busy: false }
   private listeners = new Set<() => void>()
@@ -85,7 +113,7 @@ export class SessionSettings {
   private activeLoop?: Promise<void>
   private owners = 0
   private started = false
-  // Both entry points unmount their panel on outside clicks. Keep unsaved text local to this session.
+  // Drafts belong to a single session, profile and provider/model pair.
   private readonly drafts = new Map<string, string>()
   readonly id: string
   private readonly send: Transport
@@ -104,14 +132,23 @@ export class SessionSettings {
   refresh() { return this.load(undefined, true) }
   subscribe = (fn: () => void) => { this.listeners.add(fn); return () => { this.listeners.delete(fn) } }
   get subscribers() { return this.listeners.size }
-  scenarioDraft(route: Route) { return this.drafts.get(JSON.stringify([route.provider, route.model])) }
+  browse(profileId: string) {
+    const { data, busy } = this.current
+    if (!data?.library || this.id || busy) return
+    const profile = profileById(data.library, profileId)
+    if (!profile) return
+    this.set({ busy: false, data: { ...configOf(profile), profileId, library: data.library,
+      revision: data.revision, locked: false, presets: data.presets, defaultModel: data.defaultModel } })
+  }
+  private draftKey(route: Route) { return JSON.stringify([this.current.data?.profileId, route.provider, route.model]) }
+  scenarioDraft(route: Route) { return this.drafts.get(this.draftKey(route)) }
   setScenarioDraft(route: Route, text?: string) {
-    const key = JSON.stringify([route.provider, route.model])
+    const key = this.draftKey(route)
     if (text === undefined) this.drafts.delete(key)
     else this.drafts.set(key, text)
   }
   private set(state: LoadState) { this.current = state; this.listeners.forEach(fn => fn()) }
-  // Cache only against the exact host directory generation shared by the two mounted entries.
+  // Cache only against the exact host directory generation.
   private readonly images = new WeakMap<object, Promise<Route[]>>()
   private readonly lifetime = new AbortController()
   imageRoutes(groups: object) {
@@ -135,6 +172,7 @@ export class SessionSettings {
     if (change && !this.current.data) return this.activeLoop ?? Promise.resolve()
     if (this.current.busy && this.activeLoop) {
       if (change) {
+        if (change.profile || this.current.pending?.profile) return this.activeLoop
         this.queued = mergeChange(this.queued, change)
         this.set({ ...this.current, pending: mergeChange(this.current.pending, change) })
       } else if (invalidate || this.current.pending) {
@@ -153,12 +191,15 @@ export class SessionSettings {
     return promise
   }
 
-  private async request(signal: AbortSignal, change?: Change, revision?: number): Promise<Outcome> {
+  private async request(signal: AbortSignal, data?: Snapshot, change?: Change): Promise<Outcome> {
     try {
-      const response = await this.send(change ? path : path + '?sessionId=' + encodeURIComponent(this.id), {
+      const profileId = data?.profileId
+      const url = this.id ? path + (change ? '' : '?sessionId=' + encodeURIComponent(this.id))
+        : path + '?view=profiles' + (!change && profileId ? '&profileId=' + encodeURIComponent(profileId) : '')
+      const response = await this.send(url, {
         method: change ? 'POST' : 'GET', signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]), cache: 'no-store',
         ...(change ? { headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionId: this.id, revision, ...change }) } : {}),
+          body: JSON.stringify({ sessionId: this.id || undefined, revision: data?.revision, profileId, libraryRevision: data?.library?.revision, ...change }) } : {}),
       })
       const value: unknown = await response.json().catch(() => undefined)
       if (!response.ok) return { error: problem(response.status, value) }
@@ -176,10 +217,12 @@ export class SessionSettings {
     while (!signal.aborted) {
       this.set({ data, busy: true, pending: change })
       let error: SettingsError | undefined
+      let selection = data
       if (change && data) {
-        const outcome = await this.request(signal, change, data.revision)
+        const outcome = await this.request(signal, data, change)
         if (signal.aborted) return
-        const ack = outcome.data && confirms(data, change, outcome.data)
+        const ack = outcome.data && confirms(data, change, outcome.data, !this.id)
+        if (ack) selection = outcome.data
         // A queued write is conditional on the preceding, fully matched acknowledgement.
         // Verify the final write in the batch against a separate, uncached read.
         if (ack && this.queued) {
@@ -203,13 +246,15 @@ export class SessionSettings {
       let read: Outcome
       do {
         this.queuedReload = false
-        read = await this.request(signal)
+        read = await this.request(signal, selection)
         if (signal.aborted) return
       } while (this.queuedReload)
-      const fresh = read.data && (!data || read.data.revision > data.revision || confirms(data, {}, read.data, data.revision))
+      const fresh = read.data && (!data || (read.data.library?.revision ?? 0) >= (data.library?.revision ?? 0)
+        && (read.data.revision > data.revision || (read.data.revision === data.revision
+          && read.data.profileId === data.profileId && matchesConfig(data, read.data))))
         ? read.data : undefined
       if (change && data) {
-        const verified = fresh && confirms(data, change, fresh)
+        const verified = fresh && confirms(data, change, fresh, !this.id)
         if (verified && (error === 'retry' || error === 'response' || error === 'unconfirmed')) error = undefined
         if (!verified) error ??= read.error ?? (fresh && fresh.revision > data.revision + 1 ? 'stale' : 'unconfirmed')
       } else if (!fresh) error = read.error ?? 'stale'
