@@ -2,11 +2,23 @@ import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { Agent, Dispatch } from './host.ts'
+import type { Agent, Dispatch, Host, PresetContext } from './host.ts'
+import { registerDispatch } from './dispatch.ts'
 import { coordinatorTools, coreCoordinatorTools } from './policy.ts'
 
-export const name = 'nexus-tools'
-export const inject = ['tools', 'nexusDispatch']
+export interface PresetBindings {
+  key(agent: Agent): object
+  acquire(key: object, dispatch: Dispatch): () => void
+}
+
+interface ScopeApi {
+  scopeOf(ctx: Agent['ctx']): object | undefined
+  scopeParentOf(key: object): object | undefined
+  createScope(ctx: Host, key: object): {
+    ctx: Omit<PresetContext, 'nexusDispatch'> & { tools: PresetTools }
+    rawDispose(): void | Promise<void>
+  }
+}
 
 interface Definition { name: string }
 interface ToolSet { view(scope: unknown): ReadonlyMap<string, Definition> }
@@ -36,7 +48,7 @@ function isAgent(scope: unknown): scope is Agent {
 }
 
 // Resolve the active Host package rather than a copy installed into the plugin or profile.
-async function hostModules(tools: PresetTools) {
+async function hostModules(tools: Host['tools']) {
   const anchors = [process.argv[1], process.env.DSH_INSTALL_DIR && join(process.env.DSH_INSTALL_DIR, 'package.json')]
   for (const anchor of anchors) {
     if (!anchor || !isAbsolute(anchor)) continue
@@ -49,17 +61,17 @@ async function hostModules(tools: PresetTools) {
     const api = await import(pathToFileURL(services).href)
     if (typeof api.ToolsService !== 'function' || !(tools instanceof api.ToolsService)) continue
     const pipeline: Modules = await import(pathToFileURL(resolve('@deepseek-ai/dsh-tools/pipeline')).href)
-    return { api, pipeline }
+    const scope: ScopeApi = await import(pathToFileURL(resolve('@deepseek-ai/dsh-scope')).href)
+    return { api, pipeline, scope }
   }
   throw new Error('Nexus could not resolve the active DSH tool service')
 }
 
-export async function apply(ctx: { tools: PresetTools; nexusDispatch: Dispatch }) {
+function installRoot(ctx: { tools: PresetTools }, dispatch: Dispatch, { api, pipeline }: Awaited<ReturnType<typeof hostModules>>) {
   const tools = ctx.tools
   const allowed = (name: string, scope: unknown) => coordinatorTools.includes(name) && (isAgent(scope)
-    ? ctx.nexusDispatch.allowedTools?.(scope).includes(name) === true
+    ? dispatch.allowedTools?.(scope).includes(name) === true
     : (coreCoordinatorTools as readonly string[]).includes(name))
-  const { api, pipeline } = await hostModules(tools)
   if (typeof tools.setRoot === 'function' && typeof pipeline.NativeToolRegistry === 'function') {
     const native = new pipeline.NativeToolRegistry()
     tools.setRoot({
@@ -93,4 +105,42 @@ export async function apply(ctx: { tools: PresetTools; nexusDispatch: Dispatch }
     return
   }
   throw new Error('Nexus requires a supported scoped DSH tool registry or executor')
+}
+
+// Keep the tool root on the preset key, not on the Agent: an unloaded Agent root
+// would still shadow the next preset. Only the Host owns the registrations.
+export async function preparePresets(host: Host): Promise<PresetBindings> {
+  const modules = await hostModules(host.tools)
+  const { scope } = modules
+  const mounted = new Map<object, { users: number; dispose(): void }>()
+  return {
+    key(agent) {
+      const self = scope.scopeOf(agent.ctx)
+      const key = self && scope.scopeParentOf(self)
+      if (!key) throw new Error('Nexus coordinator has no preset scope')
+      return key
+    },
+    acquire(key, dispatch) {
+      let binding = mounted.get(key)
+      if (!binding) {
+        const { ctx, rawDispose } = scope.createScope(host, key)
+        try {
+          installRoot(ctx, dispatch, modules)
+          registerDispatch({ tools: ctx.tools, systemPrompt: ctx.systemPrompt, nexusDispatch: dispatch })
+        } catch (error) {
+          void rawDispose()
+          throw error
+        }
+        binding = { users: 0, dispose: rawDispose }
+        mounted.set(key, binding)
+      }
+      binding.users++
+      return () => {
+        if (--binding.users === 0) {
+          mounted.delete(key)
+          binding.dispose()
+        }
+      }
+    },
+  }
 }

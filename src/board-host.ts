@@ -250,6 +250,8 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
       for (const task of book.tasks) {
         for (const run of task.runs ?? []) {
           if (run.status !== 'running') continue
+          const resident = runs.get(run.agentId)
+          if (resident?.parentSessionId === id && resident.runId === run.runId) continue
           const row = sessions.get(id)?.workers?.find(worker => worker.id === run.agentId && worker.startedAt === run.startedAt)
           const worker = row && row.status !== 'running' ? row : { id: run.agentId, status: 'aborted' }
           next = settleTask(next, { ...worker, runId: run.runId }, book.turn, Math.max(run.startedAt, row?.endedAt ?? cutoff))

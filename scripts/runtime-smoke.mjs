@@ -1,6 +1,7 @@
 // dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node scripts/runtime-smoke.mjs --experience
+// dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node --expose-internals scripts/runtime-smoke.mjs --hot-update
 import assert from 'node:assert/strict'
-import { mkdtempDisposable } from 'node:fs/promises'
+import { copyFile, mkdtempDisposable } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,6 +15,7 @@ const communicationOnly = process.argv.includes('--communication')
 const liveBoard = process.argv.includes('--board-live')
 const capacityOnly = process.argv.includes('--capacity')
 const experienceOnly = process.argv.includes('--experience')
+const hotUpdate = process.argv.includes('--hot-update')
 let standardProgress = false
 const shell = process.platform === 'win32' ? 'pwsh' : 'bash'
 assert(process.env.DSH_CLI, 'Run with dsh-plugin-tools compat exec --offline')
@@ -101,14 +103,8 @@ function entries() {
     const minimal = rows.find(row => row.id === 'preset-minimal').config
     minimal.plugins = minimal.plugins.filter(row => row.id !== 'persistent-shell')
   }
-  for (const row of rows) {
-    if (row.name === 'dsh-nexus') row.name = import.meta.resolve(row.name)
-    if (row.id === 'preset-nexus') {
-      for (const plugin of row.config.plugins.filter(item => item.name.startsWith('dsh-nexus/'))) {
-        plugin.name = import.meta.resolve(plugin.name)
-      }
-    }
-  }
+  rows.find(row => row.id === 'dsh-nexus').name = import.meta.resolve('dsh-nexus')
+  if (hotUpdate) rows.push({ id: 'hmr', name: '@deepseek-ai/dsh-hmr', config: { root: [] } })
   return rows
 }
 
@@ -496,7 +492,89 @@ async function verifyCapacity(ctx, adapter) {
   }
 }
 
+async function verifyHotUpdate(ctx, adapter) {
+  const current = await createSession(ctx, 'hot-resident', 'nexus')
+  const normal = await createSession(ctx, 'hot-control', 'standard')
+  const { agent } = current
+  const read = ctx.tools.get('read', normal.agent)
+  const checkControl = () => {
+    assert.equal(ctx.tools.get('read', normal.agent), read)
+    assert.equal(ctx.tools.get('nexus_tasks', normal.agent), undefined)
+  }
+  let fresh
+  const ready = Promise.withResolvers(), resume = Promise.withResolvers()
+  adapter.respond = async request => {
+    if (request.sessionId !== agent.id) {
+      ready.resolve(ctx.agents.get(request.sessionId))
+      await resume.promise
+    }
+    return { type: 'text', text: 'OK' }
+  }
+  try {
+    assert(read)
+    const before = ctx.tools.get('nexus_tasks', agent)
+    assert(before)
+    const id = await createTask(ctx, agent, 'Survive the update')
+    const signal = new AbortController().signal
+    await ctx.nexusDispatch.start(agent, { name: 'live', description: 'Live task', prompt: 'Reply OK', taskId: id }, signal)
+    const worker = await ready.promise
+    const previousTool = ctx.tools.get('nexus_tasks', worker)
+    assert(previousTool)
+    // Ask the shipped HMR planner about all loaded Nexus modules, not just the host entry.
+    const entry = import.meta.resolve('dsh-nexus')
+    const roots = [fileURLToPath(new URL('.', entry))]
+    const changed = new Set(ctx.hmr.profileModules(roots))
+    assert(changed.has(entry))
+    const plan = await ctx.hmr.planReplacement(changed, roots)
+    assert.deepEqual(plan.pending, [])
+    assert(plan.fibers.size > 0)
+
+    // As in Plugin Manager, drop both rows before loading the next package. Keep both Agents alive.
+    const ids = ['preset-nexus', 'dsh-nexus']
+    const fibers = ids.map(key => ctx.loader.resolve(key).fiber)
+    for (const key of ids) ctx.loader.remove(key)
+    await Promise.all(fibers.map(fiber => fiber.await()))
+    assert.equal(ctx.tools.getRegistration('nexus_tasks', agent), undefined)
+    checkControl()
+    const replacement = join(temp.path, 'nexus-next.mjs')
+    await copyFile(new URL(entry), replacement)
+    for (const row of entries().filter(row => ids.includes(row.id))) {
+      if (row.id === 'dsh-nexus') row.name = pathToFileURL(replacement).href
+      await ctx.loader.create(row)
+    }
+    const { failed, pending } = await auditRows(ctx.loader)
+    assert.deepEqual([...failed, ...pending], [])
+    assert.notEqual(ctx.tools.get('nexus_tasks', agent), before)
+    assert(ctx.tools.get('nexus_tasks', worker))
+    assert.notEqual(ctx.tools.get('nexus_tasks', worker), previousTool)
+    assert.equal(ctx.tools.get('subagent', worker), undefined)
+    const status = async () => (await ctx.nexusDispatch.tasks(agent, { action: 'list' }, signal)).tasks[0].status
+    assert.equal(await status(), 'running')
+    resume.resolve()
+    await ctx.subagents.waitForTreeWork(agent)
+    await agent.whenIdle()
+    assert.equal(await status(), 'completed')
+    fresh = await createSession(ctx, 'hot-new', 'nexus')
+    for (const caller of [agent, fresh.agent]) {
+      assert(ctx.tools.get('subagent', caller))
+      assert.equal(ctx.tools.get('read', caller), undefined)
+      const { results: [{ result }] } = await ctx.tools.execute({
+        agent: caller, signal: new AbortController().signal,
+        calls: [{ type: 'tool-call', id: 'check', name: 'nexus_tasks', arguments: JSON.stringify({ action: 'list' }) }],
+      })
+      assert(!result.isError, JSON.stringify(result.error))
+      assert.deepEqual(JSON.parse(result.value).tasks.map(task => task.id), caller === agent ? [id] : [])
+    }
+    checkControl()
+    console.log(`DSH ${version}: no pending HMR modules; existing and new Nexus sessions, task persistence and standard mode OK`)
+  } finally {
+    resume.resolve()
+    await Promise.all([fresh?.dispose(), current.dispose(), normal.dispose()])
+  }
+}
+
 async function main() {
+  if (hotUpdate) return withHost(verifyHotUpdate)
   if (liveBoard) {
     const { verifyLiveBoard } = await import('./experience-smoke.mjs')
     return verifyLiveBoard({ withHost, createSession, route, cwd: temp.path, version })

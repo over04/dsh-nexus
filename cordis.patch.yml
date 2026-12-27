@@ -9,8 +9,6 @@
         description: 主代理管理任务、确认决策并汇总交付，子代理按所选预设协作执行。
         order: 10
         plugins:
-          - id: nexus-tools
-            name: dsh-nexus/tools
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
@@ -25,8 +23,6 @@
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-subagent-control
             name: '@deepseek-ai/dsh-tool-subagent-control'
-          - id: nexus-dispatch
-            name: dsh-nexus/dispatch
           - id: compaction
             name: cordis:group
             group: true

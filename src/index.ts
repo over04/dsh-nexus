@@ -12,6 +12,7 @@ import type { Mutation } from './profiles.ts'
 import type { Agent, Activation, Dispatch, Host, SubagentEndEvent, SubagentRunEvent } from './host.ts'
 import { allowedCoordinatorTools, coordinatorOnlyTools } from './policy.ts'
 import { bindRequestTools } from './request-tools.ts'
+import { preparePresets, type PresetBindings } from './tools.ts'
 import { bindContextWindow, contextWindows, hasPendingSettlement } from './runtime-context.ts'
 import { choice, maxResultLength, openStorage } from './storage.ts'
 import { createBoardHost, lastObservation } from './board-host.ts'
@@ -25,11 +26,12 @@ import { validateContinuation, validateDispatch } from './tasks.ts'
 import { bindTimelineIsolation } from './timeline.ts'
 
 export const name = 'dsh-nexus'
-export const inject = ['agents', 'agentPresets', 'tools', 'subagents', 'sessionProjections', 'storageDomain', 'connection']
+export const inject = ['agents', 'agentPresets', 'tools', 'systemPrompt', 'subagents', 'sessionProjections', 'storageDomain', 'connection']
 
 const maxStoredWorkers = 32
 
 interface CoordinatorBinding {
+  presetKey: object
   desiredKey: string
   allow: string[]
   disposeMask(): void
@@ -92,6 +94,10 @@ type EditResult = { snapshot: Snapshot & { library: ProfileLibrary } } | ReturnT
 const editReply = (result: EditResult) => 'error' in result ? reply({ error: result.error }, result.status) : reply(result.snapshot)
 
 export async function apply(ctx: Host) {
+  return startNexus(ctx, await preparePresets(ctx))
+}
+
+export async function startNexus(ctx: Host, presets: PresetBindings) {
   const windows = await ctx.sessionProjections.register(contextWindows)
   const data = await openStorage(ctx.storageDomain)
   const saved = data.table('sessions')
@@ -124,13 +130,34 @@ export async function apply(ctx: Host) {
   }
   const awaitingResults = (agent: Agent) => workerCount(agent.id) > 0 || hasPendingSettlement(agent)
 
-  // No activation survives a Host restart.
+  // A plugin update preserves the Host and its agents. Only reclaim a recorded run
+  // when both ends still belong to the same live tree and the assignment matches.
+  for (const parent of ctx.agents.list()) {
+    if (!isNexus(parent)) continue
+    const book = data.table('boards').get(parent.id)
+    if (book?.sessionId !== parent.id) continue
+    for (const task of book.tasks) {
+      for (const run of task.runs ?? []) {
+        if (run.status !== 'running' || !run.runId) continue
+        const child = ctx.agents.get(run.agentId)
+        if (!child || child === parent || child.session.header?.parentSession !== parent.id) continue
+        try {
+          if (ctx.subagents.rootOf(child) !== parent) continue
+          const name = ctx.subagents.namesOf(child).self
+          liveWorkers.set(child.id, { parent, child, id: child.id, parentSessionId: parent.id, name, runId: run.runId, turn: task.turn })
+        } catch {
+          // A departing child can still be listed after its runtime owner was released.
+        }
+      }
+    }
+  }
   if (typeof saved.entries === 'function') {
     for (const [parentId, record] of saved.entries()) {
       const cutoff = lastObservation(data, parentId)
       let dirty = false
       const updatedWorkers = record.workers?.map((worker) => {
         if (worker.status === 'running') {
+          if (liveWorkers.get(worker.id)?.parentSessionId === parentId) return worker
           dirty = true
           const { truncated: _truncated, ...rest } = worker
           return {
@@ -379,16 +406,18 @@ export async function apply(ctx: Host) {
   const coordinators = new Map<Agent, CoordinatorBinding>()
   const isActiveCoordinator = (agent: Agent) => coordinators.has(agent) && isNexus(agent)
   let syncingMasks = false
-  function detachCoordinator(agent: Agent) {
+  function detachCoordinator(agent: Agent, unloading = false) {
     const binding = coordinators.get(agent)
     if (!binding) return
     for (const pending of continuing.values()) {
       if (pending.parent === agent) pending.cancel.abort(new Error('Nexus coordinator is no longer available'))
     }
-    for (const run of liveWorkers.values()) {
-      if (run.parent === agent) void endWorker({ ...run, stopReason: 'aborted' })?.catch(() => {
-        // A failed final write is reconciled on the next open.
-      })
+    if (!unloading) {
+      for (const run of liveWorkers.values()) {
+        if (run.parent === agent) void endWorker({ ...run, stopReason: 'aborted' })?.catch(() => {
+          // A failed final write is reconciled on the next open.
+        })
+      }
     }
     void dashboard.clear(agent.id)?.catch(() => { /* Retained until the next flush. */ })
     syncingMasks = true
@@ -418,8 +447,9 @@ export async function apply(ctx: Host) {
     }
   }
 
-  function bindCoordinatorLoop(agent: Agent) {
+  function bindCoordinatorLoop(agent: Agent, presetKey: object) {
     return bindAll(
+      () => presets.acquire(presetKey, dispatch),
       () => agent.ctx.tools.register(sendMessageTool(sendMessage)),
       () => bindRequestTools(agent, () => desiredTools(agent)),
       () => bindContextWindow(agent, windows),
@@ -431,27 +461,33 @@ export async function apply(ctx: Host) {
     if (!isNexus(agent)) return detachCoordinator(agent)
     const desired = desiredTools(agent)
     const desiredKey = desired.join('\0')
+    const presetKey = presets.key(agent)
     const existing = coordinators.get(agent)
+    const samePreset = existing?.presetKey === presetKey
     if (!existing) {
       dashboard.restore(agent.id)
       live.membershipChanged()
     }
-    if (existing && existing.desiredKey === desiredKey) {
+    if (samePreset && existing.desiredKey === desiredKey) {
       if (!onToolsChange || existing.allow.length === desired.length) return
     }
     syncingMasks = true
-    let disposeLoop = existing?.disposeLoop
+    let disposeLoop = samePreset ? existing.disposeLoop : undefined
     try {
-      disposeLoop ??= bindCoordinatorLoop(agent)
+      if (existing && !samePreset) {
+        coordinators.delete(agent)
+        existing.disposeLoop()
+      }
       existing?.disposeMask()
+      disposeLoop ??= bindCoordinatorLoop(agent, presetKey)
       // The Nexus registry already narrows both discovery and dispatch. A second mask
       // would hide registrations from the native rejection path before approvals.
       const registry = typeof ctx.tools.setRoot === 'function'
       const allow = registry ? desired : desired.filter(tool => hasTool(ctx.tools, tool, agent))
       const disposeMask = registry ? () => {} : applyAllowMask(agent, allow)
-      coordinators.set(agent, { desiredKey, allow, disposeMask, disposeLoop })
+      coordinators.set(agent, { presetKey, desiredKey, allow, disposeMask, disposeLoop })
     } catch (error) {
-      if (!existing) disposeLoop?.()
+      if (!samePreset) disposeLoop?.()
       throw error
     } finally {
       syncingMasks = false
@@ -948,7 +984,7 @@ export async function apply(ctx: Host) {
   })
   ctx.effect(() => async () => {
     try {
-      for (const agent of [...coordinators.keys()]) detachCoordinator(agent)
+      for (const agent of [...coordinators.keys()]) detachCoordinator(agent, true)
       for (const agent of [...workers.keys()]) detachWorker(agent)
       await dashboard.dispose()
     } finally {
@@ -956,4 +992,10 @@ export async function apply(ctx: Host) {
       await data.close()
     }
   })
+  // A profile reload does not replay agent/created for resident sessions.
+  for (const agent of ctx.agents.list()) if (isNexus(agent)) syncCoordinator(agent)
+  for (const run of liveWorkers.values()) {
+    if (ctx.agents.get(run.id) === run.child && coordinator(run.parentSessionId) === run.parent) syncWorker(run.child)
+    else await endWorker({ ...run, stopReason: 'aborted' })
+  }
 }

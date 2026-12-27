@@ -1,6 +1,7 @@
 # Nexus 开发
 
-- **主代理**：[预设](../cordis.patch.yml)单独挂载[协调工具](../src/tools.ts)。[请求过滤](../src/request-tools.ts)按当步可执行定义筛选工具，切换预设或卸载时还原。
+- **主代理**：[预设](../cordis.patch.yml)只声明 DSH 内置插件。[宿主](../src/index.ts)按预设作用域共享[协调工具](../src/tools.ts)和[派遣能力](../src/dispatch.ts)，最后一个主代理离开时释放。[请求过滤](../src/request-tools.ts)按当步可执行定义筛选工具，切换预设或卸载时还原。
+- **热更新**：宿主重新加载时绑定已有主代理，核对任务记录和宿主父子关系后恢复在运行的子代理。`node --expose-internals scripts/runtime-smoke.mjs --hot-update` 在同版本隔离宿主中检查模块替换、存量会话和子任务结算。
 - **任务派遣**：[宿主](../src/index.ts)按会话预扣名额，启动失败返还。[启动适配](../src/activation.ts)只覆盖本次新建的并行上限，保留原生深度检查、通知和释放。升级 DSH 时复核 `manager.maxActiveSubagents`。
 - **工作区与工具**：文件访问由 DSH 原生工作目录和沙箱策略控制。[工具范围](../src/policy.ts)区分主代理和子代理，[规划隔离](../src/timeline.ts)只在 Nexus 主代理和获派子代理上屏蔽原生 Timeline、Todo 和提醒。
 - **任务协作**：[nexus_tasks](../src/task-tool.ts)按角色和动作声明参数，范围校验由[任务模型](../src/tasks.ts)执行。[宿主](../src/board-host.ts)在根会话锁内按代理和运行编号定位任务。单项编辑检查任务版本，跨任务写入检查受影响的节点和依赖。

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply } from '../src/index.ts'
+import { apply } from './host-fixture.mjs'
 import { defaultBoard } from '../src/phases.ts'
 import { projectSession, sessionTime, taskTime } from '../src/client/board-data.ts'
 
@@ -105,7 +105,7 @@ async function harness(state = storage()) {
       }
     } },
     get: key => ({ workspaceRegistry: registry, sessionTitle: { get: session => ({ title: session.title }) } })[key],
-    agents: { get: id => agents.get(id), turnBoundaryOf: session => ({ lastTurn: session.turn }) },
+    agents: { get: id => agents.get(id), list: () => [...agents.values()], turnBoundaryOf: session => ({ lastTurn: session.turn }) },
     agentPresets: { list: async () => [{ id: 'nexus' }, { id: 'review' }], composedPreset: ctx => ctx.preset },
     connection: { fetch: { register: ({ fetch }) => { h.fetch = fetch } } },
     tools: { setRoot() {}, get: () => undefined },

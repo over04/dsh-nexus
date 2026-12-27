@@ -5,9 +5,6 @@ import { cardTool } from './card-tool.ts'
 import { taskTool } from './task-tool.ts'
 import { templateTool } from './template-tool.ts'
 
-export const name = 'nexus-dispatch'
-export const inject = ['tools', 'nexusDispatch', 'systemPrompt']
-
 const maxDescriptionLength = 1024
 
 const fields = {
@@ -83,7 +80,7 @@ function caller(run: ToolRun): Agent {
   return run.agent
 }
 
-export function apply(ctx: PresetContext) {
+export function registerDispatch(ctx: PresetContext) {
   ctx.tools.register(taskTool(ctx.nexusDispatch.tasks))
   ctx.tools.register(cardTool(ctx.nexusDispatch))
   ctx.tools.register(templateTool(ctx.nexusDispatch.template))

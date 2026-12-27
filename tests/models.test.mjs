@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply } from '../src/index.ts'
+import { apply } from './host-fixture.mjs'
 import { limitFromInput } from '../src/client/canvas.ts'
 import { profileOptions } from '../src/client/settings.ts'
 import { modelCatalog } from '../src/client/catalog.ts'
@@ -188,7 +188,7 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
         isModelInCatalog: async (provider, model) => host.catalog.some(r => r.provider === provider && r.model === model),
       }
     },
-    agents: { get: id => !host.cold && id === agent.id ? agent : workers.get(id)?.child, turnBoundaryOf: () => ({ lastTurn: host.started ? 1 : 0 }) },
+    agents: { get: id => !host.cold && id === agent.id ? agent : workers.get(id)?.child, list: () => [], turnBoundaryOf: () => ({ lastTurn: host.started ? 1 : 0 }) },
     agentPresets: { list: async () => host.presets ?? base.presets, composedPreset: ctx => ctx === agent.ctx ? 'nexus' : 'standard' },
     connection: { fetch: { register: spec => { host.fetch = spec.fetch } } },
     tools: { get: () => ({}) },

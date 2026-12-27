@@ -111,7 +111,7 @@ export interface SubagentEndEvent extends SubagentRunEvent {
 
 export type Host = NexusHost & MonitorHost
 interface NexusHost {
-  agents: { get(id: string): Agent | undefined; turnBoundaryOf(session: object): { lastTurn: number; openTurnStartSeq?: number | null } }
+  agents: { get(id: string): Agent | undefined; list(): Agent[]; turnBoundaryOf(session: object): { lastTurn: number; openTurnStartSeq?: number | null } }
   agentPresets: { composedPreset(ctx: Agent['ctx']): string | undefined; list(): Promise<(Preset & { broken?: unknown })[]> }
   tools: {
     get(name: string, subject?: Agent): unknown

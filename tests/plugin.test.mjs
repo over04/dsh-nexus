@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { apply, name } from '../src/index.ts'
-import { apply as register } from '../src/dispatch.ts'
+import { name } from '../src/index.ts'
+import { apply } from './host-fixture.mjs'
+import { registerDispatch as register } from '../src/dispatch.ts'
 import { SessionSettings } from '../src/client/store.ts'
 import { parse } from 'yaml'
 import { allowedCoordinatorTools, coreCoordinatorTools, coordinatorOnlyTools } from '../src/policy.ts'
@@ -16,13 +17,20 @@ const b = { provider: 'two', model: 'shared' }
 const catalog = [{ id: 'nexus' }, { id: 'broken', broken: {} }, { id: 'review' }, { id: 'standard' }]
 const presets = availablePresets(catalog)
 
-test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具根', () => {
+test('Nexus 的代码只从可热更新的宿主条目加载，驻留预设仅含内置插件', () => {
   const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
   const provider = row => /tool-(?:executor|registry)-native$|^dsh-nexus\/tools$/.test(row.name)
   assert.equal(insert.some(provider), false)
   const { plugins } = insert.find(row => row.id === 'preset-nexus').config
-  const roots = plugins.filter(provider)
-  assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
+  assert.deepEqual(insert.filter(row => row.name === name), [{ id: name, name }])
+  assert(!plugins.some(provider))
+  const check = rows => {
+    for (const row of rows) {
+      assert(row.name.startsWith('@deepseek-ai/') || row.name.startsWith('cordis:'), row.name)
+      if (row.group) check(row.config)
+    }
+  }
+  check(plugins)
   const { prefix } = plugins.find(row => row.id === 'persona').config
   assert.match(prefix, /nexus_tasks.*task_id/i)
   assert.match(prefix, /reuse|reusing/i)
@@ -300,7 +308,7 @@ async function harness() {
       }
     },
     tools: { setRoot() {}, get: () => undefined },
-    agents: { get: id => agents.get(id), turnBoundaryOf: () => ({ lastTurn: 0 }) },
+    agents: { get: id => agents.get(id), list: () => [...agents.values()], turnBoundaryOf: () => ({ lastTurn: 0 }) },
     agentPresets: { list: async () => catalog, composedPreset: c => c === agent.ctx ? 'nexus' : 'review' },
     subagents: {
       rootOf: current => current.root ?? current, namesOf: current => ({ self: current.name, parent: 'lead' }),

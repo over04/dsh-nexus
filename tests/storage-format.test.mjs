@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { apply } from '../src/index.ts'
+import { apply } from './host-fixture.mjs'
 import { assembleCard } from '../src/delivery.ts'
 import { isTemplate } from '../src/templates.ts'
 import { defaultBoard } from '../src/phases.ts'
@@ -81,6 +81,7 @@ function medium(unit) {
 
 async function start(storageDomain) {
   const ctx = { storageDomain, on() {}, get() {}, provide(key, value) { this[key] = value },
+    agents: { list: () => [] },
     sessionProjections: { register: async () => ({}) }, connection: { fetch: { register() {} } },
     effect(setup) { this.close = setup() },
   }
