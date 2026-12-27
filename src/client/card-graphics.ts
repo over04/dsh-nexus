@@ -1,5 +1,5 @@
 import type { CardNode } from '../reply.ts'
-import { defaultBoard } from '../phases.ts'
+import { phaseColor } from '../phases.ts'
 import { isTelemetry } from '../card-data.ts'
 import { record } from '../templates.ts'
 import { duration, elapsed, share } from './board-data.ts'
@@ -28,17 +28,9 @@ export function createGraphics(React: typeof import('react')) {
     }
     const rows: Datum[] = []
     if (data) {
-      const labels = ['cardResearch', 'cardExecute', 'cardTest'] as const
-      const order = Object.keys(data.phaseNames ?? data.durations)
-      for (const key of new Set([...order, ...Object.keys(data.durations)])) {
-        const elapsed = data.durations[key]
-        if (elapsed === undefined || !elapsed && (node.hideEmpty || !order.includes(key))) continue
-        const index = defaultBoard.phases.findIndex(p => p.id === key)
-        const defaults = defaultBoard.phases[index], name = data.phaseNames?.[key]
-        const label = defaults && (!name || name === defaults.name) ? t(labels[index]) : name ?? key
-        const selected = data.phaseColors?.[key]
-        const tone = defaults && (!selected || selected === defaults.color) ? palette[index] : selected
-        rows.push({ label, value: elapsed, color: tone })
+      for (const [label, value] of Object.entries(data.durations)) {
+        if (!data.counts[label] || (!value && node.hideEmpty)) continue
+        rows.push({ label, value, color: phaseColor(label) })
       }
     } else if (Array.isArray(value)) {
       for (const item of value.slice(0, 100)) {
@@ -46,7 +38,7 @@ export function createGraphics(React: typeof import('react')) {
         rows.push({ label: item.label, value: item.value, unit: typeof item.unit === 'string' ? item.unit : undefined })
       }
     }
-    if (!rows.length) return data ? h('span', { className: 'nexus-card-muted' }, t('cardNoEvents')) : null
+    if (!rows.length) return null
     if (node.type === 'metrics') return h('dl', { className: 'nexus-reply-metrics', style: node.style?.columns
       ? { gridTemplateColumns: `repeat(${node.style.columns},minmax(0,1fr))` } : undefined },
       rows.map(({ label, value, unit }, i) => h('div', { key: i }, h('dt', null, label), h('dd', null, value, unit && h('small', null, unit)))))

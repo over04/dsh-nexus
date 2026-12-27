@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
   availablePresets, configOf, contains, initialChoice, initialProfileId, modelPreference, parseGlobalDefaults, path, profileById,
-  presetId, resolveRoute, sanitizeSummary, serializeGlobalDefaults, settingFor, templateConflict, uniqueRoutes,
+  presetId, resolveRoute, sanitizeSummary, serializeGlobalDefaults, settingFor, uniqueRoutes,
 } from './shared.ts'
 import type { Choice, GlobalDefaults, ProfileLibrary, Route, Snapshot, WorkerRecord, WorkerStatus } from './shared.ts'
 import { dispatchValue, editProfile, id, mutation, readLibrary } from './profiles.ts'
@@ -11,11 +11,11 @@ import type { Mutation } from './profiles.ts'
 import type { Agent, Activation, Dispatch, Host, SubagentEndEvent, SubagentRunEvent } from './host.ts'
 import { allowedCoordinatorTools, coordinatorOnlyTools } from './policy.ts'
 import { bindRequestTools } from './request-tools.ts'
-import { bindContextWindow, contextWindows, correctReply, hasPendingSettlement } from './runtime-context.ts'
+import { bindContextWindow, contextWindows, hasPendingSettlement } from './runtime-context.ts'
 import { choice, maxResultLength, openStorage } from './storage.ts'
 import { createBoardHost, lastObservation } from './board-host.ts'
 import type { ActiveRun } from './board-host.ts'
-import { cardMoments, supportsMoment } from './templates.ts'
+import { cardTool } from './card-tool.ts'
 import { bindPeerMessages, bindWorkerPrompt } from './communication.ts'
 import { startWorker } from './activation.ts'
 import { taskTool } from './task-tool.ts'
@@ -163,7 +163,7 @@ export async function apply(ctx: Host) {
     return agent && isNexus(agent) ? agent : undefined
   }
   const dashboard = createBoardHost(ctx, data, serial, coordinator, liveWorkers)
-  const { live, template: templateFor } = dashboard
+  const { live } = dashboard
   await dashboard.recover()
 
   const locked = (agent: Agent) => {
@@ -216,7 +216,6 @@ export async function apply(ctx: Host) {
   function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot {
     return {
       ...configOf(current), profileId: current.profileId ?? initialProfileId, library: book,
-      ...(current.templateOverride ? { templateOverride: current.templateOverride } : {}),
       ...(agent ? { dispatchCount: current.dispatchCount ?? 0 } : {}),
       defaultModel: defaultModel(), revision: current.revision, presets, locked: !!agent && locked(agent),
       activeWorkers: agent ? workerCount(agent.id) : 0,
@@ -247,7 +246,7 @@ export async function apply(ctx: Host) {
       && (supported[i] === false || (available && !contains(available, route))))
     const next = invalid.length ? clearEfforts(current, invalid) : current
     if (!existing && next.preset) {
-      // A template may have been edited or removed during capability checks. Pin only a current snapshot.
+      // Pin only a current profile snapshot after asynchronous capability checks.
       next.revision = 0
       const committed = await serial(preferenceWrites, async () => {
         if (data.global.get() !== raw) return false
@@ -420,9 +419,9 @@ export async function apply(ctx: Host) {
           return deny.length ? agent.ctx.tools.restrict({ deny }) : () => {}
         },
         () => agent.ctx.tools.register(taskTool(dispatch.tasks)),
+        () => agent.ctx.tools.register(cardTool(dispatch, true)),
         () => bindTimelineIsolation(agent),
-        () => bindWorkerPrompt(agent, ctx.subagents,
-          () => JSON.stringify(templateFor(rootId).sections.filter(s => s.kind !== 'telemetry').map(s => s.title))),
+        () => bindWorkerPrompt(agent, ctx.subagents, () => dashboard.catalog(rootId, true)),
       )
       workers.set(agent, { rootId, dispose })
     } finally {
@@ -470,7 +469,6 @@ export async function apply(ctx: Host) {
     if (problem) return reply({ error: problem }, 422)
     const candidate = choice.parse({
       ...next, profileId: update.profileId, revision: current.revision + 1,
-      ...(update.templateOverride ? { templateOverride: update.templateOverride } : {}),
       ...(current.dispatchCount !== undefined ? { dispatchCount: current.dispatchCount } : {}),
       ...(current.workers ? { workers: current.workers } : {}),
     })
@@ -479,17 +477,6 @@ export async function apply(ctx: Host) {
       if (signal.aborted || (agent && (ctx.agents.get(agent.id) !== agent || !isNexus(agent)))) return reply({ error: 'session' }, 409)
       if (agent && changesMode && locked(agent)) return reply({ error: 'locked' }, 409)
       if (data.global.get() !== raw) return reply({ error: 'stale' }, 409)
-      const replacement = change.saveTemplate
-      if (change.deleteTemplate || replacement) {
-        const prior = book.templates?.find(template => template.id === replacement?.id)
-        if (!saved.entries && (change.deleteTemplate || (prior && replacement
-          && cardMoments.some(moment => supportsMoment(prior, moment) && !supportsMoment(replacement, moment))))) {
-          return reply({ error: 'in-use' }, 422)
-        }
-        for (const [, row] of saved.entries?.() ?? []) {
-          if (templateConflict(row, change)) return reply({ error: 'in-use' }, 422)
-        }
-      }
       try {
         if (agent) {
           await saved.put(agent.id, candidate)
@@ -508,8 +495,10 @@ export async function apply(ctx: Host) {
         missing.set(agent, (missing.get(agent) ?? []).filter(route => contains(candidate.models, route)))
         syncCoordinator(agent)
       }
-      if (change.saveTemplate || change.deleteTemplate) live.templatesChanged()
-      else if (agent) live.changed(agent.id)
+      if (agent) {
+        if (!isDeepStrictEqual(current.board?.phases, candidate.board?.phases)) dashboard.closeMissingPhases(agent.id)
+        live.changed(agent.id)
+      }
       return reply(snapshotOf(candidate, presets, update.library, agent))
     })
   }
@@ -604,18 +593,17 @@ export async function apply(ctx: Host) {
   }
 
   const dispatch: Dispatch = {
-    ask: live.ask,
-    template: templateFor,
+    catalog: dashboard.catalog,
     canRender: live.canRender,
     async tasks(agent, input, signal) {
       signal.throwIfAborted()
       await admitWorker(agent)
       return dashboard.tasks(agent, input, signal)
     },
-    deliver(agent, input) {
-      if (coordinator(agent.id) !== agent) throw new Error('Session unavailable')
-      if (awaitingResults(agent)) throw new Error('Review outstanding completion notices before delivery. End your turn if only waiting remains.')
-      return dashboard.deliver(agent, input)
+    async card(agent, input, signal) {
+      signal.throwIfAborted()
+      if (liveWorkers.has(agent.id)) await admitWorker(agent)
+      return dashboard.card(agent, input, signal, () => awaitingResults(agent))
     },
     budget(sessionId) {
       const row = saved.get(sessionId)
@@ -786,11 +774,6 @@ export async function apply(ctx: Host) {
       previous?.status === 'running' ? { ...previous, ...settlement } : undefined)
   }
   ctx.on('subagent/end', endWorker)
-  ctx.on('agent/turn-stopping', ({ agent, signal }) => {
-    if (signal.aborted || !isNexus(agent)) return
-    if (awaitingResults(agent)) return
-    correctReply(agent, windows)
-  })
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     if (isNexus(agent)) {
       await settings(agent, true)

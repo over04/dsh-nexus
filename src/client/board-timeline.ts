@@ -5,10 +5,10 @@ interface Peak {
   at: number; count: number; phases: Map<string, number>
 }
 
-// Each column shows a real peak, not the number of people whose calls touched that bucket.
-// If an agent has several concurrent tools, its newest active phase wins one stack position.
+// The chart measures only explicit phase intervals, never inferred activity from overlapping tool calls.
 export function concurrency(events: ActivityEvent[], now: number, idleGapMs: number, columns = 36) {
-  const range = compressTimeline(events, now, idleGapMs)
+  const intervals = events.filter(event => event.phase)
+  const range = compressTimeline(intervals, now, idleGapMs)
   const { start, end, span, offset, gaps } = range
   const size = span > 0 ? columns : 1
   const bars = Array<Peak | undefined>(size).fill(undefined)
@@ -30,7 +30,7 @@ export function concurrency(events: ActivityEvent[], now: number, idleGapMs: num
     times.set(at, entry)
     return entry
   }
-  for (const event of events) {
+  for (const event of intervals) {
     point(event.start).start.push(event)
     point(Math.max(event.start, event.end ?? now)).end.push(event)
   }
@@ -40,7 +40,7 @@ export function concurrency(events: ActivityEvent[], now: number, idleGapMs: num
   function sample(at: number, next: number) {
     if (!active.size) return
     const agents = new Map<string, string>()
-    for (const event of active) agents.set(event.agentId, event.phase)
+    for (const event of active) if (event.phase) agents.set(event.agentId, event.phase)
     const phases = new Map<string, number>()
     for (const phase of agents.values()) phases.set(phase, (phases.get(phase) ?? 0) + 1)
     const count = agents.size

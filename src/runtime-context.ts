@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { randomUUID } from 'node:crypto'
 import { record } from './templates.ts'
 import type { Agent } from './host'
 
@@ -11,64 +10,40 @@ const stateSchema = z.strictObject({
   dispatchPolicy: z.string().nullable(),
   compaction: z.string().nullable(),
   summarized: z.boolean(),
-  correction: z.enum(['none', 'needed', 'sent', 'delivered']),
 })
 type State = z.infer<typeof stateSchema>
 interface SessionEvent {
   seq: number
   type: string
-  data: { source?: { kind?: string; sections?: readonly unknown[] }; compactionId?: string; error?: unknown
-    meta?: unknown; message?: { content?: unknown[]; isError?: boolean }; interrupted?: boolean }
+  data: { source?: { kind?: string; sections?: readonly unknown[] }; compactionId?: string; error?: unknown }
 }
 export interface Admission { stateOf(session: object): State }
 
 function dispatchPolicy(sections: readonly unknown[] = []) {
   const keys: string[] = []
   for (const row of sections) {
-    if (record(row) && (row.name === 'nexus:dispatch-limit' || row.name === 'nexus:reply-template')
+    if (record(row) && (row.name === 'nexus:dispatch-limit' || row.name === 'nexus:catalog')
       && typeof row.text === 'string') keys.push(row.text)
   }
   return keys.length ? JSON.stringify(keys) : null
 }
 
-function needsCard(content: unknown[] = []) {
-  if (content.some(b => record(b) && b.type === 'tool-call')) return false
-  const text = content.flatMap(b => record(b) && b.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n').trim()
-  return text.length > 160 || /^(?:对不起|抱歉|很抱歉|sorry\b|i apologi[sz]e\b)|\n\s*\S|[。！？.!?]\s+\S|[。！？]\S/i.test(text)
-}
-
-// The Host wakes an idle parent or steers an active one. Do not issue a correction or
-// publish a final result while its settlement message still awaits a model step.
+// Publication of a final answer must not race a pending completion notice.
 export function hasPendingSettlement(agent: Agent): boolean {
   const inbox = agent.inbox
   return !!inbox && (inbox.nextStep.some(m => m.source?.kind === 'subagent-settled')
     || inbox.nextTurn.some(m => m.source?.kind === 'subagent-settled'))
 }
 
-export function correctReply(agent: Agent, windows: Admission) {
-  if (windows.stateOf(agent.session).correction !== 'needed') return
-  agent.inject({ role: 'user', id: randomUUID(), source: { kind: 'nexus-format', form: 'notice', summary: 'Nexus delivery format' },
-    content: [{ type: 'text', text: 'Give the final answer using nexus_deliver now. Complete the required sections of the active template from the available facts. No new work, extra tests, apologies, private reasoning or follow-up prose.' }] })
-}
-
 export const contextWindows = {
   key: 'nexusContextWindows',
-  stateVersion: 3,
+  stateVersion: 4,
   stateSchema,
   init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, dispatchPolicy: null, compaction: null,
-    summarized: false, correction: 'none' }),
+    summarized: false }),
   apply(state: State, event: SessionEvent): State {
     if (event.seq < state.inherited) return state
     const { type, data } = event
-    if (type === 'turn/start' && state.correction !== 'none') return { ...state, correction: 'none' }
-    if (type === 'user/message' && data.source?.kind === 'nexus-format') return { ...state, correction: 'sent' }
-    if (type === 'tool/result' && record(data.meta) && data.meta.nexusDelivery === 1 && !data.message?.isError) {
-      return { ...state, correction: 'delivered' }
-    }
-    if (type === 'assistant/message' && !data.interrupted && state.correction !== 'sent' && state.correction !== 'delivered') {
-      const correction = needsCard(data.message?.content) ? 'needed' : 'none'
-      return correction === state.correction ? state : { ...state, correction }
-    }
     if (type === 'user/message' && data.source?.kind === 'runtime-context') {
       const policy = dispatchPolicy(data.source.sections)
       return state.admitted && policy === state.dispatchPolicy ? state : { ...state, admitted: true, dispatchPolicy: policy }

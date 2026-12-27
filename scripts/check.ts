@@ -34,7 +34,7 @@ if (host.id !== name || host.name !== name || preset.id !== 'preset-nexus' ||
 const plugins = preset.config.plugins
 const instructions = plugins.find((row: { id: string }) => row.id === 'persona')?.config?.prefix
 if (!plugins.some((row: { name: string }) => row.name === '@deepseek-ai/dsh-tool-subagent-control') ||
-    typeof instructions !== 'string' || !['nexus_tasks', 'task_id', 'nexus_decide', 'nexus_deliver'].every(key => instructions.includes(key))) {
+    typeof instructions !== 'string' || !['nexus_tasks', 'task_id', 'nexus_card ask', 'nexus_card deliver'].every(key => instructions.includes(key))) {
   fail('DSH003', patch, 'expected native agent controls and task, decision and delivery instructions')
 }
 for (const lang of ['zh', 'en']) {

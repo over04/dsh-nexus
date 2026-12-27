@@ -1,7 +1,6 @@
 import type { WorkerStatus } from './shared.ts'
-import { defaultBoard, isPhaseColor, isPhaseId } from './phases.ts'
+import { defaultBoard, isPhaseName } from './phases.ts'
 
-export const phases = ['research', 'execute', 'test'] as const
 export const testStreakLimit = defaultBoard.streakLimit
 export const testShareLimit = defaultBoard.testShareLimit
 export type Phase = string
@@ -19,7 +18,8 @@ export interface ActivityEvent {
   agentId: string
   turn?: number
   taskId?: string
-  phase: Phase
+  /** Only explicit nexus_tasks reports carry a phase. Tool observations never do. */
+  phase?: Phase
   tool: string
   label: string
   start: number
@@ -38,8 +38,6 @@ export interface ActivityWorker {
 export interface Telemetry {
   counts: Record<Phase, number>
   durations: Record<Phase, number>
-  phaseNames?: Record<Phase, string>
-  phaseColors?: Record<Phase, string>
   passed: number; failed: number; pending: number; warning: boolean
 }
 export interface Activity extends Telemetry {
@@ -49,9 +47,35 @@ export interface Activity extends Telemetry {
   turns?: ActivityTurn[]
   hints?: ActivityHint[]
   checks?: ActivityCheck[]
-  /** Unix milliseconds through which durations include active calls. */
+  usage?: { toolMs: number; verificationMs: number }
+  /** Unix milliseconds through which durations include active phases and tool usage. */
   sampledAt?: number
   truncated?: boolean
+}
+
+// Lifetime totals include previously discarded events and the sampled portion of ongoing work.
+export function telemetryAt(activity: Activity, events: ActivityEvent[], now: number): Telemetry {
+  const full = events === activity.events
+  const counts = full ? activity.counts : Object.fromEntries(Object.keys(activity.counts).map(name => [name, 0]))
+  const durations = full ? { ...activity.durations } : { ...counts }
+  let passed = 0, failed = 0, pending = 0
+  for (const event of events) {
+    const { phase, start, end } = event
+    if (isPhaseName(phase)) {
+      if (full && (end !== undefined || activity.sampledAt === undefined)) continue
+      const from = full ? Math.max(start, activity.sampledAt ?? start) : start
+      durations[phase] = (durations[phase] ?? 0) + Math.max(0, (end ?? now) - from)
+      if (!full) counts[phase] = (counts[phase] ?? 0) + 1
+    }
+    if (!full && event.verification) {
+      if (event.outcome === 'passed') passed++
+      else if (event.outcome === 'failed') failed++
+      else pending++
+    }
+  }
+  return { counts, durations,
+    passed: full ? activity.passed : passed, failed: full ? activity.failed : failed,
+    pending: full ? activity.pending : pending, warning: full && activity.warning }
 }
 
 const sourceExtension = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|html?|css|s[ac]ss|less|pyi?|pyx|ipynb|rs|go|c|cc|cpp|cxx|h|hpp|cs|fs|java|kts?|scala|swift|mm?|rb|php|dart|lua|r|sql|sh|bash|zsh|ps1|pl|exs?|erl|hs|zig|sol|proto|graphql|wasm)$/i
@@ -115,7 +139,8 @@ function plain(value: unknown, max = 160): value is string {
   return typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
 }
 function validEvent(event: unknown): event is ActivityEvent {
-  return record(event) && id(event.agentId) && id(event.tool) && plain(event.label) && isPhaseId(event.phase)
+  return record(event) && id(event.agentId) && id(event.tool) && plain(event.label)
+    && (event.tool === 'nexus_tasks' ? isPhaseName(event.phase) && id(event.taskId) && !event.verification : event.phase === undefined)
     && (event.taskId === undefined || id(event.taskId)) && (event.turn === undefined || natural(event.turn))
     && natural(event.start) && (event.end === undefined || (natural(event.end) && event.end >= event.start))
     && (event.outcome === undefined || ['passed', 'failed', 'unknown'].some(k => k === event.outcome))
@@ -146,22 +171,28 @@ function validHint(hint: unknown): hint is ActivityHint {
     && typeof hint.limit === 'number' && Number.isFinite(hint.limit) && hint.limit > 0
 }
 
+const activityFields: Record<keyof Activity, true> = {
+  counts: true, durations: true, passed: true, failed: true, pending: true, warning: true,
+  events: true, files: true, workers: true, coordinatorId: true, startedAt: true, turns: true,
+  hints: true, checks: true, usage: true, sampledAt: true, truncated: true,
+}
+
 /** Shared admission boundary for persisted snapshots and live responses. */
 export function isActivity(value: unknown): value is Activity {
-  if (!record(value)) return false
-  const { counts, durations, phaseNames, phaseColors, events, workers, files, turns, hints, checks } = value
-  return record(counts) && record(durations) && phases.every(p => Object.hasOwn(counts, p))
+  if (!record(value) || !Object.keys(value).every(key => Object.hasOwn(activityFields, key))) return false
+  const { counts, durations, events, workers, files, turns, hints, checks } = value
+  return record(counts) && record(durations)
     && Object.keys(counts).length === Object.keys(durations).length
-    && Object.keys(counts).every(p => isPhaseId(p) && natural(counts[p]) && natural(durations[p]))
-    && (phaseNames === undefined || (record(phaseNames) && Object.entries(phaseNames).every(([p, name]) =>
-      Object.hasOwn(counts, p) && plain(name, 32) && !!name.trim())))
-    && (phaseColors === undefined || (record(phaseColors) && Object.entries(phaseColors).every(([p, color]) =>
-      Object.hasOwn(counts, p) && isPhaseColor(color))))
+    && Object.keys(counts).every(name => isPhaseName(name) && Object.hasOwn(durations, name)
+      && natural(counts[name]) && natural(durations[name]))
     && typeof value.warning === 'boolean' && [value.passed, value.failed, value.pending].every(natural)
+    && (value.usage === undefined || (record(value.usage) && natural(value.usage.toolMs) && natural(value.usage.verificationMs)
+      && value.usage.verificationMs <= value.usage.toolMs))
     && (value.coordinatorId === undefined || id(value.coordinatorId))
     && (value.startedAt === undefined || natural(value.startedAt)) && (value.sampledAt === undefined || natural(value.sampledAt))
     && (value.truncated === undefined || typeof value.truncated === 'boolean')
-    && Array.isArray(events) && events.length <= activityLimits.events && events.every(e => validEvent(e) && Object.hasOwn(counts, e.phase))
+    && Array.isArray(events) && events.length <= activityLimits.events
+    && events.every(e => validEvent(e) && (e.phase === undefined || Object.hasOwn(counts, e.phase)))
     && Array.isArray(workers) && workers.length <= activityLimits.workers && workers.every(validWorker)
     && Array.isArray(files) && files.length <= activityLimits.files && files.every(validFile)
     && files.reduce((sum, file) => sum + file.path.length, 0) <= activityLimits.pathChars

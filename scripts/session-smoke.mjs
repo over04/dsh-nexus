@@ -21,8 +21,8 @@ function checkSnapshot(message, version) {
   }
   assert.equal(sections.get('smoke:optional'), `optional:${version}`)
   assert.equal(sections.get('smoke:required'), `required:${version}`)
-  assert.deepEqual([...sections.keys()].filter(key => key.startsWith('nexus:')), ['nexus:dispatch-limit', 'nexus:reply-template'])
-  assert.match(sections.get('nexus:reply-template'), /nexus_deliver/)
+  assert.deepEqual([...sections.keys()].filter(key => key.startsWith('nexus:')), ['nexus:dispatch-limit', 'nexus:catalog'])
+  assert.match(sections.get('nexus:catalog'), /nexus_card/)
   assert.match(sections.get('nexus:dispatch-limit'), /unlimited/)
   assert(!message.content.some(b => b.text?.includes('Worker ledger:')))
 }
@@ -219,8 +219,8 @@ async function runWorker(ctx, agent, s, active) {
     const worker = seen(info.id)[0]
     const collaboration = contexts(worker)[0].source.sections.find(s => s.name === 'nexus:collaboration')
     assert.match(collaboration.text, /nexus_tasks.*assigned branch only/)
-    for (const name of ['write', 'edit', 'nexus_tasks']) assert(worker.tools.some(t => t.name === name), name)
-    assert(!worker.tools.some(t => ['ask_user_question', 'subagent', 'nexus_deliver', 'nexus_decide'].includes(t.name)))
+    for (const name of ['write', 'edit', 'nexus_tasks', 'nexus_card']) assert(worker.tools.some(t => t.name === name), name)
+    assert(!worker.tools.some(t => ['ask_user_question', 'subagent'].includes(t.name)))
     const notice = notices(seen(id)[2])
     assert.equal(notice.length, 1)
     assert.equal(notice[0].source.senderSessionId, info.id)

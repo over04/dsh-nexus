@@ -1,8 +1,8 @@
-import { phases } from './activity.ts'
-import { isPhaseColor, isPhaseId } from './phases.ts'
+import type { PublishedCard } from './dashboard.ts'
+import { isPhaseName } from './phases.ts'
 import type { Telemetry } from './activity.ts'
 import type { Content, ReplyCard, Section } from './reply.ts'
-import { isTemplate, record, supportsMoment } from './templates.ts'
+import { isTemplate, record } from './templates.ts'
 
 function text(value: unknown, limit: number): value is string {
   return typeof value === 'string' && !!value.trim() && value.length <= limit
@@ -17,13 +17,12 @@ function location(row: Record<string, unknown>) {
   return row.line === undefined || (finite(row.line) && Number.isSafeInteger(row.line) && row.line > 0)
 }
 export function isTelemetry(value: unknown): value is Telemetry {
-  if (!record(value)) return false
-  const { counts, durations, warning, passed, failed, pending, phaseNames, phaseColors } = value
+  if (!record(value) || !only(value, ['counts', 'durations', 'warning', 'passed', 'failed', 'pending'])) return false
+  const { counts, durations, warning, passed, failed, pending } = value
   if (!record(counts) || !record(durations)) return false
-  const keys = new Set([...phases, ...Object.keys(counts), ...Object.keys(durations)])
-  return [...keys].every(p => isPhaseId(p) && finite(counts[p]) && finite(durations[p]))
-    && (phaseNames === undefined || (record(phaseNames) && Object.entries(phaseNames).every(([key, v]) => keys.has(key) && text(v, 32))))
-    && (phaseColors === undefined || (record(phaseColors) && Object.entries(phaseColors).every(([key, v]) => keys.has(key) && isPhaseColor(v))))
+  const keys = Object.keys(counts)
+  return keys.length === Object.keys(durations).length
+    && keys.every(name => isPhaseName(name) && finite(counts[name]) && finite(durations[name]))
     && typeof warning === 'boolean' && [passed, failed, pending].every(finite)
 }
 
@@ -44,7 +43,7 @@ function workField(key: string, value: unknown) {
   return ['title', 'summary', 'status', 'reason'].includes(key) && text(value, 4000)
 }
 
-// A final reply stores only the bound presentation fields, never the live session or agent objects.
+// Store only bound fields, never live session or agent objects.
 export function workSnapshot(source: Record<string, unknown>, keys: Set<string>) {
   const result: Record<string, unknown> = {}
   for (const key of keys) {
@@ -106,11 +105,18 @@ export function isContent(value: unknown, section: Section): value is Content {
 
 export function isCard(value: unknown): value is ReplyCard {
   if (!record(value) || !only(value, ['template', 'blocks', 'work']) || !isTemplate(value.template)
-    || !supportsMoment(value.template, 'final') || !record(value.blocks)
+    || value.template.mode !== 'display' || !record(value.blocks)
     || (value.work !== undefined && !validWork(value.work))) return false
   const { template, blocks } = value
   return Object.keys(blocks).every(id => template.sections.some(s => s.id === id))
     && template.sections.every(s => Object.hasOwn(blocks, s.id) ? isContent(blocks[s.id], s) : !s.required)
+}
+
+export function isPublishedCards(value: unknown): value is PublishedCard[] {
+  return Array.isArray(value) && value.every(item => record(item)
+    && only(item, ['id', 'taskId', 'authorId', 'turn', 'card']) && text(item.id, 64) && text(item.taskId, 1024)
+    && text(item.authorId, 1024) && finite(item.turn) && Number.isSafeInteger(item.turn) && isCard(item.card))
+    && new Set(value.map(row => row.id)).size === value.length
 }
 
 export function cardFromMeta(meta: unknown): ReplyCard | undefined {
@@ -123,6 +129,10 @@ export const cardText = { cardNoFiles: '无涉及文件', cardRecommended: '推�
 export function plainReply(card: ReplyCard, t: (key: keyof typeof cardText) => string = key => cardText[key]) {
   const status = { recommended: 'cardRecommended', alternative: 'cardAlternative', excluded: 'cardExcluded' } as const
   const location = (path: string, line?: number) => line ? path + ':' + line : path
+  if (!card.template.sections.length) {
+    const lines = ['title', 'summary', 'reason'].map(key => card.work?.[key]).filter(Boolean)
+    return lines.join('\n\n') || card.template.name
+  }
   return card.template.sections.flatMap(({ id, title }) => {
     const b = card.blocks[id]
     if (!b) return []

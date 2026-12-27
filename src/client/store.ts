@@ -2,16 +2,16 @@ import { isBoardConfig } from '../phases.ts'
 import type { Template } from '../reply.ts'
 import {
   configOf, isDispatchValue, isModelSetting, matchesConfig, maxProfileName, path, profileById, sameJson, sameRoute,
-  upsertTemplate, validTemplateId, validTemplateRefs, validTemplates,
+  upsertTemplate, validTemplates,
 } from '../shared.ts'
 import type { ConfigChange, ProfileAction, ProfileLibrary, Snapshot, Route, Preset } from '../shared.ts'
 import { record } from '../templates.ts'
 
 export type Change = ConfigChange & {
-  profile?: ProfileAction; templateOverride?: string | null; saveTemplate?: Template; deleteTemplate?: string
+  profile?: ProfileAction; saveTemplate?: Template; deleteTemplate?: string
 }
 export type SettingsError = 'retry' | 'stale' | 'locked' | 'unavailable' | 'session' | 'models' | 'effort' | 'preset'
-  | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed' | 'duplicate' | 'last' | 'in-use'
+  | 'invalid' | 'response' | 'storage' | 'access' | 'unconfirmed' | 'duplicate' | 'last'
 type LoadState = { data?: Snapshot; busy: boolean; pending?: Change; error?: SettingsError }
 type Outcome = { data: Snapshot; error?: never } | { error: SettingsError; data?: never }
 export type Transport = (input: string, init: RequestInit) => Promise<Response>
@@ -31,9 +31,8 @@ function preset(value: unknown): value is Preset {
   return record(value) && typeof value.id === 'string' && (value.name === undefined || typeof value.name === 'string')
     && (value.description === undefined || typeof value.description === 'string')
 }
-function preference(value: Record<string, unknown>, templates?: Template[]) {
+function preference(value: Record<string, unknown>) {
   return typeof value.preset === 'string' && Array.isArray(value.models) && value.models.every(route)
-    && validTemplateRefs(value.templateId, value.templateBindings, templates)
     && (value.board === undefined || isBoardConfig(value.board))
     && (value.dispatchLimit === undefined || isDispatchValue(value.dispatchLimit))
     && value.models.every((r, i, all) => all.findIndex(other => sameRoute(r, other)) === i)
@@ -45,19 +44,17 @@ function preference(value: Record<string, unknown>, templates?: Template[]) {
 }
 function validLibrary(library: unknown): library is ProfileLibrary {
   if (!record(library) || (library.templates !== undefined && !validTemplates(library.templates))) return false
-  const { templates } = library
   return typeof library.revision === 'number' && Number.isSafeInteger(library.revision) && library.revision >= 0
     && Array.isArray(library.profiles) && library.profiles.every(p => record(p) && typeof p.id === 'string' && !!p.id
-      && typeof p.name === 'string' && p.name.length <= maxProfileName && p.templateOverride === undefined && preference(p, templates))
+      && typeof p.name === 'string' && p.name.length <= maxProfileName && preference(p))
     && library.profiles.some(p => p.id === library.defaultId)
     && new Set(library.profiles.map(p => p.id)).size === library.profiles.length
 }
-function valid(value: unknown, standalone: boolean): value is Snapshot {
+function valid(value: unknown): value is Snapshot {
   if (!record(value) || (value.library !== undefined && !validLibrary(value.library))) return false
-  return preference(value, value.library?.templates) && typeof value.revision === 'number'
+  return preference(value) && typeof value.revision === 'number'
     && Number.isSafeInteger(value.revision) && value.revision >= 0 && typeof value.locked === 'boolean'
     && (value.library === undefined ? value.profileId === undefined : typeof value.profileId === 'string')
-    && (standalone ? value.templateOverride === undefined : validTemplateId(value.templateOverride, value.library?.templates))
     && Array.isArray(value.presets) && value.presets.every(preset)
     && (value.defaultModel === undefined || route(value.defaultModel))
     && (value.dispatchCount === undefined || isDispatchValue(value.dispatchCount))
@@ -69,24 +66,21 @@ function problem(status: number, value: unknown): SettingsError {
   if (status === 401 || status === 403) return 'access'
   if (status === 409 && (code === 'locked' || code === 'stale' || code === 'session')) return code
   if (status === 422 && (code === 'models' || code === 'effort' || code === 'preset' || code === 'duplicate'
-    || code === 'last' || code === 'in-use')) return code
+    || code === 'last')) return code
   if (status === 400 || status === 415 || status === 422) return 'invalid'
   if (status === 503 && code === 'storage') return 'storage'
   return 'unavailable'
 }
 
-// Template library edits and session overrides cannot be merged into a profile patch.
+// Card library edits cannot be merged into a profile patch.
 function independent(change: Change) {
-  return !!change.saveTemplate || change.deleteTemplate !== undefined || change.templateOverride !== undefined
+  return !!change.saveTemplate || change.deleteTemplate !== undefined
 }
 
 // A revision increase alone is not an acknowledgement. Check the actual scope and contents.
 function confirms(before: Snapshot, change: Change, after: Snapshot, standalone: boolean) {
   if (after.revision !== before.revision + 1) return false
   const op = change.profile
-  const reset = op?.kind === 'use' || op?.kind === 'create' || (standalone && op?.kind === 'delete')
-  const override = change.templateOverride === undefined ? before.templateOverride : change.templateOverride ?? undefined
-  if (after.templateOverride !== (reset ? undefined : override)) return false
   const prev = before.library, book = after.library
   if (prev) {
     if (!book || !after.profileId) return false
@@ -95,7 +89,7 @@ function confirms(before: Snapshot, change: Change, after: Snapshot, standalone:
     if (!sameJson(templates ?? [], book.templates ?? [])) return false
     if (independent(change)) {
       if (change.deleteTemplate && !prev.templates?.some(row => row.id === change.deleteTemplate)) return false
-      return book.revision === prev.revision + (change.saveTemplate || change.deleteTemplate ? 1 : 0)
+      return book.revision === prev.revision + 1
         && before.profileId === after.profileId && matchesConfig(before, after)
         && prev.defaultId === book.defaultId && prev.profiles.length === book.profiles.length
         && prev.profiles.every((p, i) => {
@@ -106,7 +100,6 @@ function confirms(before: Snapshot, change: Change, after: Snapshot, standalone:
     const selected = profileById(book, after.profileId)
     const source = profileById(prev, before.profileId)
     const linked = source && matchesConfig(source, before)
-    if ((change.templateId !== undefined || change.templateBindings !== undefined) && !linked) return false
     const writesBook = op?.kind !== 'use' && (op || linked)
     if (writesBook && book.revision !== prev.revision + 1) return false
     if (!writesBook && (op || !source) && book.revision !== prev.revision) return false
@@ -123,7 +116,7 @@ function confirms(before: Snapshot, change: Change, after: Snapshot, standalone:
     if (before.profileId !== after.profileId) return false
     if (op?.kind === 'rename' && selected?.name !== op.name.trim()) return false
     if (op?.kind === 'default' && book.defaultId !== after.profileId) return false
-  } else if (op || independent(change) || change.templateId !== undefined || change.templateBindings !== undefined || change.board) return false
+  } else if (op || independent(change) || change.board) return false
   return matchesConfig(configOf(before, change), after)
 }
 
@@ -133,10 +126,6 @@ function mergeChange(base: Change | undefined, next: Change): Change {
     // Changing the selection supersedes single-selection effort, not a named model edit.
     if (next.reasoningEffort === undefined) delete merged.reasoningEffort
     if (next.followParent === undefined) delete merged.followParent
-  }
-  if (next.templateBindings !== undefined) delete merged.templateId
-  else if (next.templateId !== undefined && merged.templateBindings) {
-    merged.templateBindings = { ...merged.templateBindings, final: next.templateId }
   }
   return merged
 }
@@ -243,7 +232,7 @@ export class SessionSettings {
       })
       const value: unknown = await response.json().catch(() => undefined)
       if (!response.ok) return { error: problem(response.status, value) }
-      return valid(value, !this.id) ? { data: value } : { error: 'response' }
+      return valid(value) ? { data: value } : { error: 'response' }
     } catch {
       return { error: 'retry' }
     }
@@ -291,7 +280,7 @@ export class SessionSettings {
       } while (this.queuedReload)
       const fresh = read.data && (!data || (read.data.library?.revision ?? 0) >= (data.library?.revision ?? 0)
         && (read.data.revision > data.revision || (read.data.revision === data.revision
-          && read.data.profileId === data.profileId && data.templateOverride === read.data.templateOverride
+          && read.data.profileId === data.profileId
           && matchesConfig(data, read.data))))
         ? read.data : undefined
       if (change && data) {

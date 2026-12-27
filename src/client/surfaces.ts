@@ -55,7 +55,11 @@ export const noteDefinition = {
     for (const b of blocks) {
       if (!record(b)) return null
       if (b.type === 'text' && typeof b.text === 'string') continue
-      if (deliver || b.type !== 'tool-call' || b.name !== 'nexus_deliver') return null
+      if (deliver || b.type !== 'tool-call' || b.name !== 'nexus_card') return null
+      try {
+        const input = typeof b.arguments === 'string' ? JSON.parse(b.arguments) : b.arguments
+        if (!record(input) || input.action !== 'deliver') return null
+      } catch { return null }
       deliver = true
     }
     return deliver && deliveryText(event) ? { id: String(event.data.turn), role: 'start', exclusive: true } : null
@@ -127,14 +131,14 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     }, [notice])
     if (!update) return seat === 'dock' ? null : error ? h('span', { role: 'alert', className: 'nexus-field-error' }, t('liveError'))
       : h('span', { className: 'nexus-model-loader', role: 'status', 'aria-label': t('loading') })
-    const { activity, decision, tasks, config, templates, sessions } = update
+    const { activity, decision, tasks, config, cards: publications, sessions } = update
     function currentWorker(id: string) {
       const live = source.snapshot()
       const start = activity.workers.find(worker => worker.id === id)?.startedAt
       if (!live.error && id !== sessionId) return live.update?.activity.workers.find(worker => worker.id === id && worker.startedAt === start)
     }
     const props = {
-      activity, t, sessionId, title: update.title, tasks, config, templates, sessions, expanded: modal,
+      activity, t, sessionId, title: update.title, tasks, config, cards: publications, sessions, expanded: modal,
       pendingDecision: !!decision,
       expand: seat === 'panel' ? () => setModal(true) : undefined,
       open() {
@@ -186,7 +190,7 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     if (seat === 'panel') return h(Board, { ...props, frame })
     return h(React.Fragment, null, seat === 'trigger' ? h(Trigger, props) : h(Anchor, props),
       seat === 'dock' && decision && h('div', { key: decision.id, ref: prompt, style: { display: 'contents' } },
-        h(Decision, { t, decision, Portal, template: decision.template ?? templates?.decision,
+        h(Decision, { t, decision, Portal,
           answer: input => feed.answer(sessionId, input) })),
       modal && h(Board, { ...props, frame }))
   }
@@ -234,11 +238,9 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     })
   })
   const tool = 'tool.call.toolview'
-  for (const key of ['nexus_decide', 'nexus_deliver']) {
-    ctx.slots.inject(tool, () => ctx.slots.register({ name: tool, key, locale },
-      function Tool({ block, t }: { block: { isError?: boolean }; t: Translate }) {
-        return block.isError ? h('span', { className: 'nexus-field-error' }, t('invalid')) : null
-      }))
-  }
+  ctx.slots.inject(tool, () => ctx.slots.register({ name: tool, key: 'nexus_card', locale },
+    function Tool({ block, t }: { block: { isError?: boolean }; t: Translate }) {
+      return block.isError ? h('span', { className: 'nexus-field-error' }, t('invalid')) : null
+    }))
   return function BoardEntry(props: EntryProps) { return h(Live, { ...props, seat: 'trigger' }) }
 }

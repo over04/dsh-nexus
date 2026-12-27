@@ -1,9 +1,9 @@
 import type { ChangeEvent, ReactNode } from 'react'
 import type { BoardSession } from '../dashboard.ts'
-import { defaultBoard } from '../phases.ts'
-import { boardSources, elapsed, eventCount, projectSession, sessionTime, telemetryAt } from './board-data.ts'
+import { defaultBoard, phaseColor } from '../phases.ts'
+import { activePhases, boardSources, elapsed, eventCount, projectSession, sessionTime, telemetryAt } from './board-data.ts'
 import type { SessionView } from './board-data.ts'
-import { createCharts, phasePalette, tones } from './board-charts.ts'
+import { createCharts, phaseOrder, tones } from './board-charts.ts'
 import { alertText, createTree } from './board-tree.ts'
 import { createPresetMenu } from './menu.ts'
 import type { Translate } from './models.ts'
@@ -24,7 +24,7 @@ export interface BoardProps extends Omit<BoardSession, 'id' | 'title'> {
 interface SessionProps {
   t: Translate; view: SessionView; now: number; current: boolean; single: boolean
   sort: string; compress: boolean; follow: boolean; controls?: Pick<BoardProps, 'stop' | 'visit' | 'openFile'>
-  phase: string; choosePhase(id: string): void; status: string; chooseStatus(id: string): void
+  phase: string; choosePhase(name: string): void; status: string; chooseStatus(id: string): void
   visitMain(id: string): void
   focus(id: string): void
 }
@@ -67,20 +67,22 @@ export function createBoard(React: typeof import('react')) {
     const active = running || activity.events.some(event => event.end === undefined)
     const title = `${t('boardOpen')} · ${t('boardActiveCount').replace('{n}', String(running))}`
     return h('button', { type: 'button', className: 'nexus-action nexus-board-trigger', onClick: open, 'aria-label': title, title },
-      ring(phasePalette(t, activity, config), activity), h('i', { className: 'nx-dot', style: { backgroundColor: active ? tones.done : tones.muted } }), running)
+      ring(phaseOrder(activity, config), activity), h('i', { className: 'nx-dot', style: { backgroundColor: active ? tones.done : tones.muted } }), running)
   }
 
   function Anchor({ activity, config, t, open, tasks }: BoardProps) {
     const running = activity.workers.filter(worker => worker.status === 'running')
-    const current = activity.events.filter(event => event.end === undefined).at(-1)
-    if (!current && !running.length) return null
-    const palette = phasePalette(t, activity, config)
-    const phase = current && palette.get(current.phase)
-    const title = tasks?.tasks.find(task => task.id === current?.taskId)?.title || current?.label || running[0]?.label
+    const reports = activePhases(activity.events)
+    if (!reports.length && !running.length) return null
     return h('button', { type: 'button', className: 'nexus-board-anchor', onClick: open, title: t('boardOpen') },
-      ring(palette, activity), h('strong', null, t('boardTitle')),
+      ring(phaseOrder(activity, config), activity), h('strong', null, t('boardTitle')),
       running.length > 0 && t('boardActiveCount').replace('{n}', String(running.length)),
-      phase && h('span', { style: { color: phase.color } }, phase.name), h('span', { className: 'nexus-truncate' }, title),
+      reports.length ? h('span', { className: 'nx-anchor-phases' }, reports.map(({ agentId, taskId, phase, label, start }) => {
+        const agent = activity.workers.find(worker => worker.id === agentId)?.name ?? t('coordinator')
+        const title = tasks?.tasks.find(task => task.id === taskId)?.title || label
+        return h('span', { key: `${agentId}:${taskId}:${start}`, className: 'nexus-truncate', title: `${agent} · ${phase} · ${title}` },
+          h('span', { className: 'nx-phase-label' }, h('i', { className: 'nx-dot', style: { backgroundColor: phaseColor(phase) } }), phase), ' · ', reports.length > 1 && `${agent} · `, title)
+      })) : h('span', { className: 'nexus-truncate' }, running[0].label),
       icon('M4 12L12 4M5 4H12V11'))
   }
 
@@ -88,7 +90,6 @@ export function createBoard(React: typeof import('react')) {
     const { t, view, now, current, single, phase, choosePhase, status, chooseStatus, compress, follow } = props
     const { session, events, rows, files, workers, done, progress, total } = view
     const { activity, config = defaultBoard } = session
-    const palette = React.useMemo(() => phasePalette(t, activity, config), [t, activity, config])
     const [expanded, expand] = React.useState<boolean>()
     const auto = single || view.filtered || current
     const open = expanded ?? auto
@@ -96,8 +97,8 @@ export function createBoard(React: typeof import('react')) {
     const summary = counts(view, t)
     const { finished } = summary
     const data = open ? telemetryAt(activity, events, now) : activity
-    const measured = eventCount(data) > 0
-    const available = measured || workers.length > 0 || rows.length > 0 || files.length > 0
+    const measured = config.phases.length > 0 && eventCount(data) > 0
+    const available = measured || events.length > 0 || workers.length > 0 || rows.length > 0 || files.length > 0
     const hints = view.filtered ? [] : activity.hints ?? []
     const note = (!open && hints[0] && alertText(hints[0], t)) || (!view.filtered && session.tasks?.tasks.filter(task => !!task.note)
       .sort((a, b) => b.updatedAt - a.updatedAt)[0]?.note) || events.at(-1)?.label
@@ -123,27 +124,33 @@ export function createBoard(React: typeof import('react')) {
         'aria-label': `${session.title} · ${t('boardPendingDecision')} · ${t('boardMainChat')}`,
       }, h('span', { className: 'nx-pill' }, t('boardPendingDecision')), t('boardMainChat'), icon('M4 12L12 4M5 4H12V11'))),
       open && h(React.Fragment, null, !available && !session.pendingDecision && !hints.length && h('div', { className: 'nx-empty' }, t('boardEmpty')),
-        measured && h(Summary, { palette, data, events, now, t, idleGapMs: compress ? config.idleGapMs : 0, phase, choosePhase }),
-        (checks || hints.length > 0) && h(Notice, { checks, hints, phases: data, view, t }),
+        measured && h(Summary, { phases: phaseOrder(data, config), data, events, now, t, idleGapMs: compress ? config.idleGapMs : 0, phase, choosePhase }),
+        (checks || hints.length > 0) && h(Notice, { checks, hints, t }),
         rows.length > 0 && h('div', { className: 'nx-heading nx-grid' },
           h('div', { className: 'nx-inline' }, h('strong', null, t('boardTasks')), menu(statusMenu, status, chooseStatus),
             h('button', { type: 'button', className: 'nx-plain', 'aria-pressed': status === 'unfinished',
               onClick: () => chooseStatus(status === 'unfinished' ? '' : 'unfinished') }, `${t('boardUnfinished')} ${total - done}`)),
           h('span', null, t('boardAgents')), h('span', null, t('boardRoundTime')), h('span', { className: 'nx-time' }, t('boardTotal')),
           h('span', null, t('boardStatus')), h('span', null, t('boardCard'))),
-        rows.length > 0 && h(Tree, { ...props, palette }),
-        h(Journal, { ...props, palette }),
+        rows.length > 0 && h(Tree, props),
+        h(Journal, props),
         activity.truncated && h('div', { className: 'nx-notice' }, t('boardTruncated'))))
   }
 
   function Board(props: BoardProps) {
-    const { t, activity, tasks, config, templates, pendingDecision, sessionId, title, sessions, expand, expanded, frame } = props
-    const sources = React.useMemo(() => boardSources({ activity, tasks, config, templates, pendingDecision, sessionId, sessions }, title || t('boardCurrent')),
-      [activity, tasks, config, templates, pendingDecision, sessionId, title, sessions, t])
+    const { t, activity, tasks, config, cards, pendingDecision, sessionId, title, sessions, expand, expanded, frame } = props
+    const sources = React.useMemo(() => boardSources({ activity, tasks, config, cards, pendingDecision, sessionId, sessions }, title || t('boardCurrent')),
+      [activity, tasks, config, cards, pendingDecision, sessionId, title, sessions, t])
     const [picker, showPicker] = React.useState(false)
     const [ids, selectIds] = React.useState<string[]>([])
     const [query, search] = React.useState('')
-    const [phase, choosePhase] = React.useState('')
+    const [selection, choosePhase] = React.useState('')
+    const phaseItems = React.useMemo(() => {
+      const names = new Set(sources.flatMap(source => phaseOrder(source.activity, source.config)))
+      return [{ id: '', name: t('boardAllPhases') }, ...[...names].map(name => ({ id: name, name }))]
+    }, [sources, t])
+    const phase = phaseItems.some(item => item.id === selection) ? selection : ''
+    const hasPhases = phaseItems.length > 1
     const [status, chooseStatus] = React.useState('')
     const [sort, chooseSort] = React.useState('')
     const [agent, focus] = React.useState<{ session: string; id: string; name: string }>()
@@ -164,15 +171,6 @@ export function createBoard(React: typeof import('react')) {
       return () => window.clearInterval(timer)
     }, [live])
 
-    const phaseItems = React.useMemo(() => {
-      const names = new Map([['', t('boardAllPhases')]])
-      for (const source of sources) {
-        for (const item of phasePalette(t, source.activity, source.config).values()) {
-          if (!names.has(item.id)) names.set(item.id, item.name)
-        }
-      }
-      return [...names].map(([id, name]) => ({ id, name }))
-    }, [sources, t])
     const sortItems = [{ id: '', name: t('boardOrder') }, { id: 'updated', name: t('boardRecent') }, { id: 'time', name: t('boardLongest') }]
     const selected = ids.length === 1 ? sources.find(s => s.id === ids[0])?.title : undefined
     const label = selected || (ids.length ? t('boardSelected').replace('{n}', String(ids.length)) : `${t('boardAllSessions')} ${sources.length}`)
@@ -197,8 +195,8 @@ export function createBoard(React: typeof import('react')) {
         h('label', { className: 'nx-search' }, icon('M11 11l3 3M12 7A5 5 0 1 1 2 7a5 5 0 0 1 10 0'),
           h('input', { type: 'search', 'aria-label': t('boardSearch'), placeholder: t('boardSearch'), value: query,
             onChange: (e: ChangeEvent<HTMLInputElement>) => search(e.target.value) })),
-        menu(phaseItems, phase, choosePhase), menu(sortItems, sort, chooseSort),
-        toggle(t('boardCompress'), compress, setCompress), toggle(t('boardFollow'), follow, followCurrent)),
+        hasPhases && menu(phaseItems, phase, choosePhase), menu(sortItems, sort, chooseSort),
+        hasPhases && toggle(t('boardCompress'), compress, setCompress), toggle(t('boardFollow'), follow, followCurrent)),
       picker && h('div', { className: 'nx-inline nx-tools nx-sessions', role: 'group', 'aria-label': t('boardAllSessions') },
         h('button', { type: 'button', className: 'nx-plain', 'aria-pressed': !ids.length, onClick: () => chooseSessions([]) }, t('boardAllSessions')),
         sources.map(({ id, title }) => h('button', { type: 'button', className: 'nx-plain nexus-truncate', key: id, title,

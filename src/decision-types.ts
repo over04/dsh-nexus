@@ -17,7 +17,7 @@ export interface DecisionQuestion {
 }
 
 export interface DecisionInput extends DecisionQuestion { related?: DecisionQuestion[] }
-export interface Decision extends DecisionInput { id: string; template?: Template }
+export interface Decision extends DecisionInput { id: string; template: Template }
 export type DecisionFields = Record<string, string | string[] | boolean>
 export interface DecisionSelection { index: number; note?: string; checked?: boolean; fields?: DecisionFields }
 export interface DecisionAnswer extends DecisionSelection { id: string; related?: DecisionSelection[] }
@@ -95,7 +95,7 @@ export function decisionInput(value: unknown): DecisionInput {
 export function isDecision(value: unknown): value is Decision {
   if (!record(value) || typeof value.id !== 'string' || !value.id.trim()) return false
   const { id, template, ...input } = value
-  if (template !== undefined && (!isTemplate(template) || template.mode !== 'interactive')) return false
+  if (!isTemplate(template) || template.mode !== 'interactive') return false
   try { decisionInput(input); return true } catch { return false }
 }
 

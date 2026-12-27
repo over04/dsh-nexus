@@ -1,7 +1,7 @@
 import type { DocumentPortal } from './index.ts'
 import type { Decision, DecisionAnswer, DecisionSelection } from '../decision-types.ts'
 import type { CardNode, Template } from '../reply.ts'
-import { isTemplate, templateFor } from '../templates.ts'
+import { isTemplate } from '../templates.ts'
 import { displayTemplate } from './cards.ts'
 import { createCardView } from './card-view.ts'
 import { choice } from './card-controls.ts'
@@ -22,7 +22,7 @@ export const en: Record<keyof typeof zh, string> = {
   decisionNumber: 'Question {n} of {total}',
 }
 
-type Props = { t: Translate; Portal: DocumentPortal; decision: Decision; template?: Template; answer(input: unknown): Promise<void> }
+type Props = { t: Translate; Portal: DocumentPortal; decision: Decision; answer(input: unknown): Promise<void> }
 
 export function collectAnswer(decision: Decision, template: Template, drafts: Draft[]): DecisionAnswer | undefined {
   const questions = [decision, ...decision.related ?? []]
@@ -102,7 +102,7 @@ export function createDecision(React: typeof import('react')) {
 
   // A refresh of the same question keeps the draft; another question owns new state and callbacks.
   return function DecisionView(props: Props) {
-    const template = props.decision.template ?? props.template ?? templateFor('decision')
+    const { template } = props.decision
     if (template.mode !== 'interactive' || !isTemplate(template)) return null
     return h(Prompt, { ...props, template: displayTemplate(template, props.t), key: props.decision.id })
   }

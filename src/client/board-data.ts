@@ -32,28 +32,10 @@ export function eventCount({ counts }: Telemetry) {
   return Object.values(counts).reduce((total, count) => total + count, 0)
 }
 
-// Unfiltered totals also cover retained-away events. Never add the sampled part of an open call twice.
-export function telemetryAt(activity: Activity, events: ActivityEvent[], now: number): Telemetry {
-  const full = events === activity.events
-  const counts = full ? activity.counts : Object.fromEntries(Object.keys(activity.counts).map(id => [id, 0]))
-  const durations = full ? { ...activity.durations } : { ...counts }
-  let passed = 0, failed = 0, pending = 0
-  for (const event of events) {
-    const { phase, start, end } = event
-    if (full && (end !== undefined || activity.sampledAt === undefined)) continue
-    const from = full ? Math.max(start, activity.sampledAt ?? start) : start
-    durations[phase] = (durations[phase] ?? 0) + Math.max(0, (end ?? now) - from)
-    if (full) continue
-    counts[phase] = (counts[phase] ?? 0) + 1
-    if (event.verification) {
-      if (event.outcome === 'passed') passed++
-      else if (event.outcome === 'failed') failed++
-      else pending++
-    }
-  }
-  return { counts, durations, phaseNames: activity.phaseNames, phaseColors: activity.phaseColors,
-    passed: full ? activity.passed : passed, failed: full ? activity.failed : failed,
-    pending: full ? activity.pending : pending, warning: full && activity.warning }
+export { telemetryAt } from '../activity.ts'
+
+export function activePhases(events: ActivityEvent[]) {
+  return events.filter((event): event is ActivityEvent & { phase: string } => event.end === undefined && !!event.phase)
 }
 
 export interface TaskVersion {
@@ -65,7 +47,7 @@ export interface TaskRound {
 }
 export interface TaskRow {
   task: TaskNode; owners: string[]; children: TaskRow[]; rounds: TaskRound[]
-  events: ActivityEvent[]; files: ActivityFile[]; done: number; total: number; progress: number
+  events: ActivityEvent[]; runningPhases: ReturnType<typeof activePhases>; files: ActivityFile[]; done: number; total: number; progress: number
 }
 export interface BoardFilter { query: string; phase: string; status: string; agent?: string }
 
@@ -147,7 +129,14 @@ function groupRounds(versions: TaskVersion[], events: ActivityEvent[], owners: S
 
 export function roundTime(round: TaskRound, now: number) {
   const time = round.runs.reduce((sum, run) => sum + Math.max(0, (run.endedAt ?? now) - run.startedAt), 0)
-  return round.outsideRuns.reduce((sum, e) => sum + Math.max(0, (e.end ?? now) - e.start), time)
+  // A reported interval may include many observed tool calls. Count each agent’s time only once.
+  const until = new Map<string, number>()
+  return [...round.outsideRuns].sort((a, b) => a.start - b.start).reduce((sum, event) => {
+    const from = Math.max(event.start, until.get(event.agentId) ?? 0)
+    const to = Math.max(from, event.end ?? now)
+    until.set(event.agentId, to)
+    return sum + to - from
+  }, time)
 }
 
 export function taskTime(row: TaskRow, now: number): number {
@@ -204,14 +193,14 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
     const titleMatch = parentMatch || [task.title, task.note].some(text => text?.toLowerCase().includes(query))
     const children = (branches.get(task.id) ?? []).flatMap(child => visit(child, titleMatch))
     const stateMatch = !status || (status === 'unfinished' ? !finalTask(task) : task.status === status)
-    const ownMatch = stateMatch && (!phase || task.phase === phase || events.length > 0)
+    const ownMatch = stateMatch && (!phase || events.length > 0)
       && (!agent || ids.has(agent)) && (titleMatch || [...ids].some(byAgent))
     if (!children.length && !ownMatch) return []
     const ownEvents = ownMatch ? events.filter(e => titleMatch || byAgent(e.agentId)) : []
     if (ownMatch) visible.add(task.id)
     for (const event of ownEvents) matches.add(event)
     const owners = new Set(ownMatch ? [...ids].filter(id => (!agent || id === agent) && (titleMatch || byAgent(id))
-      && (!phase || task.phase === phase || ownEvents.some(event => event.agentId === id))) : [])
+      && (!phase || ownEvents.some(event => event.agentId === id))) : [])
     for (const id of owners) members.add(id)
     for (const child of children) for (const id of child.owners) owners.add(id)
     const done = Number(task.status === 'completed')
@@ -219,6 +208,7 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
     const stats = children.length ? totals(children) : { done: done * total, total, progress: done ? 100 : task.progress ?? 0 }
     const files = activity.files.filter(f => f.taskId === task.id && owners.has(f.agentId))
     return [{ task, ...stats, owners: [...owners], children, rounds: groupRounds(versions, ownEvents, owners, phase),
+      runningPhases: activePhases(ownEvents),
       events: [...ownEvents, ...children.flatMap(c => c.events)], files: [...files, ...children.flatMap(c => c.files)] }]
   }
   const rows = (branches.get(undefined) ?? []).flatMap(task => visit(task, bySession))
@@ -226,20 +216,22 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   const workers = activity.workers.filter(w => !filtered || members.has(w.id)
     || (!status && !phase && (!agent || agent === w.id) && (bySession || byAgent(w.id))))
   const files = activity.files.filter(f => !filtered || (members.has(f.agentId) && (!f.taskId || visible.has(f.taskId))))
-  const current = events.filter(event => event.end === undefined).at(-1)
-  const active = workers.some(w => w.status === 'running') || !!current
+  // Auto-scroll has one target; the status column lists every active report for its task.
+  let followEvent: ActivityEvent | undefined
+  for (const event of events) if (event.end === undefined && (!followEvent?.phase || event.phase)) followEvent = event
+  const active = workers.some(w => w.status === 'running') || !!followEvent
   const match = !filtered || rows.length > 0 || workers.length > 0 || events.length > 0
-  return { session, rows, events, current, workers, files, name, filtered, active, match, ...totals(rows) }
+  return { session, rows, events, followEvent, workers, files, name, filtered, active, match, ...totals(rows) }
 }
 
 export type SessionView = ReturnType<typeof projectSession>
 
 // Use the current feed (never its comparison copy) for the session with actionable controls.
 export function boardSources(source: Omit<BoardSession, 'id' | 'title'> & { sessionId?: string; sessions?: BoardSession[] }, label: string) {
-  const { activity, tasks, config, templates, pendingDecision, sessions = [] } = source
+  const { activity, tasks, config, cards, pendingDecision, sessions = [] } = source
   const id = source.sessionId ?? tasks?.sessionId ?? activity.coordinatorId ?? ''
   const title = sessions.find(session => session.id === id)?.title || label
-  const current: BoardSession = { id, title, activity, tasks, config, templates, pendingDecision }
+  const current: BoardSession = { id, title, activity, tasks, config, cards, pendingDecision }
   return [current, ...sessions.filter(session => session.id !== id)]
 }
 

@@ -1,11 +1,10 @@
 import type { ChangeEvent, DragEvent, KeyboardEvent, MouseEvent, ReactNode, RefObject } from 'react'
+import type { PhaseDefinition } from '../phases.ts'
 import { cardTypes } from '../reply.ts'
 import type { CardNode, CardType, Template } from '../reply.ts'
-import type { TemplateBindings } from '../shared.ts'
 import { builtins, isContainer, isControl, maxNodes } from '../templates.ts'
-import type { CardMoment } from '../templates.ts'
-import { createWorkCard, sampleData } from './cards.ts'
-import { assignment, canInsert, components, duplicateNode, moments, newNode, previewCard, templateIssue } from './editor-data.ts'
+import { createWorkCard } from './cards.ts'
+import { canInsert, components, duplicateNode, newNode, previewData, templateIssue } from './editor-data.ts'
 import { createModal } from './modal.ts'
 import type { Translate } from './models.ts'
 import { createInspector } from './studio-inspector.ts'
@@ -14,7 +13,7 @@ import { dropSlot, insertSlot, outline, parseSource, placeNode, recordEdit, repl
 import type { Entry, Slot } from './studio-model.ts'
 
 interface Props {
-  initial: Template; custom: Template[]; t: Translate; busy: boolean; bindings: TemplateBindings; preferred?: CardMoment
+  initial: Template; custom: Template[]; phases?: PhaseDefinition[]; t: Translate; busy: boolean
   save(template: Template): Promise<string | undefined>; close(): void; fallbackFocus: RefObject<HTMLElement | null>
 }
 type Source = { type: CardType } | { id: string }
@@ -51,7 +50,7 @@ export function createStudio(React: typeof import('react')) {
   const Card = createWorkCard(React)
   const Modal = createModal(React)
   const Inspector = createInspector(React)
-  return function Studio({ t, initial, custom, busy, bindings, preferred, save, close, fallbackFocus }: Props) {
+  return function Studio({ t, initial, custom, phases, busy, save, close, fallbackFocus }: Props) {
     const [history, setHistory] = React.useState(() => {
       const history = startHistory(initial)
       const focus = outline(initial.ui).find(e => e.node.type === (initial.mode === 'interactive' ? 'choices' : 'phases'))
@@ -74,23 +73,25 @@ export function createStudio(React: typeof import('react')) {
     const drag = React.useRef<Source | null>(null)
     const reveal = React.useRef(false)
     const canvas = React.useRef<HTMLDivElement>(null)
+    const previewButton = React.useRef<HTMLButtonElement>(null)
     const searchBox = React.useRef<HTMLInputElement>(null)
     const entries = React.useMemo(() => outline(template.ui), [template.ui])
     const byId = (id: string) => entries.find(item => item.node.id === id)
     const active = byId(selected)
     const interactive = template.mode === 'interactive'
     const designing = !preview && !schema
-    const data = React.useMemo(() => ({ ...sampleData(t), blocks: previewCard(t, template).blocks }), [t, template])
+    const data = React.useMemo(() => previewData(t, template, phases), [t, template, phases])
     const stored = custom.find(item => item.id === initial.id)
     const original = React.useRef(stored)
     const stale = original.current !== stored && JSON.stringify(stored) !== JSON.stringify(original.current)
-    const prepared = { ...template, name: template.name.trim() }
+    const prepared = { ...template, name: template.name.trim(), description: template.description.trim() }
     const problem = templateIssue(prepared)
     const duplicate = [...builtins, ...custom].some(row => row.id !== initial.id && row.name.toLowerCase() === prepared.name.toLowerCase())
-    const issue = parseError ?? (stale ? t('stale') : problem ? t(problem) : duplicate ? t('tplDuplicate') : undefined)
+    const issue = parseError ?? (stale ? t('stale') : duplicate ? t('tplDuplicate') : problem ? t(problem) : undefined)
     const dirty = !!parseError || (template !== initial && JSON.stringify(template) !== JSON.stringify(initial))
-    const { usage, preview: moment } = assignment(template, bindings, preferred)
-    const usageText = usage.length ? usage.map(id => t(moments[id])).join(' / ') : t('tplUnused')
+    const [checkDescription, setCheckDescription] = React.useState(!!initial.description)
+    const missing = problem === 'tplMissingDescription' && !checkDescription && designing
+    const warning = failure || (missing && !duplicate && !stale ? undefined : issue)
     React.useLayoutEffect(() => {
       if (panel === 'tplComponent' && !entries.length && designing) searchBox.current?.focus()
       if (!reveal.current || !designing) return
@@ -125,9 +126,13 @@ export function createStudio(React: typeof import('react')) {
       setFailure(undefined)
     }
     function leave() {
-      if (preview) showPreview(false)
-      else if (dirty) confirmDiscard(true)
+      if (dirty) confirmDiscard(true)
       else close()
+    }
+    function dismiss() {
+      if (!preview) return leave()
+      previewButton.current?.focus({ preventScroll: true })
+      showPreview(false)
     }
     async function persist() {
       if (busy || issue) return
@@ -270,7 +275,7 @@ export function createStudio(React: typeof import('react')) {
         h('button', { className: 'nexus-action', type: 'button', onClick: () => select('') }, t('tplCard')),
         path.map(({ node }) => h('button', { className: 'nexus-action', type: 'button', key: node.id,
           'aria-current': node.id === selected ? 'true' : undefined, onClick: () => select(node.id, true) }, t(components[node.type]))),
-        !!template.sections.length && h('button', { className: 'nexus-action', type: 'button', onClick: () => {
+        h('button', { className: 'nexus-action', type: 'button', onClick: () => {
           select(''); setPanel('tplProperty')
         } }, t('tplSections')),
         h('span', { className: 'nexus-caption' }, t('tplSample')))
@@ -307,28 +312,33 @@ export function createStudio(React: typeof import('react')) {
           wrap: 'off', 'aria-label': t('tplUi') + ' JSON', 'aria-invalid': !!parseError,
           onChange: (e: ChangeEvent<HTMLTextAreaElement>) => changeSource(e.currentTarget.value) }))
     }
+    const title = t(stored ? 'tplEdit' : 'tplNew')
     const header = h('div', { className: 'nxs-header' },
-      h('div', { className: 'nxs-title' }, tool(t('previous'), 'back', leave, busy),
-        h('span', { className: 'nxs-path' }, t('tplManager'), '  ›'),
-        h('input', { type: 'text', value: template.name, autoComplete: 'off', maxLength: 64, 'aria-label': t('tplName'),
-          'data-modal-autofocus': stored ? undefined : 'select', readOnly: busy || schema || preview, 'aria-invalid': !template.name.trim(),
-          onChange: (e: ChangeEvent<HTMLInputElement>) => edit({ ...template, name: e.currentTarget.value }, selected, 'name') }),
+      h('div', { className: 'nxs-title' }, h('h2', { className: 'nexus-truncate' }, preview ? prepared.name : title),
         h('span', { className: 'nexus-tag' }, t(interactive ? 'tplInteractive' : 'tplDisplay'))),
       !preview && tabs(['visual', 'schema'] as const, schema ? 'schema' : 'visual', id => id === 'schema' ? 'Schema' : t('tplVisual'),
         id => { if (!parseError) { showSchema(id === 'schema'); resetSource() } }, 'nxs-segments'),
-      h('div', { className: 'nxs-usage' },
-        h('span', null, t('tplPreviewFor'), h('b', null, t(moment ? moments[moment] : 'tplWork'))),
-        h('span', { title: usageText }, t('tplPresetUsage'), h('b', null, usageText))),
       h('div', { className: 'nxs-operations' },
-        h('button', { className: 'nexus-action nexus-new', type: 'button', 'aria-pressed': preview, disabled: busy || !!parseError || !!problem,
+        h('button', { ref: previewButton, className: 'nexus-action nexus-new', type: 'button', 'aria-pressed': preview,
+          disabled: busy || !!parseError || !!problem,
           onClick: () => showPreview(!preview) }, icon('preview'), t(preview ? 'tplReturn' : 'tplPreview')),
         h('button', { className: 'nexus-action nexus-save', type: 'button', disabled: busy || !!issue, onClick: () => void persist() },
-          busy && h('span', { role: 'progressbar', className: 'nexus-model-loader', 'aria-label': t('saving') }), t(busy ? 'saving' : 'save'))))
-    return h(Modal, { title: t('tplManager'), closeLabel: t('close'), className: 'nexus-template-manager', onClose: leave, busy, wide: true, fallbackFocus },
+          busy && h('span', { role: 'progressbar', className: 'nexus-model-loader', 'aria-label': t('saving') }), t(busy ? 'saving' : 'save')),
+        tool(t('close'), 'close', leave, busy)))
+    const identity = designing && h('div', { className: 'nxs-identity' },
+      h('label', null, t('tplName'), h('input', { type: 'text', value: template.name, autoComplete: 'off', maxLength: 64,
+        'aria-label': t('tplName'), required: true, 'data-modal-autofocus': stored ? true : 'select', readOnly: busy,
+        'aria-invalid': !prepared.name || duplicate, onChange: (e: ChangeEvent<HTMLInputElement>) =>
+          edit({ ...template, name: e.currentTarget.value }, selected, 'name') })),
+      h('label', null, t('tplDescription'), h('textarea', { value: template.description, rows: 2, maxLength: 1000,
+        'aria-label': t('tplDescription'), required: true, placeholder: t('tplDescriptionHint'), readOnly: busy,
+        'aria-invalid': checkDescription && !prepared.description, onBlur: () => setCheckDescription(true),
+        onChange: (e: ChangeEvent<HTMLTextAreaElement>) => edit({ ...template, description: e.currentTarget.value }, selected, 'description') })))
+    return h(Modal, { title, frameless: true, className: 'nexus-template-manager', onClose: dismiss, busy, fallbackFocus },
       h('div', { className: 'nxs-studio', onKeyDown: keyDown, onBlurCapture: () => {
         if (history.group) setHistory(state => ({ ...state, group: undefined }))
-      } }, header,
-      (failure || issue) && h('div', { role: 'alert', className: 'nxs-error' }, failure || issue),
+      } }, header, identity,
+      warning && h('div', { role: 'alert', className: 'nxs-error' }, warning),
       designing && tabs(['tplComponent', 'tplCanvas', 'tplProperty'] as const, panel, id => t(id), setPanel, 'nxs-mobile'),
       h('div', { className: 'nxs-body', inert: busy, 'data-mode': preview ? 'preview' : schema ? 'schema' : 'design', 'data-panel': panel },
         designing ? palettePanel() : !preview && sourcePanel(), previewPanel(),

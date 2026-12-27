@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from 'react'
+import type { ComponentProps, KeyboardEvent, ReactNode, RefObject } from 'react'
 
 export const zh = {
   presetRenameTitle: '重命名预设', presetDeleteTitle: '删除预设', modelSourceTitle: '切换模型来源',
@@ -16,6 +16,7 @@ interface ModalProps {
   footer?: ReactNode
   busy?: boolean
   wide?: boolean
+  frameless?: boolean
   className?: string
   closeLabel?: string
   fallbackFocus?: RefObject<HTMLElement | null>
@@ -32,7 +33,7 @@ function keyDown(event: KeyboardEvent<HTMLDialogElement>) {
   const dialog = event.currentTarget
   const active = dialog.ownerDocument.activeElement
   if (active?.closest('[role=menu],[data-menu-popup]')) return
-  const controls = [...dialog.querySelectorAll<HTMLElement>('button,input,textarea,select,a[href],[tabindex],[contenteditable]')]
+  const controls = [...dialog.querySelectorAll<HTMLElement>('button,input,textarea,select,summary,a[href],[tabindex],[contenteditable]')]
     .filter(node => node.tabIndex >= 0 && !node.matches(':disabled') && !node.closest('[hidden],[inert]')
       && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden')
   const first = controls[0] ?? dialog, last = controls.at(-1) ?? dialog
@@ -45,7 +46,7 @@ function keyDown(event: KeyboardEvent<HTMLDialogElement>) {
 
 export function createModal(React: typeof import('react')) {
   const h = React.createElement
-  return function Modal({ title, onClose, children, footer, busy = false, wide = false, className = '', closeLabel, fallbackFocus }: ModalProps) {
+  return function Modal({ title, onClose, children, footer, busy = false, wide = false, className = '', closeLabel, fallbackFocus, frameless }: ModalProps) {
     const root = React.useRef<HTMLDialogElement>(null)
     const outside = React.useRef(false)
     const titleId = React.useId()
@@ -70,9 +71,11 @@ export function createModal(React: typeof import('react')) {
     }, [fallbackFocus])
     const close = () => { if (!busy) onClose() }
     const label = closeLabel ?? (document.documentElement.lang.startsWith('zh') ? zh : en).modalClose
-    return h('dialog', { ref: root, className: `nexus-dialog ${className}`.trim(), role: 'dialog',
-      'aria-modal': true, 'aria-labelledby': titleId, 'aria-busy': busy, 'data-wide': wide, onKeyDown: keyDown,
-      onCancel: (event: SyntheticEvent<HTMLDialogElement>) => { event.preventDefault(); event.stopPropagation(); close() },
+    const props: ComponentProps<'dialog'> & { 'data-wide': boolean } = {
+      ref: root, className: `nexus-dialog ${className}`.trim(), role: 'dialog',
+      'aria-modal': true, 'aria-busy': busy, 'data-wide': wide, onKeyDown: keyDown,
+      'aria-label': frameless ? title : undefined, 'aria-labelledby': frameless ? undefined : titleId,
+      onCancel: event => { event.preventDefault(); event.stopPropagation(); close() },
       onContextMenu: event => event.stopPropagation(),
       onPointerDown: event => {
         event.stopPropagation()
@@ -84,7 +87,8 @@ export function createModal(React: typeof import('react')) {
         if (outside.current && event.target === event.currentTarget) close()
         outside.current = false
       },
-    }, h('div', { className: 'nexus-dialog-panel' },
+    }
+    return h('dialog', props, frameless ? children : h('div', { className: 'nexus-dialog-panel' },
       h('div', { className: 'nexus-dialog-heading' }, h('h2', { id: titleId }, title),
         busy && h('span', { className: 'nexus-model-loader', role: 'progressbar', 'aria-labelledby': titleId }),
         h('button', { type: 'button', className: 'nexus-action nexus-icon', 'aria-label': label, disabled: busy, onClick: close },

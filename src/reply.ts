@@ -23,11 +23,10 @@ export interface CardNode {
   showDescription?: boolean; showRecommendation?: boolean
 }
 
-// Sections define the delivery tool input; only the independent UI tree controls presentation.
+// Sections describe agent-supplied data; the UI tree controls presentation.
 export interface Template {
-  id: string; name: string; mode: 'display' | 'interactive'; sections: Section[]; ui: CardNode[]
+  id: string; name: string; description: string; mode: 'display' | 'interactive'; sections: Section[]; ui: CardNode[]
 }
-export const defaultTemplateId = 'development'
 
 export interface Detail {
   title: string; text: string; file?: string; line?: number

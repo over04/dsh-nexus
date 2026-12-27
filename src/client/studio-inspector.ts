@@ -102,11 +102,14 @@ export function createInspector(React: typeof import('react')) {
         id => t(id === 'clock' ? 'tplClock' : 'tplShort'), format => update({ format })))
   }
 
-  function deliveryFields({ t, template, edit }: Props) {
+  function contentFields({ t, template, edit }: Props) {
     const { sections } = template
-    if (!sections.length) return null
-    const bound = outline(template.ui).flatMap(({ node }) => [node.bind, node.when?.bind])
-    const kinds = primitives.filter(k => k !== 'summary' && (k !== 'telemetry' || !sections.some(s => s.kind === k)))
+    const entries = outline(template.ui)
+    if (template.mode === 'interactive') return h(React.Fragment, null, h('strong', null, t('tplSections')),
+      entries.map(({ node }) => isControl(node.type) && h('button', { type: 'button', key: node.id, className: 'nexus-action',
+        onClick: () => edit(template, node.id) }, icon(node.type), node.title ?? t(components[node.type]))))
+    const bound = entries.flatMap(({ node }) => [node.bind, node.when?.bind])
+    const kinds = primitives.filter(k => sections.length ? k !== 'summary' && (k !== 'telemetry' || !sections.some(s => s.kind === k)) : k === 'summary')
     function section(row: Section) {
       const inUse = bound.some(path => path?.split('.')[1] === row.id)
       const { min, max } = sectionLimits(row.kind)
@@ -117,7 +120,7 @@ export function createInspector(React: typeof import('react')) {
         row.kind !== 'telemetry' && number(t('tplLimit'), row.limit || undefined, min, max, limit => set({ limit: limit ?? 0 })),
         row.kind !== 'summary' && toggle(t('tplRequired'), row.required, required => set({ required })),
         row.kind === 'items' && toggle(t('tplHighlight'), !!row.highlight, highlight => set({ highlight })),
-        row.kind !== 'summary' && h('button', { type: 'button', className: 'nexus-action nexus-danger', disabled: inUse,
+        (row.kind !== 'summary' || sections.length === 1) && h('button', { type: 'button', className: 'nexus-action nexus-danger', disabled: inUse,
           title: inUse ? t('tplSourceRequired') : undefined, onClick: () => edit({ ...template, sections: sections.filter(s => s.id !== row.id) }) },
         t('tplRemoveSection')))
     }
@@ -127,8 +130,9 @@ export function createInspector(React: typeof import('react')) {
         const row = newSection(t, kind)
         const next = { ...template, sections: [...sections, row] }
         const node = { ...newNode(t, next, deliveryTypes[kind]), bind: 'blocks.' + row.id, title: row.title }
+        if (kind === 'summary') delete node.text
         edit({ ...next, ui: [...template.ui, node] }, node.id)
-      }, sections.length >= 12 || outline(template.ui).length >= maxNodes))
+      }, sections.length >= 12 || entries.length >= maxNodes))
   }
 
   function properties({ t, template, selected, move }: Props, node: CardNode, update: Patch, replace: (next: CardNode) => void) {
@@ -178,6 +182,6 @@ export function createInspector(React: typeof import('react')) {
         h('div', { className: 'nxs-label' }, icon(node?.type ?? 'row'), node ? t(components[node.type]) : t('tplCard')),
         node ? active === 'tplStyle' ? appearance(t, node, update) : active === 'tplEvent' ? events(t, template, node, update, replace)
           : properties(props, node, update, replace)
-          : h(React.Fragment, null, input(t('tplName'), template.name, name => edit({ ...template, name }, '', 'name')), deliveryFields(props))))
+          : contentFields(props)))
   }
 }

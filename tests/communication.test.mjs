@@ -66,14 +66,14 @@ test('子代理仅覆盖汇报指令，卸载时释放所有提示注册', () =>
     return () => entries.delete(entry.name)
   }
   const agent = { ctx: { systemPrompt: { section: register, context: register } } }
-  const dispose = bindWorkerPrompt(agent, { namesOf: () => ({ self: 'a/b', parent: 'a' }) }, () => 'evidence')
+  const dispose = bindWorkerPrompt(agent, { namesOf: () => ({ self: 'a/b', parent: 'a' }) }, () => 'nexus_card read: evidence')
   assert.equal(entries.get('behavior:progress-updates').text, '')
   assert.match(entries.get('subagent:identity').text(), /"a\/b".*"a"/)
   const scope = entries.get('nexus:collaboration').text()
   assert.match(scope, /nexus_tasks.*assigned branch only/)
   assert.match(scope, /active peers.*only to the coordinator/)
   assert.match(scope, /never ask or decide for the user/)
-  assert.match(scope, /delivery fields.*evidence/)
+  assert.match(scope, /nexus_card read: evidence/)
   assert.doesNotMatch(scope, /permission|sandbox|worktree|read-only/i)
   dispose()
   assert.equal(entries.size, 0)

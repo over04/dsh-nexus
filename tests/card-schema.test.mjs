@@ -1,28 +1,27 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { builtins, bindingsFor, cardMoments, isTemplate, supportsMoment, templateFor, validateFields } from '../src/templates.ts'
+import { phaseColor } from '../src/phases.ts'
+import { builtins, bindingsFor, isTemplate, getTemplate, validateFields } from '../src/templates.ts'
 import { valueAt, visible } from '../src/card-schema.ts'
 import { createCardView } from '../src/client/card-view.ts'
 import { createCard, createWorkCard, zh } from '../src/client/cards.ts'
 import { collectAnswer, zh as decisionZh } from '../src/client/decision.ts'
 
-const work = (...ui) => ({ id: 'overview', mode: 'display', name: '进度', sections: [], ui })
+const work = (...ui) => ({ id: 'overview', mode: 'display', name: '进度', description: '说明进度', sections: [], ui })
 const label = { id: 'title', type: 'heading', bind: 'title' }
-const base = templateFor('decision')
+const base = getTemplate('decision')
 const extra = (...controls) => ({ ...base, ui: [...base.ui, ...controls] })
 const options = [{ label: 'A', description: '方案一', impact: [], recommended: true },
   { label: 'B', description: '方案二', impact: [] }, { label: 'C', description: '方案三', impact: [], excluded: '未启用' }]
 
-test('六种时机严格按输入来源与模式选取模板', () => {
+test('按卡片 ID 精确读取定义，介绍必填且没有默认卡片', () => {
   for (const t of builtins) assert(isTemplate(t), t.id)
-  for (const moment of cardMoments) assert(supportsMoment(templateFor(moment), moment))
-  assert.equal(templateFor('final', { final: 'decision' }).id, 'development')
-  assert.equal(templateFor('progress', { progress: 'missing' }).id, 'progress')
-  assert.equal(templateFor('decision', { decision: 'brief' }).id, 'decision')
   const view = work(label)
-  assert.equal(templateFor('change', { change: view.id }, [view]), view)
-  assert(!supportsMoment(view, 'final'))
-  assert(bindingsFor(templateFor('final'), 'files').includes('blocks.files'))
+  assert.equal(getTemplate(view.id, [view]), view)
+  assert.throws(() => getTemplate('missing'), /Unknown card/)
+  for (const description of [undefined, '', '  ', 'a'.repeat(1001)]) assert(!isTemplate({ ...view, description }))
+  assert(!isTemplate({ ...view, moment: 'progress' }))
+  assert(bindingsFor(getTemplate('development'), 'files').includes('blocks.files'))
   assert(!bindingsFor(view, 'heading').includes('blocks.summary.text'))
 })
 
@@ -143,13 +142,12 @@ test('真实阶段、进度、轮次和任务按条件绘制；编辑态保留�
     { id: 'flag', type: 'text', text: 'hidden', when: { bind: 'progress', op: 'neq', value: 50 } },
   ] })
   const data = { title: '测试看板', progress: 50, metrics: [{ label: '数量', value: 12 }], tasks: [{ title: '构建' }],
-    rounds: [{ title: '复核' }], agents: [{ name: '执行者' }], phases: { counts: { research: 0, execute: 0, test: 1, custom: 1 },
-      durations: { research: 0, execute: 0, test: 2000, custom: 6000 }, phaseNames: { custom: '自定义阶段', test: '测试' },
-      phaseColors: { custom: '#123456' }, warning: false, passed: 1, pending: 0, failed: 0 } }
+    rounds: [{ title: '复核' }], agents: [{ name: '执行者' }], phases: { counts: { 测试: 1, 自定义阶段: 1 },
+      durations: { 测试: 2000, 自定义阶段: 6000 }, warning: false, passed: 1, pending: 0, failed: 0 } }
   const nodes = flat(render({ template, data, t }))
   for (const name of ['测试看板', '50%', '数量', '复核', '构建', '执行者', '自定义阶段', '75%', '00:08']) assert(nodes.includes(name), name)
   assert(!nodes.includes('hidden'))
-  assert(nodes.some(n => n?.type === 'circle' && n.props.stroke === '#123456'))
+  assert(nodes.some(n => n?.type === 'circle' && n.props.stroke === phaseColor('自定义阶段')))
   assert(nodes.some(n => n?.type === 'table'))
   assert(!nodes.some(n => n?.type === 'button'))
   const ids = []
@@ -191,14 +189,14 @@ test('表单草稿与服务端一致拒绝非法单行值、稀疏数组和继�
   assert.deepEqual(collectAnswer({ id: 'x', options }, base, [{ index: 1, note: ' 可以 ' }]), { id: 'x', index: 1, note: '可以' })
 })
 
-test('阶段条形图按用户配置控制总计、比例、零耗时及主题颜色', () => {
-  const phases = { counts: { research: 2, execute: 2, test: 0 }, durations: { research: 2000, execute: 8000, test: 0 },
+test('阶段条形图按用户配置控制总计、比例、零耗时及名称颜色', () => {
+  const phases = { counts: { 调研: 2, 执行: 2, 测试: 0 }, durations: { 调研: 2000, 执行: 8000, 测试: 0 },
     warning: false, passed: 0, failed: 0, pending: 0 }
   const node = { id: 'time', type: 'phases', bind: 'phases', chart: 'bars', showRatio: true, showTotal: false, hideEmpty: true }
   const view = flat(render({ template: work(node), data: { phases }, t }))
   assert(view.includes('20%') && view.includes('80%'))
   assert(!view.includes('测试') && !view.includes('00:10'))
-  assert(view.some(n => n?.props?.style?.backgroundColor === 'var(--dsw-alias-state-business-primary)'))
+  assert(view.some(n => n?.props?.style?.backgroundColor === phaseColor('调研')))
   const list = flat(render({ template: work({ ...node, chart: 'list', showRatio: false, showTotal: true }), data: { phases }, t }))
   assert(!list.includes('20%') && list.includes('00:10'))
 })

@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import type { Agent, PresetContext } from './host.ts'
+import type { Agent } from './host.ts'
 import { decisionInput, isDecisionAnswer, maxRelated } from './decision-types.ts'
 import type { Decision } from './decision-types.ts'
 import { readHistory, recall, resolved, validChoice } from './decision-history.ts'
 import type { QuestionState } from './decision-history.ts'
-import { isTemplate, templateFor } from './templates.ts'
+import { isTemplate } from './templates.ts'
 import type { Template } from './reply.ts'
 
 export interface DecisionHost {
   current?(sessionId: string): Agent | undefined
-  template?(sessionId: string): Template | undefined
   // Material scope only. Progress, model selection and unrelated tasks are not revisions of this choice.
   scope?(sessionId: string, taskId?: string): string | number | undefined
   read?(sessionId: string): unknown
@@ -72,15 +71,15 @@ export function createDecisions(host: DecisionHost = {}) {
   }
 
   return {
-    async ask(agent: Agent, input: unknown, signal: AbortSignal): Promise<string> {
+    async ask(agent: Agent, input: unknown, signal: AbortSignal, selected: Template): Promise<string> {
       signal.throwIfAborted()
       if (disposed) throw new Error('Nexus decisions are unavailable')
       if (!owner(agent)) throw new Error('Only the main session can request a decision')
       const sessionId = agent.id
       if (active(sessionId) || saving.has(sessionId)) throw new Error('A decision is already pending in this session')
       const { related, ...first } = decisionInput(input)
-      const template = structuredClone(host.template?.(sessionId) ?? templateFor('decision'))
-      if (!isTemplate(template) || template.mode !== 'interactive') throw new Error('Invalid decision template')
+      const template = structuredClone(selected)
+      if (!isTemplate(template) || template.mode !== 'interactive') throw new Error('Expected an interactive card')
       const history = readHistory(host.read ? host.read(sessionId) : memory.get(sessionId))
       const states = [first, ...related ?? []].map(question =>
         recall(history, sessionId, question, scope(sessionId, question.taskId), template))
@@ -155,19 +154,6 @@ const questionSchema = {
   },
 }
 
-export function registerDecision(ctx: PresetContext) {
-  ctx.tools.register({
-    name: 'nexus_decide', host: 'independent',
-    description: 'Resolve genuine product trade-offs not settled by the user. Group related choices in one request. Never request system permissions or authorization. Returns confirmed selections in order as JSON; unchanged choices are reused.',
-    parameters: { ...questionSchema, properties: { ...questionSchema.properties,
-      related: { type: 'array', minItems: 1, maxItems: maxRelated, items: questionSchema },
-    } },
-    isConcurrencySafe: () => false,
-    output: { schema: { type: 'string' }, render: (_, result) => [{ type: 'text', text: String(result) }] },
-    async execute(input, { agent, signal }) {
-      signal.throwIfAborted()
-      if (!agent) throw new Error('A live main session is required')
-      return ctx.nexusDispatch.ask(agent, input, signal)
-    },
-  })
-}
+export const decisionSchema = { ...questionSchema, properties: { ...questionSchema.properties,
+  related: { type: 'array', minItems: 1, maxItems: maxRelated, items: questionSchema },
+} }

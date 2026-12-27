@@ -1,7 +1,7 @@
 import type { ZodType } from 'zod'
 import type { Choice, Preset, Route } from './shared'
 import type { Admission, contextWindows } from './runtime-context'
-import type { Template, ReplyCard } from './reply'
+import type { PublishedCard } from './dashboard'
 import type { MonitorHost } from './monitor'
 import type { Activity } from './activity'
 import type { TaskBook } from './tasks'
@@ -9,7 +9,6 @@ import type { TaskBook } from './tasks'
 // Structural subset shared by the supported DSH distributions. No second copy of Cordis.
 export interface Agent {
   readonly id: string
-  inject(message: { role: 'user'; id: string; source: { kind: string; form: 'notice'; summary: string }; content: { type: 'text'; text: string }[] }): void
   readonly status: 'running' | 'idle'
   readonly runtimeContext?: unknown
   readonly inbox?: {
@@ -57,10 +56,9 @@ export interface Activation {
 }
 
 export interface Dispatch {
-  ask(agent: Agent, input: unknown, signal: AbortSignal): Promise<string>
-  template(sessionId: string): Template
+  catalog(sessionId: string): string
+  card(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
   canRender(sessionId: string): boolean
-  deliver(agent: Agent, input: unknown): ReplyCard
   budget(sessionId: string): { limit?: number; used: number }
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
   models(agent: Agent): Promise<(Route & { scenario?: string })[]>
@@ -80,6 +78,7 @@ interface Tables {
   boards: TaskBook
   activities: Activity
   decisions: string
+  cards: PublishedCard[]
 }
 
 export interface Domain {
@@ -142,7 +141,7 @@ interface NexusHost {
   } | undefined
   sessionProjections: { register(definition: typeof contextWindows): Promise<Admission> }
   storageDomain: { open(spec: {
-    name: string; version: number; tables: { [K in keyof Tables]: { valueSchema: ZodType<Tables[K]> } }
+    name: string; version: number; compatibleVersions?: number[]; tables: { [K in keyof Tables]: { valueSchema: ZodType<Tables[K]> } }
     global: { schema: ZodType<string>; initial: string }
   }): Promise<Domain> }
   connection: { fetch: { register(route: {
@@ -151,7 +150,6 @@ interface NexusHost {
   provide(key: 'nexusDispatch', service: Dispatch): () => void
   effect(setup: () => () => void | Promise<void>): void
   on(key: 'agent/created' | 'agent/disposed', fn: (event: { agent: Agent }) => void): void
-  on(key: 'agent/turn-stopping', fn: (event: { agent: Agent; turn: number; signal: AbortSignal }) => void): void
   on(key: 'agent/status', fn: (event: { agent: Agent; status: 'running' | 'idle' }) => void): void
   on(key: 'agent-preset/selected', fn: (id: string, preset: string) => void): void
   on(key: 'domain/changed', fn: (change: { domain: string }) => void): void

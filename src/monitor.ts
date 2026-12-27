@@ -1,7 +1,8 @@
 import { activityLimits, fileKind, isActivity } from './activity.ts'
 import type { Activity, ActivityCheck, ActivityEvent, ActivityFile, ActivityWorker } from './activity.ts'
 import type { Agent } from './host.ts'
-import { defaultBoard, isBoardConfig, matchPhase } from './phases.ts'
+import { defaultBoard, isBoardConfig, isPhaseName } from './phases.ts'
+import type { TaskBook } from './tasks.ts'
 import type { BoardConfig } from './phases.ts'
 import { activityHints, beginCall, changedFile, finishCheck } from './verification.ts'
 import type { OpenCall } from './verification.ts'
@@ -36,14 +37,15 @@ function label(value: unknown): string {
   return typeof value === 'string' ? value.slice(0, 160).replace(/[\x00-\x1f\x7f]/g, ' ').trim() : ''
 }
 
-const researchTools = new Set([
+const observedTools = new Set([
+  'write', 'edit', 'apply_patch', 'str_replace_editor',
   'read', 'read_image', 'glob', 'grep', 'file_search', 'skill', 'web_search', 'web_fetch', 'research',
   'advanced_search', 'platform_search', 'domain_search', 'multi_search', 'video_search', 'cache_search',
   'free_search_test', 'user_terminal_read', 'user_terminal_list', 'ssh_list', 'find_inspiration',
   'scholar_citations', 'scholar_fulltext', 'weather', 'cordis_inspect', 'terminal_read', 'terminal_list',
 ])
 
-type Action = Pick<ActivityEvent, 'phase' | 'label' | 'verification'> & { masked?: boolean }
+type Action = Pick<ActivityEvent, 'label' | 'verification'> & { masked?: boolean }
 const verifyTask = /^(?:tests?|spec|build|check|lint|verify|validate|smoke|type[-_]?check|e2e|coverage|ci:test)(?:[.:_-][\w:.-]+)?$/
 const runner = /^(?:jest|vitest|mocha|ava|pytest|tox|playwright|cypress|tsc|vue-tsc|tsgo|eslint|mypy|pyright|ctest|javac|xcodebuild|swiftlint|shellcheck|ruff)$/
 const packageRunner = /^(?:npm|pnpm|yarn|bun|npx|bunx)$/
@@ -56,11 +58,8 @@ function commandPart(part: string): Action | undefined {
   while (/^\w+=/.test(words[0])) words.shift()
   const head = words.shift()?.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, '')
   if (!head || !/^[\w.+-]{1,64}$/.test(head)) return
-  const read = (name: string): Action => ({ phase: 'research', label: name })
-  const test = (name: string): Action => ({ phase: 'test', label: label(name), verification: true })
-  if (/^(?:--version|--help|-h|-v)$/.test(words[0])) return read(head)
-  if (/^(?:pwd|ls|dir|cat|head|tail|wc|du|df|stat|rg|grep|which|where|tree|type|file|diff|get-content|get-childitem)$/.test(head)) return read(head)
-  if (head === 'git' && /^(?:status|log|diff|show|blame|ls-files|ls-tree|rev-parse|grep|describe)$/.test(words[0])) return read(`git ${words[0]}`)
+  const test = (name: string): Action => ({ label: label(name), verification: true })
+  if (/^(?:--version|--help|-h|-v)$/.test(words[0])) return { label: head }
   if (runner.test(head)) return test(head)
   if (packageRunner.test(head)) {
     while (words[0]?.startsWith('-')) {
@@ -77,7 +76,7 @@ function commandPart(part: string): Action | undefined {
     if (words[0] === '-m' && /^(?:unittest|pytest|compileall|py_compile|mypy)$/.test(words[1])) return test(`${head} -m ${words[1]}`)
     if (words[0] && !words[0].startsWith('-') && fileKind(words[0]) === 'test') return test(`${head} ${label(words[0])}`)
   }
-  return { phase: 'execute', label: head }
+  return { label: head }
 }
 
 function commandAction(input: unknown): Action | undefined {
@@ -87,37 +86,15 @@ function commandAction(input: unknown): Action | undefined {
   const check = parts.find(p => p?.verification)
   // A script, pipeline, or fallback can hide a failing command behind exit 0.
   if (check) return { ...check, masked: input.length > 4096 || /[&|;\n]/.test(command.replaceAll('&&', '')) }
-  return parts.find(p => p?.phase === 'execute') ?? parts.find(Boolean)
+  return parts.find(Boolean)
 }
 
-function classify(name: string, args: Record<string, unknown>, board: BoardConfig): Action | undefined {
-  const shell = name === 'bash' || name === 'pwsh'
-  const command = shell && typeof args.command === 'string' ? args.command.trim() : undefined
-  const path = args.file_path ?? args.path
-  const paths = typeof path === 'string' ? [path] : []
-  let inferred: Action | undefined
-  if (shell) inferred = commandAction(command)
-  else if (researchTools.has(name) || (name === 'str_replace_editor' && args.command === 'view')) {
-    inferred = { phase: 'research', label: label(path) || name }
-  } else if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'str_replace_editor') {
-    if (name === 'apply_patch' && typeof args.input === 'string') {
-      for (const header of args.input.matchAll(/^\*\*\* (?:Add File|Update File|Move to|Delete File):[ \t]*(.+)$/gm)) {
-        paths.push(header[1])
-        if (paths.length >= maxFiles) break
-      }
-    }
-    const testPath = paths.find(p => fileKind(p) === 'test')
-    inferred = { phase: testPath ? 'test' : 'execute', label: label(testPath ?? paths[0]) || name }
-  }
-  const phase = matchPhase(board, name, command, paths, inferred?.phase)
-  if (phase) return { label: name, ...inferred, phase }
+function observation(name: string, args: Record<string, unknown>): Action | undefined {
+  if (name === 'bash' || name === 'pwsh') return commandAction(args.command)
+  if (observedTools.has(name)) return { label: label(args.file_path ?? args.path) || name }
 }
 
 type Outcome = NonNullable<ActivityEvent['outcome']>
-
-function totals(saved?: Record<string, number>): Record<string, number> {
-  return { research: 0, execute: 0, test: 0, ...saved }
-}
 
 // The recovery clock is not evidence of work. Only use timestamps committed before interruption.
 export function lastSample(saved?: Activity) {
@@ -136,7 +113,7 @@ function newSession(saved?: Activity) {
   const until = lastSample(saved)
   const cutoff = (start: number) => Math.max(start, until)
   const events = (saved?.events ?? []).map(event => event.end === undefined
-    ? { ...event, outcome: 'unknown' as const, end: cutoff(event.start) } : { ...event })
+    ? { ...event, ...(!event.phase && { outcome: 'unknown' as const }), end: cutoff(event.start) } : { ...event })
   const workers = (saved?.workers ?? []).map(worker => worker.status === 'running'
     ? { ...worker, status: 'aborted' as const, endedAt: cutoff(worker.startedAt) } : { ...worker })
   return {
@@ -146,12 +123,37 @@ function newSession(saved?: Activity) {
     pathChars: files.reduce((sum, file) => sum + file.path.length, 0),
     checks: new Map<string, ActivityCheck>((saved?.checks ?? []).map(check => [check.key, { ...check }])),
     open: new Map<symbol | string, OpenCall>(),
-    counts: totals(saved?.counts), durations: totals(saved?.durations),
-    phaseNames: { ...saved?.phaseNames }, phaseColors: { ...saved?.phaseColors },
+    active: new Map<string, ActivityEvent & { phase: string }>(),
+    counts: { ...saved?.counts }, durations: { ...saved?.durations },
+    usage: { toolMs: saved?.usage?.toolMs ?? 0, verificationMs: saved?.usage?.verificationMs ?? 0 },
     passed: saved?.passed ?? 0, failed: saved?.failed ?? 0, pending: saved?.pending ?? 0,
   }
 }
 type Session = ReturnType<typeof newSession>
+
+function appendEvent(session: Session, event: ActivityEvent) {
+  if (session.events.length >= maxEvents) {
+    // Pending calls and reported phases are both bounded below the retention limit.
+    session.events.splice(session.events.findIndex(row => row.end !== undefined), 1)
+    session.truncated = true
+  }
+  session.events.push(event)
+}
+
+function closePhase(session: Session, agentId: string, at: number) {
+  const event = session.active.get(agentId)
+  if (!event) return false
+  event.end = Math.max(event.start, at)
+  session.durations[event.phase] += event.end - event.start
+  session.active.delete(agentId)
+  return true
+}
+
+function addUsage(usage: Session['usage'], event: ActivityEvent, end: number) {
+  const elapsed = Math.max(0, end - event.start)
+  usage.toolMs += elapsed
+  if (event.verification) usage.verificationMs += elapsed
+}
 
 function addFile(session: Session, call: OpenCall, path: unknown, created: boolean) {
   if (typeof path !== 'string' || !path || /[\x00-\x1f\x7f]/.test(path)) return
@@ -214,7 +216,7 @@ function finish(session: Session, key: symbol | string, call: OpenCall, outcome:
   const event = call.event
   event.end = Math.max(event.start, end)
   event.outcome = outcome
-  session.durations[event.phase] += event.end - event.start
+  addUsage(session.usage, event, event.end)
   finishCheck(session, call)
   if (event.verification && outcome !== 'unknown') {
     session[outcome]++
@@ -224,30 +226,26 @@ function finish(session: Session, key: symbol | string, call: OpenCall, outcome:
 
 function project(coordinatorId: string, session: Session, workers: ActivityWorker[], board: BoardConfig): Activity {
   const sampledAt = Date.now()
-  const counts = { ...session.counts }, durations = { ...session.durations }
-  const phaseNames: Record<string, string> = {}, phaseColors: Record<string, string> = {}
-  for (const { id, name, color } of board.phases) {
-    phaseNames[id] = name
-    phaseColors[id] = color
-    counts[id] ??= 0
-    durations[id] ??= 0
+  const counts = Object.fromEntries(board.phases.map(({ name }) => [name, 0]))
+  const durations = { ...counts }
+  // Keep historical reports, never unused definitions left by a previous snapshot.
+  for (const [name, count] of Object.entries(session.counts)) {
+    if (!count) continue
+    counts[name] = count
+    durations[name] = session.durations[name]
   }
-  // Historical calls retain their classification even if the user deletes the rule.
-  for (const phase of Object.keys(counts)) {
-    if (!counts[phase] || Object.hasOwn(phaseNames, phase)) continue
-    if (session.phaseNames[phase]) phaseNames[phase] = session.phaseNames[phase]
-    if (session.phaseColors[phase]) phaseColors[phase] = session.phaseColors[phase]
-  }
+  const usage = { ...session.usage }
   const unconfirmed = new Set<string>()
   for (const { event, key } of session.open.values()) {
-    durations[event.phase] += Math.max(0, sampledAt - event.start)
+    addUsage(usage, event, sampledAt)
     if (key) unconfirmed.add(key)
   }
-  const hints = activityHints(session, durations, board)
+  for (const event of session.active.values()) durations[event.phase] += Math.max(0, sampledAt - event.start)
+  const hints = activityHints(session, usage, board)
   const roster = new Map(session.workers.map(worker => [worker.id, worker]))
   for (const worker of workers) roster.set(worker.id, worker)
   return {
-    coordinatorId, sampledAt, startedAt: session.startedAt, counts, durations, phaseNames, phaseColors,
+    coordinatorId, sampledAt, startedAt: session.startedAt, counts, durations, usage,
     hints, warning: hints.length > 0, passed: session.passed, failed: session.failed, pending: session.pending,
     turns: session.turns.map(turn => ({ ...turn })), events: session.events.map(event => ({ ...event })),
     files: Array.from(session.files.values(), file => ({ ...file })),
@@ -280,11 +278,65 @@ export function createMonitor(
       return isBoardConfig(selected) ? selected : defaultBoard
     } catch { return defaultBoard }
   }
+  function endPhase(rootId: string, agentId: string) {
+    const session = sessions.get(rootId)
+    if (session && closePhase(session, agentId, Date.now())) notify(rootId)
+  }
+  function closeMissingPhases(sessionId: string) {
+    const session = sessions.get(sessionId)
+    if (!session?.active.size) return
+    const names = new Set(boardFor(sessionId).phases.map(({ name }) => name))
+    const at = Date.now(), active = session.active.size
+    for (const [agentId, { phase }] of session.active) {
+      if (!names.has(phase)) closePhase(session, agentId, at)
+    }
+    if (active !== session.active.size) notify(sessionId)
+  }
+
+  // Called only after the task revision has been authorized and saved. A phase belongs to its
+  // reporter, not to all owners of the same task. A bare status or progress update never opens one.
+  function recordTasks(before: TaskBook, next: TaskBook) {
+    const id = next.sessionId
+    const entry = next.history.at(-1)
+    if (!entry || before.sessionId !== id || entry.revision <= before.revision) return
+    const { actorId, changes, turn, at, reportedPhase } = entry
+    const task = changes[0]
+    if (!task) return
+    const phase = entry.action === 'update' && isPhaseName(reportedPhase) ? reportedPhase : undefined
+    const session = sessions.get(id) ?? newSession()
+    let updated = false
+    for (const [agentId, event] of session.active) {
+      const node = changes.find(row => row.id === event.taskId)
+      const settled = entry.action === 'settle' && agentId === actorId
+      const stopped = node && (!node.owners.includes(agentId) || node.doneBy?.includes(agentId)
+        || node.status === 'pending' || node.status === 'completed' || node.status === 'cancelled' || node.status === 'merged'
+        || (node.status === 'blocked' && (!node.blockedBy || node.blockedBy.includes(id) || node.blockedBy.includes(agentId))))
+      const switched = agentId === actorId && phase !== undefined && (task.id !== event.taskId || phase !== event.phase)
+      if (settled || stopped || switched) {
+        closePhase(session, agentId, at)
+        updated = true
+      }
+    }
+    if (phase && !session.active.has(actorId) && session.active.size < maxOpen) {
+      const event = { agentId: actorId, taskId: task.id, turn, phase, tool: 'nexus_tasks', label: label(task.title), start: at }
+      session.startedAt = Math.min(session.startedAt, at)
+      session.counts[phase] = (session.counts[phase] ?? 0) + 1
+      session.durations[phase] ??= 0
+      session.active.set(actorId, event)
+      appendEvent(session, event)
+      sessions.set(id, session)
+      owners.set(actorId, id)
+      updated = true
+    }
+    if (updated) notify(id)
+  }
+
   function clear(id: string) {
     const session = sessions.get(id)
     if (!session) return
-    if (session.open.size) {
+    if (session.open.size || session.active.size) {
       for (const [token, call] of session.open) finish(session, token, call, 'unknown')
+      for (const agentId of session.active.keys()) closePhase(session, agentId, Date.now())
       notify(id)
     }
     sessions.delete(id)
@@ -310,7 +362,7 @@ export function createMonitor(
     if (!id) return next()
     const board = boardFor(id)
     const args = record(run.arguments) ? run.arguments : {}
-    const action = classify(run.name, args, board)
+    const action = observation(run.name, args)
     if (!action) return next()
     const session = sessions.get(id) ?? newSession()
     if (session.open.has(token)) return next()
@@ -320,29 +372,17 @@ export function createMonitor(
     }
     sessions.set(id, session)
     owners.set(agent.id, id)
-    if (session.events.length >= maxEvents) {
-      // With maxOpen < maxEvents there is always a settled event to discard.
-      session.events.splice(session.events.findIndex(event => event.end !== undefined), 1)
-      session.truncated = true
-    }
     const { masked, ...details } = action
     // The human input markers are distinct from the root turn that owns a worker activation.
     const turn = turnOf?.(agent) ?? session.turns.at(-1)?.turn ?? 0
     const event: ActivityEvent = { ...details, start: Date.now(), turn, tool: run.name, agentId: agent.id }
     try {
-      const task = taskOf?.(agent)
+      const task = session.active.get(agent.id)?.taskId ?? taskOf?.(agent)
       if (task) event.taskId = task
     } catch { /* No attribution is better than an ambiguous task. */ }
-    const phase = board.phases.find(row => row.id === event.phase)
-    if (phase) {
-      session.phaseNames[phase.id] = phase.name
-      session.phaseColors[phase.id] = phase.color
-    }
     session.open.set(token, beginCall(session, event, masked, board, args, run.host?.id ?? '',
       run.host?.cwd ?? agent.session?.header?.cwd ?? ''))
-    session.events.push(event)
-    session.counts[event.phase] = (session.counts[event.phase] ?? 0) + 1
-    session.durations[event.phase] ??= 0
+    appendEvent(session, event)
     if (event.verification) session.pending++
     notify(id)
     return next()
@@ -395,6 +435,7 @@ export function createMonitor(
     owners.delete(agent.id)
     const session = sessions.get(id)
     if (!session) return
+    closePhase(session, agent.id, Date.now())
     for (const [key, call] of session.open) {
       if (call.event.agentId === agent.id) finish(session, key, call, 'unknown')
     }
@@ -402,7 +443,7 @@ export function createMonitor(
   })
 
   return {
-    clear,
+    clear, recordTasks, endPhase, closeMissingPhases,
     restore(rootId: string, saved: Activity) {
       if (sessions.has(rootId) || !isActivity(saved) || (saved.coordinatorId && saved.coordinatorId !== rootId)) return
       sessions.set(rootId, newSession(saved))

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { activityLimits } from './activity.ts'
 import type { ActivityCheck, ActivityEvent, ActivityFile, ActivityHint } from './activity.ts'
-import { commandMatches } from './phases.ts'
 import type { BoardConfig } from './phases.ts'
 
 export interface OpenCall {
@@ -20,6 +19,26 @@ interface History {
 
 function digest(...parts: string[]) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+// The only wildcard is '*'. Never evaluate user patterns as regular expressions.
+function matches(value: string, pattern: string): boolean {
+  const parts = pattern.split('*')
+  if (parts.length === 1) return value === pattern
+  const last = parts[parts.length - 1]
+  if (!value.startsWith(parts[0]) || !value.endsWith(last)) return false
+  let offset = parts[0].length
+  for (let index = 1; index < parts.length - 1; index++) {
+    const found = value.indexOf(parts[index], offset)
+    if (found < 0) return false
+    offset = found + parts[index].length
+  }
+  return offset <= value.length - last.length
+}
+
+export function commandMatches(value: string, pattern: string): boolean {
+  const prefix = pattern.trim()
+  return matches(value, prefix) || matches(value, prefix + ' *')
 }
 
 function stability(command: string, description: string, board: BoardConfig) {
@@ -78,7 +97,7 @@ export function finishCheck(history: History, call: OpenCall) {
 }
 
 /** Show at most one current hint of each kind, never a transcript of tool results. */
-export function activityHints(history: History, durations: Record<string, number>, board: BoardConfig) {
+export function activityHints(history: History, usage: { toolMs: number; verificationMs: number }, board: BoardConfig) {
   const hints: ActivityHint[] = []
   if (board.repeatEnabled) {
     let highest: ActivityHint | undefined
@@ -98,7 +117,8 @@ export function activityHints(history: History, durations: Record<string, number
   if (board.streakEnabled) {
     const streaks = new Map<string, number>()
     for (const { agentId, phase, verification } of history.events) {
-      if (phase === 'test' || verification) streaks.set(agentId, (streaks.get(agentId) ?? 0) + 1)
+      if (phase) continue
+      if (verification) streaks.set(agentId, (streaks.get(agentId) ?? 0) + 1)
       else streaks.delete(agentId)
     }
     const count = Math.max(0, ...streaks.values())
@@ -106,8 +126,7 @@ export function activityHints(history: History, durations: Record<string, number
     if (agentId && count >= board.streakLimit) hints.push({ kind: 'streak', agentId, count, limit: board.streakLimit })
   }
   if (board.testShareEnabled) {
-    const total = Object.values(durations).reduce((sum, n) => sum + n, 0)
-    const share = total ? durations.test / total : 0
+    const share = usage.toolMs ? usage.verificationMs / usage.toolMs : 0
     if (share > board.testShareLimit) hints.push({ kind: 'share', count: share, limit: board.testShareLimit })
   }
   return hints

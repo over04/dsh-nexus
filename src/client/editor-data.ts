@@ -1,17 +1,13 @@
+import type { Telemetry } from '../activity.ts'
+import type { PhaseDefinition } from '../phases.ts'
 import type { CardNode, CardType, Content, Primitive, ReplyCard, Section, Template } from '../reply.ts'
-import type { TemplateBindings } from '../shared.ts'
-import { bindingsFor, cardMoments, eventFor, isContainer, isControl, isTemplate, supportsMoment, templateFor } from '../templates.ts'
-import type { CardMoment } from '../templates.ts'
-import { displayTemplate } from './cards.ts'
+import { bindingsFor, eventFor, isContainer, isControl, isTemplate } from '../templates.ts'
 import type { Translate } from './models.ts'
 import { outline } from './studio-model.ts'
 
 export const labels = {
   summary: 'tplSummary', items: 'tplItems', files: 'tplFileGroup', comparison: 'tplComparison',
   metrics: 'tplMetricGroup', telemetry: 'tplActivity',
-} as const
-export const moments = {
-  decision: 'tplDecision', progress: 'tplProgress', round: 'tplRound', change: 'tplChange', alert: 'tplAlert', final: 'tplFinal',
 } as const
 export const components = {
   stack: 'tplStack', row: 'tplRow', grid: 'tplGrid', group: 'tplGroup', fold: 'tplFold', divider: 'tplDivider',
@@ -40,39 +36,22 @@ function copyNodes(rows: CardNode[], ids: Map<string, string>): CardNode[] {
   })
 }
 
-export function newTemplate(t: Translate, source?: Template, moment: CardMoment = 'final'): Template {
+export function newTemplate(t: Translate, source?: Template, mode: Template['mode'] = 'display'): Template {
   const id = randomId('custom')
   const name = source ? t('tplCopyName').replace('{name}', () => source.name.slice(0, 54)) : t('tplUntitled')
-  if (!source && moment === 'final') {
-    const summary = newSection(t, 'summary')
-    return { id, name, mode: 'display', sections: [summary],
-      ui: [{ id: randomId('node'), type: 'heading', bind: 'blocks.' + summary.id + '.text' }] }
+  if (source) {
+    const sections = source.sections.map(row => ({ ...row, id: randomId('section') }))
+    const ids = new Map(source.sections.map((row, i) => [row.id, sections[i].id]))
+    return { id, name, description: source.description, mode: source.mode, sections, ui: copyNodes(structuredClone(source.ui), ids) }
   }
-  const base = structuredClone(source ?? displayTemplate(templateFor(moment), t))
-  const sections = base.sections.map(row => ({ ...row, id: randomId('section') }))
-  const ids = new Map(base.sections.map((row, i) => [row.id, sections[i].id]))
-  return { id, name, mode: base.mode, sections, ui: copyNodes(base.ui, ids) }
-}
-
-type BindingSource = { templateBindings?: TemplateBindings; templateId?: string }
-export function bindingsOf(current: BindingSource): TemplateBindings {
-  return { ...(current.templateId ? { final: current.templateId } : {}), ...current.templateBindings }
-}
-
-// A preview target is only a suggestion. Saving a template never applies that suggestion.
-export function assignment(template: Template, bindings: TemplateBindings, preferred?: CardMoment) {
-  const usage = cardMoments.filter(moment => bindings[moment] === template.id)
-  const compatible = cardMoments.filter(moment => supportsMoment(template, moment))
-  const preview = preferred && compatible.includes(preferred) ? preferred : compatible.length === 1 ? compatible[0] : undefined
-  const targets = compatible.filter(moment => !usage.includes(moment))
-  return { usage, preview, targets }
-}
-
-export function editBindings(current: BindingSource, moment: CardMoment, id?: string) {
-  const bindings = bindingsOf(current)
-  if (id) bindings[moment] = id
-  else delete bindings[moment]
-  return bindings
+  if (mode === 'interactive') return { id, name, description: '', mode, sections: [], ui: [
+    { id: randomId('node'), type: 'heading', bind: 'question' },
+    { id: randomId('node'), type: 'choices', bind: 'options', event: 'select', required: true },
+    { id: randomId('node'), type: 'submit', event: 'confirm' },
+  ] }
+  const summary = newSection(t, 'summary')
+  return { id, name, description: '', mode, sections: [summary],
+    ui: [{ id: randomId('node'), type: 'heading', bind: 'blocks.' + summary.id + '.text' }] }
 }
 
 export function nextField(template: Template, type: CardType) {
@@ -151,6 +130,7 @@ export function bindingName(t: Translate, template: Template, path: string) {
 
 export function templateIssue(template: Template) {
   if (!template.name.trim()) return 'tplMissingName'
+  if (!template.description.trim()) return 'tplMissingDescription'
   if (isTemplate({ ...template })) return
   const entries = outline(template.ui)
   if (template.mode === 'interactive') {
@@ -167,7 +147,7 @@ export function templateIssue(template: Template) {
 }
 
 // Preview data is local to the editor. It is never saved with the template or sent as telemetry.
-function sample(t: Translate, { kind, limit }: Section): Content {
+function sample(t: Translate, { kind, limit }: Section, telemetry: Telemetry): Content {
   // Reserve a character for the description when a title shares its block's budget.
   function take(text: string, reserve = 0) {
     const value = text.slice(0, Math.max(0, limit - reserve)).trim()
@@ -196,13 +176,35 @@ function sample(t: Translate, { kind, limit }: Section): Content {
       if (limit) metrics.push({ label: take(t('tplExampleGroups')), value: 3 })
       return { kind, metrics }
     }
-    case 'telemetry': return { kind, data: { counts: { research: 2, execute: 5, test: 3 },
-      durations: { research: 144000, execute: 360000, test: 216000 }, passed: 4, failed: 0, pending: 0, warning: false } }
+    case 'telemetry': return { kind, data: telemetry }
   }
 }
 
-export function previewCard(t: Translate, template: Template): ReplyCard {
+function sampleTelemetry(phases: PhaseDefinition[] = []): Telemetry {
+  return { counts: Object.fromEntries(phases.map(({ name }) => [name, 1])),
+    durations: Object.fromEntries(phases.map(({ name }, i) => [name, (i + 1) * 60_000])),
+    passed: 4, failed: 0, pending: 0, warning: false }
+}
+
+export function previewCard(t: Translate, template: Template, telemetry = sampleTelemetry()): ReplyCard {
   const blocks: Record<string, Content> = {}
-  for (const row of template.sections) blocks[row.id] = sample(t, row)
+  for (const row of template.sections) blocks[row.id] = sample(t, row, telemetry)
   return { template, blocks }
+}
+
+export function previewData(t: Translate, template: Template, phases?: PhaseDefinition[]) {
+  const telemetry = sampleTelemetry(phases)
+  const title = t('cardSampleTitle'), status = t('cardRunning'), summary = t('cardSampleTask')
+  return {
+    title, summary, status, count: 2, reason: t('cardSampleContext'), progress: 60,
+    metrics: [{ label: t('tplFiles'), value: 3 }, { label: t('cardVerification'), value: 4 }],
+    files: [{ path: 'src/profiles.ts', kind: 'source' }, { path: 'tests/settings.test.ts', kind: 'test' }],
+    phases: telemetry, blocks: previewCard(t, template, telemetry).blocks,
+    rounds: [{ turn: 2, title, summary, status, version: 2, duration: '12:00' }],
+    tasks: [{ title: summary, status, turn: 2, version: 1 }], agents: [{ name: t('cardSampleAgent'), label: summary, status }],
+    question: t('cardSampleQuestion'), context: t('cardSampleContext'), options: [
+      { label: t('cardSamplePause'), description: t('cardSamplePauseDetail'), impact: [], recommended: true },
+      { label: t('cardSampleDefault'), description: t('cardSampleDefaultDetail'), impact: [] },
+    ],
+  }
 }

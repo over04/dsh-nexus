@@ -5,7 +5,8 @@ import type { Decision } from '../decision-types.ts'
 import { isBoardConfig } from '../phases.ts'
 import { path } from '../shared.ts'
 import { isTaskBook } from '../tasks.ts'
-import { cardMoments, isTemplate, record, supportsMoment } from '../templates.ts'
+import { isPublishedCards } from '../card-data.ts'
+import { record } from '../templates.ts'
 import type { Transport } from './store.ts'
 
 interface Update extends Omit<BoardSession, 'id' | 'title'> {
@@ -14,15 +15,12 @@ interface Update extends Omit<BoardSession, 'id' | 'title'> {
 interface View { update?: Update; error?: boolean }
 const initial: View = {}
 
-function validData({ activity, tasks, config, templates, pendingDecision }: Record<string, unknown>, id: string) {
+function validData({ activity, tasks, config, cards, pendingDecision }: Record<string, unknown>, id: string) {
   return isActivity(activity) && (activity.coordinatorId === undefined || activity.coordinatorId === id)
     && (pendingDecision === undefined || typeof pendingDecision === 'boolean')
     && (tasks === undefined || (isTaskBook(tasks) && tasks.sessionId === id))
     && (config === undefined || isBoardConfig(config))
-    && (templates === undefined || (record(templates) && Object.entries(templates).every(([key, template]) => {
-      const moment = cardMoments.find(item => item === key)
-      return moment && isTemplate(template) && supportsMoment(template, moment)
-    })))
+    && (cards === undefined || isPublishedCards(cards))
 }
 
 function valid(value: unknown, id: string, compare: boolean): value is Update {
@@ -33,7 +31,7 @@ function valid(value: unknown, id: string, compare: boolean): value is Update {
   const { sessions } = value
   return sessions === undefined || (compare && Array.isArray(sessions)
     && sessions.every(s => record(s) && typeof s.id === 'string' && s.id && s.id !== id && typeof s.title === 'string'
-      && s.decision === undefined && (!record(s.templates) || s.templates.decision === undefined) && validData(s, s.id))
+      && s.decision === undefined && validData(s, s.id))
     && new Set(sessions.map(s => s.id)).size === sessions.length)
 }
 

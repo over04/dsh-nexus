@@ -1,3 +1,4 @@
+import type { Template } from './reply.ts'
 import { randomUUID } from 'node:crypto'
 import { createDecisions } from './decision.ts'
 import type { DecisionHost } from './decision.ts'
@@ -64,14 +65,11 @@ export function createLiveFeed({ current, project, peers, serial, decisions: hos
     membershipChanged() {
       for (const channel of channels.values()) if (channel.compare) wake(channel.compare)
     },
-    templatesChanged() {
-      for (const id of channels.keys()) changed(id, false)
-    },
     canRender: (id: string) => (channels.get(id)?.cardsUntil ?? 0) > Date.now(),
-    async ask(agent: Agent, input: unknown, signal: AbortSignal) {
+    async ask(agent: Agent, input: unknown, signal: AbortSignal, template: Template) {
       if (current(agent.id) !== agent) throw new Error('Session unavailable')
       const waiting = !!decisions.pending(agent.id)
-      const answer = decisions.ask(agent, input, signal)
+      const answer = decisions.ask(agent, input, signal, template)
       const opened = !waiting && !!decisions.pending(agent.id)
       if (opened) changed(agent.id)
       try { return await answer } finally { if (opened) changed(agent.id) }
@@ -102,9 +100,8 @@ export function createLiveFeed({ current, project, peers, serial, decisions: hos
       if (since === target.revision) return new Response(null, { status: 204, headers })
       // Resolve membership after the wait. Never forward private decisions or wake a cold Agent.
       const sessions = compare ? peers(id).map(peer => {
-        const { id, title, activity, tasks, config, templates } = project(peer)
-        const { decision: _privateForm, ...display } = templates ?? {}
-        return { id, title, activity, tasks, config, templates: display, pendingDecision: !!decisions.pending(id) }
+        const { id, title, activity, tasks, config, cards } = project(peer)
+        return { id, title, activity, tasks, config, cards, pendingDecision: !!decisions.pending(id) }
       }) : undefined
       if (sessions && channel.compare) channel.compare.members = new Set(sessions.map(row => row.id))
       const decision = decisions.pending(id)

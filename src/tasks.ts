@@ -1,4 +1,6 @@
 import { z } from 'zod/mini'
+import { isPhaseName } from './phases.ts'
+import type { PhaseDefinition } from './phases.ts'
 
 export const taskStatuses = ['pending', 'running', 'blocked', 'completed', 'cancelled'] as const
 export const taskActions = ['list', 'history', 'snapshot', 'diff', 'create', 'update', 'assign', 'split', 'merge', 'reopen'] as const
@@ -8,7 +10,7 @@ const positive = z.int().check(z.gte(1))
 const id = z.string().check(z.minLength(1), z.maxLength(2048))
 const line = (limit: number) => z.string().check(z.trim(), z.minLength(1), z.maxLength(limit), z.regex(/^[^\u0000-\u001f\u007f]+$/))
 const title = line(1024)
-const phase = line(64)
+const phase = z.string().check(z.refine(isPhaseName))
 const progress = z.int().check(z.gte(0), z.lte(100))
 const note = z.string().check(z.trim(), z.maxLength(2048))
 const ids = z.array(id).check(z.refine<string[]>(items => new Set(items).size === items.length, 'Duplicate IDs'))
@@ -19,13 +21,15 @@ const runSchema = z.strictObject({
 })
 const nodeSchema = z.strictObject({
   id, kind, title, parentId: z.optional(id), status: z.enum([...taskStatuses, 'merged']), owners, dependsOn: ids,
-  note: z.optional(note), phase: z.optional(phase), progress: z.optional(progress), mergedInto: z.optional(id),
+  note: z.optional(note), phase: z.optional(phase), phaseBy: z.optional(id), progress: z.optional(progress), mergedInto: z.optional(id),
   runs: z.optional(z.array(runSchema)), doneBy: z.optional(ids), blockedBy: z.optional(owners),
   version: positive, scopeVersion: z.optional(integer),
   turn: integer, createdAt: integer, updatedAt: integer,
 })
 const revisionSchema = z.strictObject({
   revision: positive, turn: integer, at: integer, actorId: id, action: id, changes: z.array(nodeSchema).check(z.minLength(1)),
+  // The report belongs to this revision’s actor. A task snapshot only remembers the latest report.
+  reportedPhase: z.optional(phase),
 })
 const bookSchema = z.strictObject({
   sessionId: id, revision: integer, turn: integer, tasks: z.array(nodeSchema), history: z.array(revisionSchema),
@@ -41,8 +45,9 @@ export interface TaskDiff { before?: TaskNode; after?: TaskNode }
 
 // Identity and the root turn come from the live Host binding, never from tool input.
 export interface TaskActor {
-  sessionId: string; agentId: string; turn: number; now?: number
+  sessionId: string; agentId: string; turn: number; runId?: string; now?: number
   workerIds?: readonly string[]; workerNames?: Record<string, string>
+  phases?: readonly PhaseDefinition[]
 }
 
 export function emptyTaskBook(sessionId: string): TaskBook {
@@ -159,6 +164,10 @@ function editBook(book: TaskBook, actor: TaskActor, action: string) {
     const index = tasks.findIndex(row => row.id === node.id)
     const version = touched.has(node.id) ? node.version : node.version + 1
     const next = { ...node, turn, version, updatedAt: at, ...(scope && { scopeVersion: revision }) }
+    if (next.phaseBy && (!next.owners.includes(next.phaseBy) || action === 'reopen')) {
+      delete next.phase
+      delete next.phaseBy
+    }
     if (index < 0) tasks.push(next)
     else tasks[index] = next
     touched.add(node.id)
@@ -182,11 +191,11 @@ function editBook(book: TaskBook, actor: TaskActor, action: string) {
     }
     return changed
   }
-  function finish(): TaskBook {
+  function finish(reportedPhase?: string): TaskBook {
     if (!touched.size) return book
     checkGraph(tasks, book.sessionId)
     const changes = structuredClone(tasks.filter(task => touched.has(task.id)))
-    const entry = { revision, turn, at, actorId: agentId, action, changes }
+    const entry = { revision, turn, at, actorId: agentId, action, changes, ...(reportedPhase !== undefined && { reportedPhase }) }
     const names = { ...book.agentNames }
     for (const [name, key] of Object.entries(actor.workerNames ?? {})) {
       if (changes.some(node => node.owners.includes(key))) names[key] = name
@@ -236,7 +245,7 @@ const commandSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('diff'), from: integer, to: z.optional(integer), ...page }),
   z.strictObject({ action: z.literal('create'), revision: integer, title, kind: z.optional(kind), parentId: z.optional(id),
     owners: z.optional(owners), dependsOn: z.optional(ids) }),
-  z.strictObject({ action: z.literal('update'), ...edit, title: z.optional(title), note: z.optional(note),
+  z.strictObject({ action: z.literal('update'), ...edit, id: z.optional(id), title: z.optional(title), note: z.optional(note),
     phase: z.optional(phase), progress: z.optional(progress), status: z.optional(z.enum(taskStatuses)), dependsOn: z.optional(ids) }),
   z.strictObject({ action: z.literal('assign'), id, revision: integer, owners }),
   z.strictObject({ action: z.literal('split'), id, revision: integer, parts: z.array(title).check(z.minLength(2), z.maxLength(16)) }),
@@ -245,11 +254,36 @@ const commandSchema = z.discriminatedUnion('action', [
 ])
 type Command = z.infer<typeof commandSchema>
 
+// The short form is only for a phase report from the currently dispatched worker.
+// Resolve it under the session write lock, never from a guessed task or a caller-supplied identity.
+function reportTarget(tasks: TaskNode[], actor: TaskActor, command: Command) {
+  if (command.action !== 'update' || command.phase === undefined || Object.keys(command).length !== 2
+      || actor.agentId === actor.sessionId) throw new Error('A task ID is required for this update')
+  const bound = tasks.filter(task => task.owners.includes(actor.agentId)
+    && task.runs?.some(run => run.agentId === actor.agentId && run.status === 'running' && run.runId === actor.runId))
+  if (bound.length !== 1) throw new Error('No unique dispatched task for this run. Read list and specify the task ID and version.')
+  return bound[0]
+}
+
 function updateTask(tasks: TaskNode[], task: TaskNode, input: Extract<Command, { action: 'update' }>, actor: TaskActor) {
-  const { action, revision, version, id, ...patch } = input
-  if (!Object.keys(patch).length) throw new Error('No task changes supplied')
+  const { action, revision, version, id, phase, ...patch } = input
+  if (phase === undefined && !Object.keys(patch).length) throw new Error('No task changes supplied')
   const scope = (patch.title !== undefined && patch.title !== task.title) || (patch.dependsOn !== undefined && !same(patch.dependsOn, task.dependsOn))
   const next = { ...task, ...patch }
+  if (phase !== undefined) {
+    if (!actor.phases?.some(item => item.name === phase)) throw new Error(`Unknown phase name: ${phase}`)
+    if (!task.owners.includes(actor.agentId)) throw new Error('Report phases only on your own tasks')
+    if (!ready(tasks, next)) throw new Error('Unfinished dependencies')
+    if (actor.agentId !== actor.sessionId && task.blockedBy?.includes(actor.sessionId)) {
+      throw new Error('The coordinator has blocked this task')
+    }
+    if ((patch.status && patch.status !== 'running') || (!patch.status && (task.blockedBy?.includes(actor.agentId) || task.doneBy?.includes(actor.agentId)))) {
+      throw new Error('Report a phase only while working')
+    }
+    if (next.status === 'pending') next.status = 'running'
+    next.phase = phase
+    next.phaseBy = actor.agentId
+  }
   const lead = actor.agentId === actor.sessionId
   let blockers = task.blockedBy
   if (patch.status === 'blocked') blockers = unique([...(blockers ?? []), actor.agentId])
@@ -334,6 +368,21 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
     // Reassignment can carry an old note or execution window forward without a new report.
     if (prior.get(task.id)?.note === task.note) delete row.note
     if (row.runs) row.runs = row.runs.filter(run => row.owners.includes(run.agentId))
+    // Do not present another owner’s last report as this worker’s phase.
+    if (row.phaseBy && row.phaseBy !== agentId) {
+      delete row.phase
+      delete row.phaseBy
+      for (let i = history.length - 1; i >= 0; i--) {
+        const entry = history[i]
+        if (entry.action !== 'reopen' && !(entry.actorId === agentId && entry.reportedPhase)) continue
+        const changed = entry.changes[0]
+        if (changed.id !== task.id || changed.version > task.version) continue
+        if (!visible(changed) || !entry.reportedPhase) break
+        row.phase = entry.reportedPhase
+        row.phaseBy = agentId
+        break
+      }
+    }
     return row
   }
   const names: Record<string, string> = { ...book.agentNames, [sessionId]: 'lead' }
@@ -395,10 +444,10 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
     if (command.kind !== undefined && child.kind !== command.kind) throw new Error('Task kind does not match parent')
     if (parent) put(parent, true)
   } else {
-    const task = required(tasks, command.id)
+    const task = command.id === undefined ? reportTarget(tasks, actor, command) : required(tasks, command.id)
     authorize(task)
     if (command.action === 'update' || command.action === 'reopen') {
-      if (command.version === undefined && command.revision === undefined) throw new Error('Provide revision or task version')
+      if (command.id !== undefined && command.version === undefined && command.revision === undefined) throw new Error('Provide revision or task version')
       if (command.version !== undefined && command.version !== task.version) throw new Error(`Task version conflict; latest is ${task.version}. Read list before retrying.`)
     }
     ensureOpen(tasks, task, command.action !== 'reopen')
@@ -430,7 +479,7 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
       case 'merge': mergeTasks(tasks, task, command.ids, authorize, actor, put, at); break
     }
   }
-  const next = finish()
+  const next = finish(command.action === 'update' ? command.phase : undefined)
   return response(next, { changes: next.history.at(-1)!.changes.filter(assigned).map(project) })
 }
 

@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { cardText, plainReply } from '../card-data.ts'
 import type { CardNode, Detail, ReplyCard, Template } from '../reply.ts'
-import { builtins, isTemplate, record } from '../templates.ts'
+import { builtins, getTemplate, isTemplate, record } from '../templates.ts'
 import type { DecisionOption } from '../decision-types.ts'
 import type { Draft } from './card-controls.ts'
 import { createCardView, viewCss } from './card-view.ts'
@@ -17,6 +17,11 @@ const builtinTitles = {
   tplHighlights: '分项要点', tplContext: '前提说明', tplPremises: '关键前提',
   cardDecision: '方案选择', cardProgress: '任务进度', cardRoundSummary: '轮次小结', cardChange: '任务变更', cardAlert: '异常提醒',
   cardPlan: '处理方案', cardTeam: '协作任务', cardAgent: '代理',
+  cardDevIntro: getTemplate('development').description, cardResearchIntro: getTemplate('research').description,
+  cardDiagnosisIntro: getTemplate('diagnosis').description, cardDataIntro: getTemplate('data').description,
+  cardBriefIntro: getTemplate('brief').description, cardDecisionIntro: getTemplate('decision').description,
+  cardProgressIntro: getTemplate('progress').description, cardRoundIntro: getTemplate('round').description,
+  cardChangeIntro: getTemplate('change').description, cardAlertIntro: getTemplate('alert').description,
 }
 
 // Translate only recognized built-in labels. Never substitute today's template for a saved snapshot.
@@ -29,7 +34,7 @@ export function displayTemplate(template: Template, t: Translate): Template {
   }
   const translate = (node: CardNode): CardNode => ({ ...node, ...(node.title ? { title: title(node.title) } : {}),
     ...(node.children ? { children: node.children.map(translate) } : {}) })
-  return { ...template, name: title(template.name), ui: template.ui.map(translate),
+  return { ...template, name: title(template.name), description: title(template.description), ui: template.ui.map(translate),
     sections: template.sections.map(row => ({ ...row, title: title(row.title) })) }
 }
 
@@ -40,8 +45,7 @@ export const zh = {
   cardChosen: '采用方案', cardAlternatives: '放弃的备选方案', cardReason: '判断依据', cardCode: '代码变更',
   cardOpen: '在右侧代码窗打开', cardSource: '源码', cardTestFiles: '测试', cardConfig: '配置',
   cardOption: '方案', cardStatus: '评价', cardComparison: '原因与取舍',
-  cardResearch: '探索', cardExecute: '执行', cardTest: '测试', cardDuration: '阶段耗时', cardToolTime: '工具用时',
-  cardVerification: '验证结果', cardNoEvents: '无工具记录',
+  cardDuration: '阶段耗时', cardToolTime: '阶段用时', cardVerification: '验证结果',
   cardLabel: '名称', cardValue: '数值', cardUnit: '单位', cardVersion: '版本', cardRound: '轮次', cardTurn: '第 {n} 轮',
   cardDurationLabel: '耗时', cardDescription: '说明', cardLine: '行号', cardOther: '其他', cardDetails: '详情',
   cardRunning: '进行中', cardCompleted: '已完成', cardAborted: '已取消', cardError: '出错', cardWaiting: '等待中', cardBlocked: '受阻',
@@ -65,11 +69,20 @@ export const en: Record<keyof typeof zh, string> = {
   cardOpen: 'Open in code pane', cardSource: 'Source', cardTestFiles: 'Tests', cardConfig: 'Config',
   cardOption: 'Option', cardStatus: 'Assessment', cardComparison: 'Reasons and trade-offs',
   cardRecommended: 'Recommended', cardAlternative: 'Alternative', cardExcluded: 'Excluded',
-  cardResearch: 'Exploration', cardExecute: 'Execution', cardTest: 'Testing', cardDuration: 'Phase durations', cardToolTime: 'Tool time',
+  cardDuration: 'Phase durations', cardToolTime: 'Phase time', cardVerification: 'Verification',
   cardPassed: '{n} passed', cardFailed: '{n} failed', cardPending: '{n} unconfirmed', cardNoChecks: 'No checks recorded',
-  cardVerification: 'Verification', cardNoEvents: 'No tool activity',
   cardDecision: 'Choose a plan', cardProgress: 'Task progress', cardRoundSummary: 'Round summary', cardChange: 'Task changes',
   cardAlert: 'Alert', cardPlan: 'Options', cardTeam: 'Shared tasks', cardAgent: 'Agent',
+  cardDevIntro: 'Summarize completed changes, affected files, design decisions and verification results.',
+  cardResearchIntro: 'Compare viable options, trade-offs, constraints and the scope of the research.',
+  cardDiagnosisIntro: 'Explain the root cause, evidence, impact and resolution of an issue.',
+  cardDataIntro: 'Present analysis or documentation with key metrics, findings and assumptions.',
+  cardBriefIntro: 'Give a concise answer with the main points and key assumptions.',
+  cardDecisionIntro: 'Ask the user to resolve a choice about requirements or a proposed approach.',
+  cardProgressIntro: 'Report progress, contributors and completed work at a milestone.',
+  cardRoundIntro: 'Summarize the current round, past progress and verification results.',
+  cardChangeIntro: 'Explain changes caused by splitting, merging, reopening or reassigning a task.',
+  cardAlertIntro: 'Describe an obstacle, its impact and why it needs attention.',
   cardLabel: 'Name', cardValue: 'Value', cardUnit: 'Unit', cardVersion: 'Version', cardRound: 'Round', cardTurn: 'Round {n}',
   cardDurationLabel: 'Duration', cardDescription: 'Description', cardLine: 'Line', cardOther: 'Other', cardDetails: 'Details',
   cardRunning: 'In progress', cardCompleted: 'Completed', cardAborted: 'Cancelled', cardError: 'Error', cardWaiting: 'Waiting', cardBlocked: 'Blocked',
@@ -85,24 +98,6 @@ type Props = { t: Translate; card: ReplyCard; extra?: string } & (
   | { preview?: false; openFile(path: string, line?: number): void }
   | { preview: true; openFile?: never }
 )
-
-// Only the editor requests examples. Board and conversation renderers never merge sample values.
-export function sampleData(t: Translate): Record<string, unknown> {
-  const title = t('cardSampleTitle'), status = t('cardRunning'), summary = t('cardSampleTask')
-  return {
-    title, summary, status, count: 2, reason: t('cardSampleContext'), progress: 60,
-    metrics: [{ label: t('tplFiles'), value: 3 }, { label: t('cardVerification'), value: 4 }],
-    files: [{ path: 'src/profiles.ts', kind: 'source' }, { path: 'tests/settings.test.ts', kind: 'test' }],
-    phases: { counts: { research: 2, execute: 5, test: 3 }, durations: { research: 144000, execute: 360000, test: 216000 },
-      passed: 4, failed: 0, pending: 0, warning: false },
-    rounds: [{ turn: 2, title, summary, status, version: 2, duration: '12:00' }],
-    tasks: [{ title: summary, status, turn: 2, version: 1 }], agents: [{ name: t('cardSampleAgent'), label: summary, status }],
-    question: t('cardSampleQuestion'), context: t('cardSampleContext'), options: [
-      { label: t('cardSamplePause'), description: t('cardSamplePauseDetail'), impact: [], recommended: true },
-      { label: t('cardSampleDefault'), description: t('cardSampleDefaultDetail'), impact: [] },
-    ],
-  }
-}
 
 type WorkProps = Pick<ViewProps, 'template' | 'data' | 't' | 'wrapNode'>
 export function createWorkCard(React: typeof import('react')) {

@@ -1,11 +1,18 @@
-/** Browser-safe matching and validation shared by settings and the Host. */
-export interface PhaseRule {
-  id: string; name: string; color: string
-  tools: string[]; commands: string[]; paths: string[]
+/** A phase is identified by its exact configured name everywhere, including historical reports. */
+export interface PhaseDefinition {
+  name: string; description: string
+}
+
+export const phaseDescriptionLimit = 500
+export function phaseColor(name: string): string {
+  let hash = 0
+  for (const char of name) hash = (hash * 31 + char.codePointAt(0)!) >>> 0
+  const colors = ['#9970DB', '#1C9BA9', '#D16498', '#658C36', '#C87046', '#5C63BE', '#2E8A7C', '#BF646D']
+  return colors[hash % colors.length]
 }
 
 export interface BoardConfig {
-  phases: PhaseRule[]
+  phases: PhaseDefinition[]
   repeatEnabled: boolean; repeatLimit: number
   streakEnabled: boolean; streakLimit: number
   testShareEnabled: boolean; testShareLimit: number
@@ -15,23 +22,16 @@ export interface BoardConfig {
 }
 
 export const defaultBoard: BoardConfig = {
-  phases: [
-    { id: 'research', name: '探索', color: '#5180E8', tools: [], commands: [], paths: [] },
-    { id: 'execute', name: '执行', color: '#38AC7C', tools: [], commands: [], paths: [] },
-    { id: 'test', name: '测试', color: '#EEA23D', tools: [], commands: [], paths: [] },
-  ],
+  phases: [],
   repeatEnabled: true, repeatLimit: 2,
   streakEnabled: false, streakLimit: 3,
   testShareEnabled: false, testShareLimit: 0.4,
   idleGapMs: 60_000, stabilityPatterns: [],
 }
 
-export function isPhaseId(id: unknown): id is string {
-  return typeof id === 'string' && /^[a-zA-Z][a-zA-Z0-9_-]{0,47}$/.test(id) && !(id in Object.prototype)
-}
-
-export function isPhaseColor(color: unknown): color is string {
-  return typeof color === 'string' && /^#[a-f\d]{6}$/i.test(color)
+// Phase names are also the keys of the public counts and durations records.
+export function isPhaseName(name: unknown): name is string {
+  return typeof name === 'string' && text(name, 32) && name === name.trim() && !(name in Object.prototype)
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -46,53 +46,22 @@ function patterns(value: unknown): boolean {
   return Array.isArray(value) && value.length <= 32 && value.every(item => text(item, 120))
 }
 
-function validRule(value: unknown): value is PhaseRule {
-  return record(value) && isPhaseId(value.id) && text(value.name, 32) && isPhaseColor(value.color)
-    && Object.keys(value).every(key => Object.hasOwn(defaultBoard.phases[0], key))
-    && patterns(value.tools) && patterns(value.commands) && patterns(value.paths)
+function validPhase(value: unknown): value is PhaseDefinition {
+  return record(value) && isPhaseName(value.name)
+    && Object.keys(value).every(key => key === 'name' || key === 'description')
+    && typeof value.description === 'string' && !!value.description.trim() && value.description.length <= phaseDescriptionLimit
+    && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value.description)
 }
 
 export function isBoardConfig(value: unknown): value is BoardConfig {
   if (!record(value) || !Object.keys(value).every(key => Object.hasOwn(defaultBoard, key))) return false
   const { phases, repeatLimit, streakLimit, testShareLimit, idleGapMs } = value
   const limit = (n: unknown) => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 100
-  return Array.isArray(phases) && phases.length > 0 && phases.length <= 16 && phases.every(validRule)
-    && new Set(phases.map(rule => rule.id)).size === phases.length
+  return Array.isArray(phases) && phases.length <= 16 && phases.every(validPhase)
+    && new Set(phases.map(phase => phase.name)).size === phases.length
     && typeof value.repeatEnabled === 'boolean' && limit(repeatLimit)
     && typeof value.streakEnabled === 'boolean' && limit(streakLimit)
     && typeof value.testShareEnabled === 'boolean' && typeof testShareLimit === 'number' && testShareLimit > 0 && testShareLimit <= 1
     && typeof idleGapMs === 'number' && Number.isInteger(idleGapMs) && idleGapMs >= 0 && idleGapMs <= 86_400_000
     && patterns(value.stabilityPatterns)
-}
-
-// The only wildcard is '*'. Never evaluate user patterns as regular expressions.
-function matches(value: string, pattern: string): boolean {
-  const parts = pattern.split('*')
-  if (parts.length === 1) return value === pattern
-  const last = parts[parts.length - 1]
-  if (!value.startsWith(parts[0]) || !value.endsWith(last)) return false
-  let offset = parts[0].length
-  for (let index = 1; index < parts.length - 1; index++) {
-    const found = value.indexOf(parts[index], offset)
-    if (found < 0) return false
-    offset = found + parts[index].length
-  }
-  return offset <= value.length - last.length
-}
-
-export function commandMatches(value: string, pattern: string): boolean {
-  const prefix = pattern.trim()
-  return matches(value, prefix) || matches(value, prefix + ' *')
-}
-
-/** Explicit rules override inferred tool semantics in the configured order. */
-export function matchPhase(board: BoardConfig, tool: string, command: string | undefined, paths: string[], inferred?: string) {
-  for (const phase of board.phases) {
-    if (phase.tools.some(pattern => matches(tool, pattern.trim()))
-      || (command && phase.commands.some(pattern => commandMatches(command, pattern)))
-      || phase.paths.some(pattern => paths.some(path => matches(path.replaceAll('\\', '/'), pattern.trim().replaceAll('\\', '/'))))) return phase.id
-  }
-  if (!inferred) return
-  if (board.phases.some(phase => phase.id === inferred)) return inferred
-  return board.phases.find(phase => phase.id === 'execute')?.id ?? board.phases[0].id
 }

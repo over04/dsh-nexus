@@ -1,11 +1,10 @@
 import type { CSSProperties, ReactNode } from 'react'
-import type { ActivityEvent, ActivityHint, ActivityWorker, Telemetry } from '../activity.ts'
+import type { ActivityEvent, ActivityHint, ActivityWorker } from '../activity.ts'
 import { taskSnapshot } from '../tasks.ts'
-import { templateFor } from '../templates.ts'
 import { createWorkCard } from './cards.ts'
 import { clock, tones } from './board-charts.ts'
-import type { PhaseStyle } from './board-charts.ts'
-import { elapsed, finalTask, reopened, roundTime, share, taskTime, telemetryAt } from './board-data.ts'
+import { phaseColor } from '../phases.ts'
+import { elapsed, finalTask, reopened, roundTime, share, taskTime } from './board-data.ts'
 import type { SessionView, TaskRow, TaskRound, TaskVersion } from './board-data.ts'
 import type { BoardProps } from './board.ts'
 import type { Translate } from './models.ts'
@@ -16,11 +15,9 @@ const workers = { running: 'boardRunning', completed: 'boardDelivered', aborted:
   'max-tokens': 'boardLimit', refusal: 'boardRefusal' } as const
 const checks = { passed: 'boardPassed', failed: 'boardFailed', unknown: 'boardUnknown' } as const
 const attempts = { first: 'boardFirst', repeat: 'boardRepeat', retry: 'boardRetry', changed: 'boardChanged', stability: 'boardStability' } as const
-const moments = { progress: 'boardProgress', round: 'boardSummary', change: 'boardChanges', alert: 'boardHint' } as const
-type Moment = keyof typeof moments
 type Controls = Pick<BoardProps, 'visit' | 'stop' | 'openFile'>
 interface Context {
-  t: Translate; view: SessionView; palette: Map<string, PhaseStyle>; now: number
+  t: Translate; view: SessionView; now: number
   focus(id: string): void; controls?: Controls
 }
 interface RowProps extends Context { row: TaskRow; sort: string; depth: number; follow: boolean }
@@ -29,7 +26,7 @@ const ntext = (label: string, n: number) => label.replace('{n}', String(n))
 const turnLabel = (t: Translate, n: number) => ntext(t('boardRound'), n)
 function roundLabel(round: TaskRound, t: Translate) {
   const node = round.versions.at(-1)?.task
-  return node?.note || node?.phase || round.events.at(-1)?.label || (node ? t(states[node.status]) : turnLabel(t, round.turn))
+  return node?.note || round.events.at(-1)?.label || (node ? t(states[node.status]) : turnLabel(t, round.turn))
 }
 
 function changes(row: TaskRow, t: Translate) {
@@ -39,10 +36,6 @@ function changes(row: TaskRow, t: Translate) {
   const opened = versions.filter(reopened).length
   return [turnLabel(t, turn), added > 0 && ntext(t('boardAdded'), added), opened > 0 && ntext(t('boardReopened'), opened)]
     .filter(Boolean).join(' · ')
-}
-
-function repeatCount(events: ActivityEvent[]) {
-  return events.reduce((count, event) => event.attempt === 'repeat' ? Math.max(count, event.repeatCount ?? 1) : count, 0)
 }
 
 export function selectOwners(owners: string[], focus: Context['focus'], toggle: () => void) {
@@ -62,23 +55,6 @@ function alertFields(hint: ActivityHint, t: Translate) {
     reason: hint.kind === 'repeat' ? `${t('boardUnchanged')} · ${limit}` : limit }
 }
 
-function checkMetrics(phases: Telemetry, t: Translate) {
-  return [{ label: t('boardPassed'), value: phases.passed }, { label: t('boardFailed'), value: phases.failed },
-    { label: t('boardUnknown'), value: phases.pending }].filter(metric => metric.value > 0)
-}
-
-export function alertCard(view: SessionView, hint: ActivityHint, phases: Telemetry, t: Translate) {
-  const { session, name, files, progress } = view
-  const agents = hint.agentId ? [hint.agentId] : view.workers.map(worker => worker.id)
-  const title = hint.agentId ? `${session.title} · ${name(hint.agentId)}` : session.title
-  return { template: session.templates?.alert ?? templateFor('alert'), data: {
-    title, status: t('boardHint'), ...alertFields(hint, t), phases, progress, files, metrics: checkMetrics(phases, t),
-    tasks: session.tasks?.tasks.map(task => ({ ...task, status: t(states[task.status]) })),
-    rounds: session.activity.turns?.map(({ turn }) => ({ turn, title: turnLabel(t, turn) })),
-    agents: agents.map(id => ({ id, name: name(id) })),
-  } }
-}
-
 // Time share is session-wide; only attribute agent hints to the task with the matching event.
 export function taskAlert(view: SessionView, events: ActivityEvent[]) {
   const { activity } = view.session
@@ -88,7 +64,7 @@ export function taskAlert(view: SessionView, events: ActivityEvent[]) {
       const event = activity.events[i]
       if (event.agentId !== hint.agentId) continue
       const match = hint.kind === 'repeat' ? event.attempt === 'repeat' && event.repeatCount === hint.count
-        : event.phase === 'test' || event.verification
+        : event.verification
       if (match) return events.includes(event)
     }
     return false
@@ -114,7 +90,7 @@ export function createTree(React: typeof import('react')) {
   const Card = createWorkCard(React)
   const arrow = (open: boolean) => h('i', { className: 'nx-angle', 'data-down': open, 'aria-hidden': true })
 
-  function Notice({ view, hints, phases, checks, t }: { view: SessionView; hints: ActivityHint[]; phases: Telemetry; checks: string; t: Translate }) {
+  function Notice({ hints, checks, t }: { hints: ActivityHint[]; checks: string; t: Translate }) {
     const [kind, select] = React.useState<ActivityHint['kind']>()
     const selected = hints.find(hint => hint.kind === kind)
     return h(React.Fragment, null,
@@ -122,50 +98,25 @@ export function createTree(React: typeof import('react')) {
         hints.length > 0 && h('span', { className: 'nx-inline nx-hints', style: { color: tones.test } }, hints.map(hint =>
           h('button', { key: hint.kind, type: 'button', className: 'nx-plain', 'aria-expanded': hint === selected,
             onClick: () => select(hint === selected ? undefined : hint.kind) }, alertText(hint, t), arrow(hint === selected))))),
-      selected && h('div', { className: 'nx-detail nx-alert' }, h(Card, { ...alertCard(view, selected, phases, t), t })))
+      selected && h('div', { className: 'nx-detail nx-alert' }, alertFields(selected, t).reason))
   }
 
-  function Detail({ t, view, row, now, focus, selected }: RowProps & { selected?: TaskRound }) {
+  function Detail({ t, view, row, focus, selected }: RowProps & { selected?: TaskRound }) {
     const { session, name } = view
     const { task, rounds } = row
     const events = selected?.events ?? row.events
-    const repeats = repeatCount(events)
-    const triggered = taskAlert(view, events)
-    const [choice, choose] = React.useState<Moment>()
-    const moment = choice && (choice !== 'alert' || triggered || repeats) ? choice : triggered ? 'alert' : selected || rounds.length > 1 ? 'round' : 'progress'
-    const template = session.templates?.[moment] ?? templateFor(moment)
+    const published = session.cards?.filter(item => item.taskId === task.id && (!selected || item.turn === selected.turn))
     const revision = selected && session.tasks?.history.filter(entry => entry.turn <= selected.turn).at(-1)?.revision
     const snapshot = React.useMemo(() => revision && session.tasks ? taskSnapshot(session.tasks, revision) : session.tasks?.tasks ?? [],
       [revision, session.tasks])
     const node = snapshot.find(item => item.id === task.id) ?? task
     const versions = selected?.versions ?? rounds.flatMap(round => round.versions)
     const agents = selected ? new Set([...node.owners, ...events.map(e => e.agentId)]) : new Set(row.owners)
-    const phases = telemetryAt(session.activity, events, now)
-    const related = snapshot.filter(item => item.parentId === node.id)
     const lookup = (id: string) => snapshot.find(item => item.id === id)?.title ?? id
-    const state = moment === 'alert' && triggered ? alertFields(triggered, t) : {
-      summary: moment === 'alert' ? ntext(t('boardRepeat'), repeats) : node.note || (selected && roundLabel(selected, t)) || node.phase,
-      count: repeats, reason: repeats ? t('boardUnchanged') : undefined,
-    }
-    const data = {
-      title: node.title, status: t(states[node.status]), ...state,
-      progress: selected ? node.progress : row.progress, phases, metrics: checkMetrics(phases, t), files: selected ? [] : row.files,
-      tasks: (moment === 'change' ? versions.map(version => version.task) : related).map(item => ({ ...item, status: t(states[item.status]) })),
-      agents: [...agents].map(id => {
-        const worker = !selected && view.workers.find(member => member.id === id)
-        return { id, name: name(id), status: worker ? t(workers[worker.status]) : undefined, label: worker ? worker.label : undefined }
-      }),
-      rounds: rounds.filter(round => !selected || round.turn <= selected.turn).map(round => {
-        const state = round.versions.at(-1)?.task
-        return { turn: round.turn, title: turnLabel(t, round.turn), summary: roundLabel(round, t), version: state?.version,
-          duration: elapsed(roundTime(round, now)), status: state && t(states[state.status]) }
-      }),
-    }
     return h('div', { className: 'nx-detail' },
-      h('div', { className: 'nx-inline nx-tools' }, (Object.keys(moments) as Moment[]).map(key =>
-        (key !== 'alert' || triggered || repeats > 0) && h('button', { key, type: 'button', className: 'nx-plain', 'aria-pressed': key === moment,
-          onClick: () => choose(key) }, t(moments[key])))),
-      h(Card, { template, data, t }),
+      node.note && h('div', null, node.note),
+      published?.map(({ id, card }) => h(Card, { key: id, t, template: card.template,
+        data: { ...card.work, blocks: card.blocks } })),
       h('div', { className: 'nx-inline nx-tools' }, t('boardAgents'), [...agents].map(id => h('button', { key: id, type: 'button',
         className: 'nx-plain nexus-truncate', title: name(id), onClick: () => focus(id) }, name(id)))),
       node.dependsOn.length > 0 && h('div', null, t('boardDepends'), ' · ', node.dependsOn.map(lookup).join(' · ')),
@@ -179,13 +130,13 @@ export function createTree(React: typeof import('react')) {
   }
 
   function Row(props: RowProps): ReactNode {
-    const { t, row, view, sort, depth, now, palette, follow, focus } = props
-    const { task, rounds, children, owners } = row
+    const { t, row, view, sort, depth, now, follow, focus } = props
+    const { task, rounds, children, owners, runningPhases } = row
     const [folded, fold] = React.useState(false)
     const [detail, show] = React.useState<'current' | number>()
     const target = React.useRef<HTMLDivElement>(null)
     const group = children.length > 0
-    const tracking = follow && !view.filtered && !!view.current && row.events.includes(view.current)
+    const tracking = follow && !view.filtered && !!view.followEvent && row.events.includes(view.followEvent)
     React.useEffect(() => {
       if (!tracking) return
       if (group) fold(false)
@@ -194,18 +145,16 @@ export function createTree(React: typeof import('react')) {
     const selected = rounds.find(round => round.turn === detail)
     const expanded = detail !== undefined
     const toggle = () => show(expanded ? undefined : 'current')
-    const running = row.events.filter(event => event.end === undefined).sort((a, b) => b.start - a.start)[0]
-    const current = running && palette.get(running.phase)
     const done = task.status === 'completed'
     const color = done ? tones.done : finalTask(task) || task.status !== 'running' ? tones.muted : tones.active
     const alert = taskAlert(view, row.events)
-    const note = alert ? alertText(alert, t) : task.note || running?.label || row.events.at(-1)?.label || t('boardProgress')
+    const publication = view.session.cards?.filter(item => item.taskId === task.id).at(-1)
+    const note = publication ? publication.card.template.name : alert ? alertText(alert, t)
+      : task.note || row.events.at(-1)?.label || t('boardProgress')
     const ownerNames = owners.map(view.name).join(' · ')
     const ownerText = owners.length > 1 ? ntext(t('boardContributors'), owners.length) : ownerNames
     const run = task.runs?.find(item => item.status === 'running')
-    const phase = task.phase && !finalTask(task) ? palette.get(task.phase)?.name ?? task.phase : undefined
-    const state = current ? `${current.name} · ${elapsed(now - running.start)}`
-      : [phase || t(states[task.status]), run && !finalTask(task) && elapsed(now - run.startedAt)].filter(Boolean).join(' · ')
+    const state = [t(states[task.status]), run && !finalTask(task) && elapsed(now - run.startedAt)].filter(Boolean).join(' · ')
     const visible = rounds.length > 3 ? rounds.slice(-3) : rounds
     const style: CSSProperties & { '--nx-depth': number; '--nx-progress': string } = {
       '--nx-depth': Math.min(depth, 5), '--nx-progress': `${row.progress}%`,
@@ -230,8 +179,11 @@ export function createTree(React: typeof import('react')) {
             h('b', null, round.turn), h('span', { className: 'nexus-truncate' }, title), h('span', null, spent))
           })),
         h('span', { className: 'nx-time' }, elapsed(taskTime(row, now))),
-        h('span', { className: 'nx-status nexus-truncate', title: state, style: { color: current?.color ?? color } },
-          current && h('i', { className: 'nx-dot' }), state),
+        runningPhases.length ? h('span', { className: 'nx-status' }, runningPhases.map(({ phase, agentId, start }) => {
+          const text = [phase, owners.length > 1 && view.name(agentId), elapsed(now - start)].filter(Boolean).join(' · ')
+          return h('span', { key: `${agentId}:${start}`, className: 'nx-phase-status', title: text },
+            h('i', { className: 'nx-dot', style: { backgroundColor: phaseColor(phase) } }), text)
+        })) : h('span', { className: 'nx-status nexus-truncate', title: state, style: { color } }, state),
         h('button', { type: 'button', className: 'nx-plain nx-card-link', 'aria-expanded': expanded, title: note,
           style: { color: alert ? tones.test : undefined }, onClick: toggle }, h('span', { className: 'nexus-truncate' }, note), arrow(expanded))),
       expanded && rounds.length > 3 && h('div', { className: 'nx-inline nx-tools' }, rounds.map(round =>
@@ -268,7 +220,7 @@ export function createTree(React: typeof import('react')) {
   }
 
   function Journal(props: Context) {
-    const { view, t, controls, now, palette } = props
+    const { view, t, controls, now } = props
     const { workers, events, files, name } = view
     const [open, toggle] = React.useState(!view.rows.length)
     if (!workers.length && !events.length && !files.length) return null
@@ -284,13 +236,13 @@ export function createTree(React: typeof import('react')) {
           })),
         events.length > 0 && h('details', null, h('summary', null, `${t('boardEvents')} · ${events.length}`),
           [...events].reverse().map((event, i) => {
-            const phase = palette.get(event.phase)
+            const { phase } = event
             const outcome = event.end === undefined ? t('boardRunning') : event.outcome && (event.verification || event.outcome !== 'passed')
               ? t(checks[event.outcome]) : ''
             const attempt = event.attempt && ntext(t(attempts[event.attempt]), event.repeatCount ?? 1)
             return h('div', { key: i, className: 'nx-inline nx-event' }, clock(event.start), name(event.agentId),
-              h('span', { style: { color: phase?.color } }, phase?.name), elapsed((event.end ?? now) - event.start), outcome, attempt,
-              h('span', null, event.label || event.tool))
+              phase && h('span', { className: 'nx-phase-label' }, h('i', { className: 'nx-dot', style: { backgroundColor: phaseColor(phase) } }), phase), elapsed((event.end ?? now) - event.start), outcome, attempt,
+              event.label !== phase && h('span', null, event.label || event.tool))
           }))))
   }
   return { Tree, Journal, Notice }

@@ -130,7 +130,7 @@ window.__ModuleLoader__.load({
           return () => { modernCatalog = undefined; catalog.refresh(true) }
         })
       })
-      const { TemplateBar, TemplateSettings } = createEditor(React)
+      const CardSettings = createEditor(React)
       const { Bar, Settings } = createSettings(React, catalog.directory, presetLocale,
         text => ctx.locale.resolveText(text), ctx.locale.bind('model'))
       const events: CatalogEvent[] = ['llm/adapters-updated', 'llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']
@@ -157,7 +157,7 @@ window.__ModuleLoader__.load({
           const [session] = React.useState(() => origin)
           React.useLayoutEffect(() => { origin = undefined }, [])
           const store = getStore(session ?? '')
-          return h(Settings, { store, t, back: session ? back : undefined }, h(TemplateSettings, { key: store.id, store, t }))
+          return h(Settings, { store, t, back: session ? back : undefined }, h(CardSettings, { key: store.id, store, t }))
         }
         const config = 'plugins.bundle.config'
         scope.slots.inject(config, () => scope.slots.register({ name: config, key: bundle, locale }, Configuration))
@@ -188,7 +188,7 @@ window.__ModuleLoader__.load({
           if (session?.origin === 'subagent' || preset !== presetId || header !== inHeader) return null
           const store = getStore(sessionId)
           return h(Bar, { key: sessionId, t, started, store, Portal, open: open && (() => open(sessionId)) },
-            h(TemplateBar, { store, t, Portal }), h(BoardEntry, { sessionId, hostId, t, Portal }))
+            h(BoardEntry, { sessionId, hostId, t, Portal }))
         }
       }
       const hero = 'conversation.hero.options', header = 'conversation.session.header.utilities'

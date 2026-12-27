@@ -1,8 +1,7 @@
 import type { Agent, Assignment, PresetContext, ToolRun } from './host.ts'
 import { coordinatorTools } from './policy.ts'
 import { validWorkerName } from './shared.ts'
-import { registerDecision } from './decision.ts'
-import { registerDelivery } from './delivery.ts'
+import { cardTool } from './card-tool.ts'
 import { taskTool } from './task-tool.ts'
 
 export const name = 'nexus-dispatch'
@@ -84,10 +83,14 @@ function caller(run: ToolRun): Agent {
 
 export function apply(ctx: PresetContext) {
   ctx.tools.register(taskTool(ctx.nexusDispatch.tasks))
-  registerDecision(ctx)
-  registerDelivery(ctx)
-  // Only the limit and reply format reopen the window. Usage belongs in an admitted snapshot or
-  // a successful dispatch receipt, not a new full runtime reminder on each call.
+  ctx.tools.register(cardTool(ctx.nexusDispatch))
+  ctx.systemPrompt.context({
+    name: 'nexus:catalog', order: 125, required: true, interpolate: false,
+    text: ({ session, agent }) => {
+      const id = session?.id ?? agent?.id
+      return id ? ctx.nexusDispatch.catalog(id) : ''
+    },
+  })
   ctx.systemPrompt.context({
     name: 'nexus:dispatch-limit', order: 123, required: true, interpolate: false,
     text: ({ session, agent }) => {

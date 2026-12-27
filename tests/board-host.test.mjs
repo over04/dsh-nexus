@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply } from '../src/index.ts'
 import { defaultBoard } from '../src/phases.ts'
-import { getTemplate, templateFor } from '../src/templates.ts'
+import { getTemplate } from '../src/templates.ts'
 import { projectSession, sessionTime, taskTime } from '../src/client/board-data.ts'
 
 const signal = new AbortController().signal
@@ -10,17 +10,16 @@ const decision = { question: '发布渠道', context: '选择产品的分发方�
   { label: '应用商店', description: '等待审核。', impact: ['审核'] },
   { label: '独立下载', description: '自行管理升级。', impact: ['维护'] },
 ] }
-const form = { ...templateFor('decision'), id: 'decision-a', name: '选项' }
+const form = { ...getTemplate('decision'), id: 'decision-a', name: '选项' }
 const brief = getTemplate('brief')
 const delivery = { ...brief, id: 'delivery-a', name: '验收交付', ui: [...brief.ui,
   ...['tasks', 'rounds', 'progress'].map(bind => ({ id: bind, type: bind, bind })),
   { id: 'state-of-work', type: 'badge', bind: 'status' },
 ] }
 function storage() {
-  const board = { ...defaultBoard, phases: [...defaultBoard.phases, { id: 'inspect', name: '阅读', color: '#003355',
-    commands: [], tools: ['read'], paths: [] }] }
+  const board = { ...defaultBoard, phases: [{ name: '阅读', description: '核实材料' }] }
   return { tables: new Map(), global: JSON.stringify({ defaultId: 'initial', revision: 0, templates: [form, delivery],
-    profiles: [{ id: 'initial', name: '主配置', models: [], preset: 'review', board, templateBindings: { decision: form.id } }] }) }
+    profiles: [{ id: 'initial', name: '主配置', models: [], preset: 'review', board }] }) }
 }
 
 // Like storageDomain, expose immutable per-table records and separate synchronous reads from asynchronous commits.
@@ -118,6 +117,7 @@ async function harness(state = storage()) {
   }
   h.answer = (id, input) => h.request('view=live&sessionId=' + id, input)
   h.task = (agent, input) => h.api.tasks(agent, input, signal)
+  h.ask = (agent, decision, signal) => h.api.card(agent, { action: 'ask', cardId: form.id, decision }, signal)
   h.create = async (agent, title, extra = {}) => (await h.task(agent, { action: 'create', title,
     revision: h.table('boards').get(agent.id)?.revision ?? 0, ...extra })).changes.at(-1)
   h.start = (parent, name, taskId) => h.api.start(parent, { name, description: name, prompt: '核查', taskId }, signal)
@@ -214,8 +214,9 @@ test('活动合并落盘，关闭前同步截取未完成调用，恢复先于�
   await h.begin(child.agent, 'edit', { file_path: 'two.ts' })
   assert.equal(h.writes.filter(([table]) => table === 'activities').length, 0)
   const live = await h.live('a')
-  assert.equal(live.config.phases.at(-1).id, 'inspect')
-  assert.equal(live.activity.counts.inspect, 1)
+  assert.deepEqual(live.config.phases, [{ name: '阅读', description: '核实材料' }])
+  assert.equal(live.activity.counts.阅读, 0)
+  assert(live.activity.events.every(event => !event.phase))
   assert.equal(live.activity.passed, 1)
   assert(live.activity.events.every(event => event.taskId === live.tasks.tasks[0].id))
   assert(!('checks' in live.activity))
@@ -235,7 +236,7 @@ test('活动合并落盘，关闭前同步截取未完成调用，恢复先于�
   await next.emit('agent/status', { agent: root, status: 'idle' })
   const resumed = next.table('activities').get('a')
   assert.deepEqual(resumed.turns.map(row => row.turn), [1, 2])
-  assert.equal(resumed.counts.inspect, 2)
+  assert.equal(resumed.counts.阅读, 0)
   assert.equal(resumed.events.at(-1).turn, 2)
 })
 
@@ -244,7 +245,7 @@ test('决策只在持久化成功后放行，相关依赖变更使旧答复和�
   const a = await h.root('a')
   const dependency = await h.create(a, '前置'), branch = await h.create(a, '方案', { dependsOn: [dependency.id] })
   const question = { ...decision, taskId: branch.id }
-  const answer = h.api.ask(a, question, signal)
+  const answer = h.ask(a, question, signal)
   const { decision: shown } = await h.live('a')
   assert.equal(shown.template.id, form.id)
   const input = { id: shown.id, index: 1 }
@@ -263,18 +264,18 @@ test('决策只在持久化成功后放行，相关依赖变更使旧答复和�
   t.after(next.close)
   const main = await next.root('a')
   main.session.turn = 2
-  const cached = next.api.ask(main, question, signal)
+  const cached = next.ask(main, question, signal)
   assert.equal((await next.live('a')).decision, undefined)
-  assert.equal(await cached, result)
+  assert.deepEqual(await cached, result)
   await next.task(main, { action: 'update', id: dependency.id, version: 1, title: '重新核对' })
-  const opened = next.api.ask(main, question, signal)
+  const opened = next.ask(main, question, signal)
   const cancelled = assert.rejects(opened, { name: 'AbortError' })
   const fresh = (await next.live('a')).decision
   assert.notEqual(fresh.id, shown.id)
   await next.task(main, { action: 'update', id: branch.id, version: 2, title: '新的范围' })
   await cancelled
   assert.equal((await next.answer('a', { id: fresh.id, index: 1 })).status, 409)
-  await assert.rejects(next.api.ask(main, { ...question, taskId: 'b:1' }, signal), /Unknown task/)
+  await assert.rejects(next.ask(main, { ...question, taskId: 'b:1' }, signal), /Unknown task/)
   await next.emit('workspace/session-deleted', { sessionIds: ['a'] })
   for (const rows of h.state.tables.values()) assert(!rows.has('a'))
 })
@@ -287,7 +288,7 @@ test('只读比较按可见工作区分离投影与订阅，不复制决策也�
   await h.root('secret', 'private')
   await h.root('hidden')
   h.archived.push('hidden')
-  const pending = h.api.ask(b, decision, signal)
+  const pending = h.ask(b, decision, signal)
   const own = await h.live('a')
   assert(!('sessions' in own))
   const combined = await h.live('a', '&compare=1')
@@ -311,7 +312,7 @@ test('只读比较按可见工作区分离投影与订阅，不复制决策也�
   h.archived.push('b')
   await h.emit('domain/changed', { domain: 'workspace' })
   assert.deepEqual((await closing).sessions, [])
-  const active = h.api.ask(a, decision, signal)
+  const active = h.ask(a, decision, signal)
   const cancelled = assert.rejects(active, { name: 'AbortError' })
   a.ctx.preset = 'standard'
   await h.emit('agent-preset/selected', 'a', 'standard')
@@ -330,13 +331,13 @@ test('比较订阅只收到待决策标记，提问、提交和取消均更新�
   assert.equal(first.sessions[0].pendingDecision, false)
   const next = update => h.live('a', '&compare=1&since=' + update.revision)
   const opening = next(first)
-  const answer = h.api.ask(b, decision, signal)
+  const answer = h.ask(b, decision, signal)
   const shown = await opening
   const own = await h.live('b', '&compare=1')
   assert.equal(own.pendingDecision, true)
   assert.equal(own.decision.template.id, form.id)
   assert.equal(shown.sessions[0].pendingDecision, true)
-  assert.equal(shown.sessions[0].templates.round.id, 'round')
+  assert.deepEqual(shown.sessions[0].cards, [])
   const closing = next(shown)
   const input = { id: own.decision.id, index: 1, note: '未公开的备注' }
   assert.equal((await h.answer('b', input)).status, 200)
@@ -346,13 +347,13 @@ test('比较订阅只收到待决策标记，提问、提交和取消均更新�
   for (const update of [first, shown, done]) {
     const peer = update.sessions[0]
     assert.equal(peer.decision, undefined)
-    assert.equal(peer.templates.decision, undefined)
+    assert.equal(peer.templates, undefined)
     for (const text of [form.id, decision.question, decision.context, decision.options[1].label, input.id, input.note]) {
       assert(!JSON.stringify(peer).includes(text))
     }
   }
   const cancel = new AbortController()
-  const waiting = h.api.ask(b, { ...decision, question: '其他取舍' }, cancel.signal)
+  const waiting = h.ask(b, { ...decision, question: '其他取舍' }, cancel.signal)
   const rejected = assert.rejects(waiting, { name: 'AbortError' })
   const active = await next(done)
   assert.equal(active.sessions[0].pendingDecision, true)
@@ -363,38 +364,136 @@ test('比较订阅只收到待决策标记，提问、提交和取消均更新�
   assert.equal((await h.live('a')).revision, toolbar.revision)
 })
 
-test('冷会话引用阻止删除和不兼容修改，改名唤醒订阅且不改变已交付的工作快照', async t => {
+test('绑定任务按中文阶段名上报，更名和清空立即收尾，不再提示上报', async t => {
   const h = await harness()
   t.after(h.close)
   const a = await h.root('a')
-  await h.root('b')
-  const override = sessionId => h.request('sessionId=' + sessionId, { revision: 0, sessionId, templateOverride: delivery.id })
-  assert.equal((await override('b')).status, 200)
-  const b = h.agents.get('b')
-  h.agents.delete('b')
-  await h.emit('agent/disposed', { agent: b })
-  const edit = change => h.request('view=profiles', { profileId: 'initial', revision: 0, libraryRevision: 0, ...change })
-  const wrongMode = { ...templateFor('decision'), name: delivery.name, id: delivery.id }
-  for (const change of [{ deleteTemplate: delivery.id }, { saveTemplate: wrongMode }]) {
-    const res = await edit(change)
-    assert.equal(res.status, 422)
-    assert.equal((await res.json()).error, 'in-use')
+  await h.start(a, 'worker')
+  const child = h.children[0]
+  const report = phase => child.task({ action: 'update', phase })
+  const setPhases = async phases => {
+    const { revision, library } = await (await h.request('sessionId=a')).json()
+    const res = await h.request('', { sessionId: 'a', revision, libraryRevision: library.revision, board: { ...defaultBoard, phases } })
+    assert.equal(res.status, 200)
   }
-  assert.equal((await override('a')).status, 200)
+  await assert.rejects(report('inspect'), /Unknown phase name/)
+  await assert.rejects(report(null))
+  const { changes: [task] } = await report('阅读')
+  assert.equal(task.phase, '阅读')
+  assert.match(h.api.catalog('a'), /阅读/)
+  await report('阅读')
+  assert.equal((await h.live('a')).activity.events.length, 1)
+  await setPhases([{ name: '复核材料', description: '核实材料' }])
+  await assert.rejects(report('阅读'), /Unknown phase name/)
+  assert.ok(Number.isFinite((await h.live('a')).activity.events[0].end))
+  await report('复核材料')
+  await setPhases([])
+  const empty = await h.live('a')
+  assert.deepEqual(empty.config.phases, [])
+  assert.deepEqual(empty.activity.events.map(e => e.phase), ['阅读', '复核材料'])
+  assert(empty.activity.events.every(e => Number.isFinite(e.end)))
+  assert.doesNotMatch(h.api.catalog('a'), /Report phase|复核材料/)
+  await assert.rejects(report('复核材料'), /Unknown phase name/)
+  await child.end('completed')
+})
+
+test('清空阶段不改写已有卡片，新任务卡片和交付只保留验证统计', async t => {
+  const h = await harness()
+  t.after(h.close)
+  const root = await h.root('a')
+  const task = await h.create(root, '核对')
+  await h.task(root, { action: 'update', id: task.id, version: task.version, phase: '阅读' })
+  await (await h.begin(root, 'bash', { command: 'node --test check.mjs' }))({ kind: 'foreground', exitCode: 0 })
+  const send = action => h.api.card(root, { action, cardId: 'progress', ...(action === 'publish' && { taskId: task.id }) }, signal)
+  await send('publish')
+  const { revision, library } = await (await h.request('sessionId=a')).json()
+  const res = await h.request('', { sessionId: 'a', revision, libraryRevision: library.revision, board: defaultBoard })
+  assert.equal(res.status, 200)
+  await send('publish')
+  const { activity, cards: [existing, created] } = await h.live('a')
+  assert.equal(activity.counts.阅读, 1)
+  assert.equal(existing.card.work.phases.counts.阅读, 1)
+  for (const card of [created.card, await send('deliver')]) {
+    assert.deepEqual(card.work.phases.counts, {})
+    assert.deepEqual(card.work.phases.durations, {})
+    assert.equal(card.work.phases.passed, 1)
+  }
+})
+
+test('子代理按介绍读取并发布卡片，更新不重复且移交后立即失权', async t => {
+  const h = await harness()
+  const a = await h.root('a')
+  const task = await h.create(a, '本分支')
+  const other = await h.create(a, '其他分支')
+  await h.start(a, 'worker', task.id)
+  const child = h.children[0]
+  const tool = child.agent.tools.get('nexus_card')
+  const call = input => tool.execute(input, { agent: child.agent, signal }).then(JSON.parse)
+  const catalog = await call({ action: 'list' })
+  assert.deepEqual(catalog.phases, [{ name: '阅读', description: '核实材料' }])
+  assert(!catalog.cards.some(card => card.id === form.id))
+  assert.deepEqual(catalog.cards.find(card => card.id === delivery.id), { id: delivery.id, name: delivery.name, description: delivery.description })
+  const fields = await call({ action: 'read', cardId: delivery.id })
+  assert.deepEqual(fields.sections.map(row => row.id), ['summary', 'points', 'boundary'])
+  assert(!('ui' in fields))
+  await assert.rejects(call({ action: 'ask', cardId: form.id, decision }), /Unavailable/)
+  await assert.rejects(h.api.card(child.agent, { action: 'deliver', cardId: 'progress' }, signal), /coordinator/)
+  await assert.rejects(call({ action: 'read', cardId: form.id }), /coordinator/)
+  await assert.rejects(call({ action: 'read', cardId: 'missing' }), /Unknown card/)
+  const args = { action: 'publish', taskId: task.id, cardId: 'progress', summary: '开始核对' }
+  await assert.rejects(call({ ...args, taskId: other.id }), /outside/)
+  await assert.rejects(call({ ...args, progress: 90 }))
+  const { tasks: [assigned] } = await child.task({ action: 'list' })
+  await child.task({ action: 'update', id: task.id, version: assigned.version, phase: '阅读', progress: 40 })
+  const before = await h.live('a')
+  assert.deepEqual(before.cards, [])
+  const watch = h.live('a', '&since=' + before.revision)
+  const { publicationId } = await call(args)
+  const initial = (await watch).cards[0]
+  assert.equal(initial.authorId, child.agent.id)
+  assert.equal(initial.card.work.progress, 40)
+  assert.equal(initial.card.work.summary, '开始核对')
+  assert.deepEqual(initial.card.work.tasks.map(t => t.id), [task.id])
+  assert.equal(initial.card.work.phases.counts.阅读, 1)
+  const update = { action: 'update', publicationId, summary: '已核对' }
+  await assert.rejects(h.api.card(a, update, signal), /author/)
+  await call(update)
+  const after = await h.live('a')
+  assert.equal(after.cards.length, 1)
+  assert.equal(after.cards[0].card.work.summary, '已核对')
+  assert.equal((await call({ action: 'list', taskId: task.id }))[0].publicationId, publicationId)
+  await h.task(a, { action: 'assign', id: task.id, revision: after.tasks.revision, owners: ['lead'] })
+  await assert.rejects(call(update), /outside/)
+  await assert.rejects(child.task({ action: 'update', phase: '阅读' }), /dispatched task/)
+  await child.end('completed')
+  await h.close()
+  const resumed = await harness(h.state)
+  t.after(resumed.close)
+  await resumed.root('a')
+  assert.deepEqual((await resumed.live('a')).cards, after.cards)
+  await resumed.emit('workspace/session-deleted', { sessionIds: ['a'] })
+  assert(!resumed.table('cards').has('a'))
+})
+
+test('显式选用交付卡片，修改目录不改变历史快照', async t => {
+  const h = await harness()
+  t.after(h.close)
+  const a = await h.root('a')
+  const edit = change => h.request('view=profiles', { profileId: 'initial', revision: 0, libraryRevision: 0, ...change })
+  await assert.rejects(h.api.card(a, { action: 'deliver' }, signal))
   const task = await h.create(a, '进度')
   await h.task(a, { action: 'update', id: task.id, version: 1, progress: 50, status: 'running' })
   const current = await h.live('a')
-  assert.equal(current.templates.final.id, delivery.id)
-  const card = h.api.deliver(a, { sections: [{ id: 'summary', text: '进度正常' },
-    ...['points', 'boundary'].map(id => ({ id, items: [{ title: '数据', text: '核实' }] }))] })
+  assert.equal(current.templates, undefined)
+  const card = await h.api.card(a, { action: 'deliver', cardId: delivery.id, sections: [{ id: 'summary', text: '进度正常' },
+    ...['points', 'boundary'].map(id => ({ id, items: [{ title: '数据', text: '核实' }] }))] }, signal)
   assert.equal(card.work.progress, 50)
   assert.equal(card.work.status, 'running')
   assert.equal(card.work.tasks[0].id, task.id)
   assert.deepEqual(card.work.rounds.map(row => row.turn), [1])
-  const watching = h.live('a', '&since=' + current.revision)
   const name = '最终验收'
   assert.equal((await edit({ saveTemplate: { ...delivery, name } })).status, 200)
-  assert.equal((await watching).templates.final.name, name)
+  assert.equal((await h.api.card(a, { action: 'read', cardId: delivery.id }, signal)).name, name)
   assert.equal(card.template.name, delivery.name)
 })
 

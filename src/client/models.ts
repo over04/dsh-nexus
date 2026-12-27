@@ -7,7 +7,6 @@ export const errorLabel = {
   retry: 'network', stale: 'stale', locked: 'locked', unavailable: 'unavailable', session: 'session',
   models: 'removed', effort: 'unsupported', preset: 'missing', invalid: 'invalid', response: 'response',
   storage: 'storage', access: 'access', unconfirmed: 'unconfirmed', duplicate: 'duplicate', last: 'last',
-  'in-use': 'templateInUse',
 } as const satisfies Record<SettingsError, Label>
 
 export interface Source<T> {

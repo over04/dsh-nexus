@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isCard, plainReply } from '../src/card-data.ts'
-import { assembleCard, registerDelivery, replyInstructions } from '../src/delivery.ts'
+import { assembleCard, cardFields } from '../src/delivery.ts'
+import { cardTool } from '../src/card-tool.ts'
 import { getTemplate, isTemplate } from '../src/templates.ts'
 import { cardDefinition, fileAddress, noteDefinition } from '../src/client/surfaces.ts'
 import { newSection, newTemplate } from '../src/client/editor-data.ts'
@@ -10,7 +11,7 @@ import { zh } from '../src/client/locale.ts'
 import { contextWindows } from '../src/runtime-context.ts'
 
 const activity = () => ({
-  counts: { research: 3, execute: 2, test: 1 }, durations: { research: 500, execute: 400, test: 200 },
+  counts: { 分析: 3, 编写: 2, 复查: 1 }, durations: { 分析: 500, 编写: 400, 复查: 200 },
   passed: 0, failed: 1, pending: 0, warning: false,
 })
 const input = () => ({ sections: [
@@ -24,7 +25,7 @@ test('交付拒绝漏填、重复、超长、伪造遥测和无效文件行号',
   const attempt = mutate => {
     const body = input()
     mutate(body.sections)
-    return () => assembleCard(getTemplate(), body, activity())
+    return () => assembleCard(getTemplate('development'), body, activity())
   }
   assert.throws(attempt(rows => rows.pop()), /boundary/)
   assert.throws(attempt(rows => rows.push(rows[0])), /duplicate/)
@@ -37,9 +38,9 @@ test('交付拒绝漏填、重复、超长、伪造遥测和无效文件行号',
 
 test('结算使用独立计数，只在有效终态附加卡片，保留正文中的位置和分组', () => {
   const sample = activity()
-  const card = assembleCard(getTemplate(), input(), sample)
-  sample.counts.test++
-  assert.equal(card.blocks.telemetry.data.counts.test, 1)
+  const card = assembleCard(getTemplate('development'), input(), sample)
+  sample.counts.复查++
+  assert.equal(card.blocks.telemetry.data.counts.复查, 1)
   assert.deepEqual(card.blocks.files.files.map(f => f.kind), ['source', 'test', 'config'])
   const event = { type: 'tool/result', data: { turn: 7, meta: { nexusDelivery: 1, terminal: true, card } } }
   assert.equal(cardDefinition.match(event).id, '7')
@@ -54,31 +55,32 @@ test('结算使用独立计数，只在有效终态附加卡片，保留正文�
 })
 
 test('交付冻结独立界面与已绑定真实字段，不开放界面和阶段统计给模型', () => {
-  const template = structuredClone(getTemplate())
+  const template = structuredClone(getTemplate('development'))
   template.ui.push({ id: 'extra', type: 'text', text: '仅界面中的说明' })
-  const model = replyInstructions(template)
+  const model = JSON.stringify(cardFields(template))
   assert(!model.includes('仅界面中的说明'))
-  const sample = { ...activity(), phaseNames: { review: '评审' }, phaseColors: { review: '#123456' } }
-  sample.durations.review = 1250
-  sample.counts.review = 1
+  const sample = activity()
+  sample.durations.评审 = 1250
+  sample.counts.评审 = 1
   const work = { progress: 50, tasks: [{ title: '工作', status: 'running', internal: 'omit' }],
     agents: [{ name: 'worker', status: 'completed' }], rounds: [{ turn: 3 }], secret: 'omit' }
   const card = assembleCard(template, input(), sample, work)
   template.ui.pop()
-  sample.phaseNames.review = '已更新'
+  sample.durations.评审 = 10
   work.tasks[0].title = '已更新'
   assert.equal(card.template.ui.at(-1).text, '仅界面中的说明')
-  assert.equal(card.blocks.telemetry.data.phaseNames.review, '评审')
+  assert.equal(card.blocks.telemetry.data.durations.评审, 1250)
+  assert(!('phaseNames' in card.blocks.telemetry.data))
   assert.deepEqual(card.work, { progress: 50, tasks: [{ title: '工作', status: 'running' }], agents: work.agents })
   assert(isCard(JSON.parse(JSON.stringify(card))))
-  assert.throws(() => assembleCard(getTemplate('decision'), input(), sample), /delivery template/)
+  assert.throws(() => assembleCard(getTemplate('decision'), input(), sample), /display card/)
   assert.throws(() => assembleCard(template, { ...input(), ui: [] }, sample), /Expected sections/)
-  card.blocks.telemetry.data.phaseColors.review = 'url(unknown)'
+  card.blocks.telemetry.data.phaseColors = { 评审: '#123456' }
   assert(!isCard(card))
 })
 
 test('历史交付按界面树重排，空文件条件隐藏且文件跳转保留行号', () => {
-  const template = structuredClone(getTemplate())
+  const template = structuredClone(getTemplate('development'))
   template.ui = [{ id: 'container', type: 'group', children: [
     { id: 'file', type: 'files', bind: 'blocks.files', when: { bind: 'blocks.files', op: 'present' } },
     { id: 'answer', type: 'heading', bind: 'blocks.summary' },
@@ -107,47 +109,44 @@ test('历史交付按界面树重排，空文件条件隐藏且文件跳转保�
 })
 
 test('无卡片渲染能力时继续交给模型返回分区文本，不终止回合', async () => {
-  let tool
-  registerDelivery({ tools: { register: def => { tool = def } }, systemPrompt: { context() {} },
-    nexusDispatch: { deliver: (_, body) => assembleCard(getTemplate(), body, activity()), canRender: () => false } })
-  const result = await tool.execute(input(), { agent: { id: 'main' }, signal: new AbortController().signal,
+  const tool = cardTool({ card: (_, { cardId, sections }) => assembleCard(getTemplate(cardId), { sections }, activity()), canRender: () => false })
+  assert.deepEqual(tool.output.presentationMeta({ action: 'list' }, '{}'), {})
+  const args = { action: 'deliver', cardId: 'development', ...input() }
+  const result = await tool.execute(args, { agent: { id: 'main' }, signal: new AbortController().signal,
     concludeTurn() { assert.fail('plaintext delivery ended the turn') } })
-  assert.equal(tool.output.presentationMeta(null, result).terminal, false)
-  const [{ text }] = tool.output.render(null, result)
+  assert.equal(tool.output.presentationMeta(args, result).terminal, false)
+  const [{ text }] = tool.output.render(args, result)
   assert.match(text, /plain Markdown/)
   assert(text.includes('**边界设计与自主判断**'))
 })
 
 test('普通对话、中断、多工具与附件不归入交付附言', () => {
-  const text = { type: 'text', text: '另附文字' }, call = { type: 'tool-call', name: 'nexus_deliver' }
+  const text = { type: 'text', text: '另附文字' }, call = { type: 'tool-call', name: 'nexus_card', arguments: '{"action":"deliver"}' }
   const check = (content, interrupted = false) => noteDefinition.match({ type: 'assistant/message', surfaceOp: 'append',
     data: { turn: 2, message: { content }, interrupted } })
   assert.equal(check([text]), null)
+  assert.equal(check([text, { ...call, arguments: { action: 'read' } }]), null)
+  assert.equal(check([text, call]).role, 'start')
   assert.equal(check([text, call], true), null)
   assert.equal(check([text, call, call]), null)
   assert.equal(check([text, { type: 'tool-call', name: 'read' }]), null)
   assert.equal(check([text, call, { type: 'image' }]), null)
 })
 
-test('同一回合的提醒不会循环，下一回合按新输出重新判断', () => {
-  let state = contextWindows.init({}, 0)
-  let seq = 0
-  const apply = (type, data) => { state = contextWindows.apply(state, { type, seq: ++seq, data }) }
-  const answer = () => apply('assistant/message', { message: { content: [{ type: 'text', text: '说明一。说明二。' }] } })
-  answer()
-  assert.equal(state.correction, 'needed')
-  apply('user/message', { source: { kind: 'nexus-format' } })
-  answer()
-  assert.equal(state.correction, 'sent')
-  apply('turn/start', {})
-  assert.equal(state.correction, 'none')
-  answer()
-  assert.equal(state.correction, 'needed')
+test('普通长回复不触发格式纠偏，卡片目录变化才重新提供目录', () => {
+  const state = contextWindows.init({}, 0)
+  const message = { content: [{ type: 'text', text: '说明。'.repeat(100) }] }
+  assert.equal(contextWindows.apply(state, { type: 'assistant/message', seq: 1, data: { message } }), state)
+  const snapshot = text => ({ type: 'user/message', seq: 2, data: { source: { kind: 'runtime-context', sections: [{ name: 'nexus:catalog', text }] } } })
+  const first = contextWindows.apply(state, snapshot('a'))
+  assert.equal(contextWindows.apply(first, snapshot('a')), first)
+  assert.notEqual(contextWindows.apply(first, snapshot('b')), first)
 })
 
 test('模板复制保留字段但不共享板块标识；文件地址区分远程主机', () => {
   const t = key => zh[key]
   const original = newTemplate(t)
+  original.description = '汇报工作结果'
   original.sections.push(newSection(t))
   const copy = newTemplate(t, original)
   assert(isTemplate(copy))

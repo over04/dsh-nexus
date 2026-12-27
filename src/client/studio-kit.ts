@@ -2,7 +2,7 @@ import type { ChangeEvent } from 'react'
 import type { CardType } from '../reply.ts'
 
 const paths = {
-  back: 'M14 8H2M8 2L2 8L8 14', edit: 'M2 14L3 10L11 2L14 5L6 13ZM9 4L12 7',
+  close: 'M3 3L13 13M13 3L3 13', edit: 'M2 14L3 10L11 2L14 5L6 13ZM9 4L12 7',
   add: 'M8 2V14M2 8H14', minus: 'M2 8H14', more: 'M2 8h.2M8 8h.2M14 8h.2',
   copy: 'M6 6H14V14H6ZM10 4V2H2V10H4', remove: 'M2 4H14M6 4V2H10V4M4 4V14H12V4M7 7V11M9 7V11',
   up: 'M4 10L8 6L12 10', down: 'M4 6L8 10L12 6', grip: 'M6 3h.1M10 3h.1M6 8h.1M10 8h.1M6 13h.1M10 13h.1',

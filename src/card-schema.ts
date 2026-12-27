@@ -124,7 +124,9 @@ function fixedOptions(v: unknown) {
 }
 
 export function isTemplate(value: unknown): value is Template {
-  if (!record(value) || !only(value, ['id', 'name', 'mode', 'sections', 'ui']) || !id(value.id) || !title(value.name)) return false
+  if (!record(value) || !only(value, ['id', 'name', 'description', 'mode', 'sections', 'ui']) || !id(value.id) || !title(value.name)
+    || typeof value.description !== 'string' || !value.description.trim() || value.description.length > 1000
+    || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value.description)) return false
   const { mode, ui } = value
   if ((mode !== 'display' && mode !== 'interactive') || !Array.isArray(value.sections) || value.sections.length > 12) return false
   const sections: unknown[] = Array.from(value.sections)

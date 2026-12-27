@@ -1,7 +1,7 @@
 import type { Agent, Host, ToolRun } from './host'
 
 // The host delivers one completion notice per activation to the coordinator.
-export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], fields?: () => string) {
+export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], catalog?: () => string) {
   const prompt = agent.ctx.systemPrompt
   const progress = prompt.section({ name: 'behavior:progress-updates', order: 100, text: '' })
   const identity = prompt.context({
@@ -19,7 +19,7 @@ export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], fie
         'Coordinate with active peers. Report blockers and decisions only to the coordinator in your final reply; never ask or decide for the user.',
         'Include conclusions, changes and evidence. Verify only affected paths and do not repeat successful checks.',
       ]
-      if (fields) lines.push('Cover these delivery fields where relevant: ' + fields())
+      if (catalog) lines.push(catalog())
       return lines.join('\n')
     },
   })

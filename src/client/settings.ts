@@ -177,7 +177,7 @@ export function createSettings(React: typeof import('react'), directory: Directo
         pages.map(key => h('button', { key, id: group + key, type: 'button', role: 'tab', className: 'nexus-action',
           'aria-selected': page === key, 'aria-controls': group + key + '-panel', tabIndex: page === key ? 0 : -1,
           onClick: () => select(key), onKeyDown: navigate }, t(key)))),
-      pages.map(key => h('div', { key: key + data.profileId, className: 'nexus-catalog', role: 'tabpanel',
+      pages.map(key => h('div', { key: key === 'configCards' ? key : key + data.profileId, className: 'nexus-catalog', role: 'tabpanel',
         id: group + key + '-panel', 'aria-labelledby': group + key, hidden: page !== key },
       page !== key ? null : key === 'configDispatch' ? dispatch
         : key === 'configBoard' ? h(BoardSettings, { store, t, data, busy }) : children)))

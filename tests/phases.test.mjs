@@ -1,34 +1,39 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { compressTimeline } from '../src/activity.ts'
-import { commandMatches, defaultBoard, isBoardConfig, matchPhase } from '../src/phases.ts'
+import { defaultBoard, isBoardConfig, phaseColor, isPhaseName } from '../src/phases.ts'
+import { commandMatches } from '../src/verification.ts'
 
-test('board settings validate bounded rules, safe ids, color literals, switches and thresholds', () => {
-  const valid = structuredClone(defaultBoard)
-  valid.phases = [{ id: 'docs-1', name: '说明', color: '#00aA05', tools: ['search_*'], commands: ['git diff'], paths: ['docs/*'] }]
+test('phase names are unique, exact and sufficient with a description; an empty board is valid', () => {
+  assert.deepEqual(defaultBoard.phases, [])
+  const valid = { ...defaultBoard, phases: [{ name: '复核结果', description: '查看反馈。\n核对用词。' }] }
+  assert.equal(isPhaseName(valid.phases[0].name), true)
+  assert.equal(isPhaseName('阶段'.repeat(16)), true)
+  assert.match(phaseColor(valid.phases[0].name), /^#[0-9a-f]{6}$/i)
+  assert.equal(phaseColor(valid.phases[0].name), phaseColor('复核结果'))
+  const phases = Array.from({ length: 16 }, (_, i) => ({ name: `核对 ${i}`, description: '逐项核对。' }))
+  assert.equal(isBoardConfig({ ...defaultBoard, phases }), true)
+  assert.equal(isBoardConfig({ ...defaultBoard, phases: [...phases, ...valid.phases] }), false)
   assert.equal(isBoardConfig(valid), true)
   for (const patch of [
-    { phases: [] }, { phases: [...valid.phases, ...valid.phases] }, { repeatLimit: 0 }, { repeatLimit: 1.2 },
+    { phases: [...valid.phases, { name: '复核结果', description: '不同介绍。' }] }, { repeatLimit: 0 }, { repeatLimit: 1.2 },
     { repeatEnabled: 1 }, { testShareLimit: 0 }, { testShareLimit: NaN }, { streakLimit: 101 },
     { idleGapMs: -1 }, { idleGapMs: Infinity }, { stabilityPatterns: Array(33).fill('x') }, { unexpected: true },
   ]) assert.equal(isBoardConfig({ ...valid, ...patch }), false, JSON.stringify(patch))
   for (const patch of [
-    { id: '__proto__' }, { id: 'constructor' }, { name: ' ' }, { color: 'var(--bad)' }, { color: '#123' },
-    { commands: ['a'.repeat(121)] }, { paths: ['bad\nentry'] }, { tools: [1] }, { extra: true },
+    { id: 'review' }, { name: '__proto__' }, { name: 'constructor' }, { name: ' ' }, { name: ' 前置' },
+    { name: '尾空格 ' }, { name: '分\n行' }, { name: 'a'.repeat(33) }, { color: '#123456' },
+    { description: undefined }, { description: ' ' }, { description: 'bad\0data' }, { description: 'a'.repeat(501) },
+    { commands: ['npm run build'] }, { tools: [] }, { paths: ['docs/*'] }, { extra: true },
   ]) assert.equal(isBoardConfig({ ...valid, phases: [{ ...valid.phases[0], ...patch }] }), false, JSON.stringify(patch))
   assert.equal(isBoardConfig(defaultBoard), true)
 })
 
-test('patterns are literal except for wildcard runs and token-boundary command prefixes', () => {
+test('stability exceptions support literal patterns, wildcard runs and command prefixes', () => {
   assert.equal(commandMatches('npm test -- x', 'npm test'), true)
   assert.equal(commandMatches('npm tester', 'npm test'), false)
   assert.equal(commandMatches('pnpm --filter api exec vitest run', 'pnpm * exec vitest'), true)
   assert.equal(commandMatches('git diff', 'git .*'), false)
-  const board = structuredClone(defaultBoard)
-  board.phases[0].paths = ['docs/*/[1].md']
-  assert.equal(matchPhase(board, 'edit', undefined, ['docs\\zh\\[1].md'], 'execute'), 'research')
-  assert.equal(matchPhase(board, 'edit', undefined, ['docs/zh/1.md'], 'execute'), 'execute')
-  assert.equal(matchPhase(board, 'unknown', undefined, []), undefined)
 })
 
 test('only global idle gaps shrink; overlapping, live and zero-length calls retain real timing', () => {

@@ -136,7 +136,7 @@ class Offline extends LlmAdapter {
         type: 'tool-call', id: 'ptc-tools', name: 'run_code',
         arguments: JSON.stringify({
           description: 'Inspect the worker tool bindings',
-          code: "const names = new Set(Object.keys(tools)); inspect(['write', 'edit', 'nexus_tasks', 'ask_user_question', 'nexus_decide', 'subagent'].map(n => n + ':' + names.has(n)).join(';'))",
+          code: "const names = new Set(Object.keys(tools)); inspect(['write', 'edit', 'nexus_tasks', 'ask_user_question', 'nexus_card', 'subagent'].map(n => n + ':' + names.has(n)).join(';'))",
         }),
       }
     } else {
@@ -330,9 +330,9 @@ async function verify(ctx, agent, adapter) {
   assert.equal(assembled.sections[0].name, 'deployment:persona-prefix')
   const prompt = assembled.sections[0].text
   assert.match(prompt, /nexus_tasks.*task_id/i)
-  assert.match(prompt, /nexus_decide.*nexus_deliver/)
+  assert.match(prompt, /nexus_card ask.*nexus_card deliver/)
   assert.match(prompt, /end your turn.*completion notices.*do not poll/i)
-  assert(assembled.contexts.some(c => c.name === 'nexus:reply-template' && c.text.includes('nexus_deliver')))
+  assert(assembled.contexts.some(c => c.name === 'nexus:catalog' && c.text.includes('nexus_card')))
   const notices = await settlements(agent.session)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].source.senderSessionId, child.id)
@@ -362,7 +362,7 @@ async function verify(ctx, agent, adapter) {
       const ptcInfo = await ptcEnd.promise
       assert.equal(ptcInfo.stopReason, 'completed')
       await ptcSession.agent.whenIdle()
-      assert.match(ptcRunOutput, /write:true;edit:true;nexus_tasks:true;ask_user_question:false;nexus_decide:false;subagent:false/)
+      assert.match(ptcRunOutput, /write:true;edit:true;nexus_tasks:true;ask_user_question:false;nexus_card:true;subagent:false/)
       ptcStore.dispose()
     } finally {
       await ptcSession.dispose()

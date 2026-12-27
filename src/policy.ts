@@ -1,7 +1,7 @@
 // The coordinator handles scheduling and user-facing decisions and deliveries.
 export const coreCoordinatorTools = [
   'subagent', 'send_message', 'interrupt_agent', 'list_agents',
-  'nexus_tasks', 'nexus_decide', 'nexus_deliver',
+  'nexus_tasks', 'nexus_card',
 ] as const
 
 export const modelDiscoveryTool = 'list_subagent_models'
@@ -12,7 +12,7 @@ export const coordinatorTools: readonly string[] = [...coreCoordinatorTools, mod
 // Workers coordinate through guarded peer messages and return results through DSH notices.
 // Direct Session delivery would bypass both routes and can wake unrelated workspaces.
 export const coordinatorOnlyTools: readonly string[] = [
-  'ask_user_question', 'present', 'nexus_decide', 'nexus_deliver', 'subagent', 'subagent_fork',
+  'ask_user_question', 'present', 'subagent', 'subagent_fork',
   'session_send_message',
 ]
 

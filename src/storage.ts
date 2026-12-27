@@ -2,11 +2,13 @@ import { z } from 'zod'
 import { isActivity } from './activity.ts'
 import type { Activity } from './activity.ts'
 import type { Host } from './host.ts'
-import { board, dispatchValue, effort, id, route, routes, setting, storedSettings, templateBindings } from './profiles.ts'
+import { board, dispatchValue, effort, id, route, routes, setting, storedSettings } from './profiles.ts'
 import { primitives } from './reply.ts'
 import type { CardNode, Section, Template } from './reply.ts'
 import { taskBookSchema } from './task-tool.ts'
-import { builtins, isTemplate, record, supportsMoment } from './templates.ts'
+import { builtins, isTemplate, record } from './templates.ts'
+import { isPublishedCards } from './card-data.ts'
+import type { PublishedCard } from './dashboard.ts'
 
 export const maxResultLength = 8192
 const workerStatus = z.enum(['running', 'completed', 'aborted', 'error', 'max-tokens', 'refusal'])
@@ -25,10 +27,7 @@ const workerRecord = z.strictObject({
 })
 export const choice = z.strictObject({
   profileId: id.optional(),
-  templateId: id.optional(),
-  templateBindings: templateBindings.optional(),
   board: board.optional(),
-  templateOverride: id.optional(),
   dispatchLimit: dispatchValue.optional(),
   dispatchCount: dispatchValue.optional(),
   preset: id,
@@ -45,10 +44,11 @@ const settings = z.string().refine(raw => {
   try { return storedSettings.safeParse(JSON.parse(raw)).success } catch { return false }
 }, 'Invalid Nexus settings')
 const spec = {
-  name: 'dsh_nexus', version: 2, global: { schema: settings, initial: '' },
+  name: 'dsh_nexus', version: 3, global: { schema: settings, initial: '' },
   tables: {
     sessions: { valueSchema: choice }, boards: { valueSchema: taskBookSchema },
     activities: { valueSchema: z.custom<Activity>(isActivity) }, decisions: { valueSchema: z.string() },
+    cards: { valueSchema: z.custom<PublishedCard[]>(isPublishedCards) },
   },
 }
 type Storage = Host['storageDomain']
@@ -78,19 +78,18 @@ function reserve(used: Set<string>, candidate: (n: number) => string) {
   return value
 }
 
-// V1 had only delivery templates. Only the non-delivery built-ins can legitimately collide.
-function resolveConflicts(templates: Template[], renamed: Map<string, string>) {
+// Existing section-only cards can share IDs with newer built-in views.
+function resolveConflicts(templates: Template[]) {
   const ids = new Set(templates.map(t => t.id))
   const names = new Set(templates.map(t => t.name.toLowerCase()))
   if (ids.size !== templates.length || names.size !== templates.length) throw new Error('Duplicate Nexus templates')
   for (const t of builtins) { ids.add(t.id); names.add(t.name.toLowerCase()) }
-  const added = builtins.filter(t => !supportsMoment(t, 'final'))
+  const added = builtins.filter(t => !t.sections.length)
   for (const t of templates) {
-    if (!supportsMoment(t, 'final')) continue
+    if (!t.sections.length) continue
     const { id, name } = t
     if (added.some(item => item.id === id)) {
       t.id = reserve(ids, n => 'custom-' + id + (n === 1 ? '' : '-' + n))
-      renamed.set(id, t.id)
     }
     if (added.some(item => item.name.toLowerCase() === name.toLowerCase())) {
       t.name = reserve(names, n => name + (n === 1 ? '（自定义）' : `（自定义 ${n}）`))
@@ -98,56 +97,79 @@ function resolveConflicts(templates: Template[], renamed: Map<string, string>) {
   }
 }
 
-function rebind(row: unknown, renamed: ReadonlyMap<string, string>) {
-  if (!renamed.size || !record(row)) return row
-  const replacement = (value: unknown) => typeof value === 'string' ? renamed.get(value) : undefined
-  const templateId = replacement(row.templateId), templateOverride = replacement(row.templateOverride)
-  const next = { ...row }
-  if (templateId) next.templateId = templateId
-  if (templateOverride) next.templateOverride = templateOverride
-  // A progress/decision binding can refer to the new built-in with exactly the same ID.
-  if (record(row.templateBindings)) {
-    const final = row.templateBindings.final === undefined ? templateId : replacement(row.templateBindings.final)
-    if (final) next.templateBindings = { ...row.templateBindings, final }
+// Remove retired settings before strict validation. No bindings or matching rules are copied into descriptions.
+function clearSettings(value: unknown) {
+  if (!record(value)) return value
+  const { templateBindings, templateId, templateOverride, ...row } = value
+  if (record(row.board) && Array.isArray(row.board.phases)) {
+    row.board = { ...row.board, phases: row.board.phases.map(p => record(p)
+      ? { name: p.name, description: p.description ?? p.name } : p) }
   }
-  return next
+  return row
 }
 
-function convertSettings(raw: string, renamed: Map<string, string>) {
+function convertSettings(raw: string) {
   if (!raw.startsWith('{')) return settings.parse(raw)
-  const value: unknown = JSON.parse(raw)
+  const value = clearSettings(JSON.parse(raw))
+  if (record(value) && Array.isArray(value.profiles)) value.profiles = value.profiles.map(clearSettings)
   if (record(value) && Array.isArray(value.templates)) {
     const template = z.strictObject({ id, name: id, sections: z.array(z.strictObject({
       id, title: id, kind: z.enum(primitives), required: z.boolean(), limit: z.int(), highlight: z.boolean().optional(),
     })).min(1).max(12) })
     const templates = value.templates.map((item: unknown): Template => {
-      if (isTemplate(item)) return item
+      const described = record(item) && item.description === undefined ? { ...item, description: item.name } : item
+      if (isTemplate(described)) return described
       const row = template.parse(item)
-      return { ...row, mode: 'display', ui: row.sections.map(sectionNode) }
+      return { ...row, description: row.name, mode: 'display', ui: row.sections.map(sectionNode) }
     })
-    resolveConflicts(templates, renamed)
+    resolveConflicts(templates)
     value.templates = templates
-    if (Array.isArray(value.profiles)) value.profiles = value.profiles.map(row => rebind(row, renamed))
   }
   storedSettings.parse(value)
   return JSON.stringify(value)
 }
 
-async function convertV1(storage: Storage) {
-  // Project both levels onto the current fields before the host validates each stored row.
-  const valueSchema = z.object({ ...choice.shape, workers: z.array(z.object(workerRecord.shape)).optional() })
-  const source = await storage.open({ ...spec, version: 1, global: { schema: z.string(), initial: '' },
-    tables: { ...spec.tables, sessions: { valueSchema } } })
+function clearReportedState(value: unknown) {
+  if (!record(value) || !Array.isArray(value.tasks) || !Array.isArray(value.history)) return value
+  const strip = (task: unknown) => {
+    if (!record(task)) return task
+    const { phase, ...node } = task
+    return node
+  }
+  return { ...value, tasks: value.tasks.map(strip), history: value.history.map(row => record(row) && Array.isArray(row.changes)
+    ? { ...row, changes: row.changes.map(strip) } : row) }
+}
+
+function clearInferredActivity(value: unknown) {
+  if (!record(value) || !Array.isArray(value.events)) return value
+  const { phaseNames, phaseColors, ...rest } = value
+  // A wildcard could previously capture task calls. They were never explicit phase reports.
+  const events = value.events.filter(event => !record(event) || event.tool !== 'nexus_tasks').map(event => {
+    if (!record(event)) return event
+    const { phase, ...observed } = event
+    return observed
+  })
+  return { ...rest, events, counts: {}, durations: {} }
+}
+
+async function cleanStorage(storage: Storage) {
+  const sessions = z.preprocess(clearSettings, z.object({ ...choice.shape, workers: z.array(z.object(workerRecord.shape)).optional() }))
+  const source = await storage.open({ ...spec, version: 2, compatibleVersions: [1], global: { schema: z.string(), initial: '' },
+    tables: { ...spec.tables, sessions: { valueSchema: sessions },
+      boards: { valueSchema: z.preprocess(clearReportedState, taskBookSchema) },
+      activities: { valueSchema: z.preprocess(clearInferredActivity, spec.tables.activities.valueSchema) } } })
   try {
     const raw = source.global.get() ?? ''
-    const renamed = new Map<string, string>()
-    const converted = convertSettings(raw, renamed)
-    const rows = source.table('sessions')
-    if (!rows.entries) throw new Error('Cannot enumerate stored Nexus sessions')
-    // Parsing changes only the in-memory view. Persist every projected row while still stamped v1;
-    // an interrupted write can then be retried without ever opening a mixed v2 snapshot.
-    // Publish the library last so retries always derive the same IDs until every reference is updated.
-    for (const [key, row] of rows.entries()) await rows.put(key, choice.parse(rebind(row, renamed)))
+    const converted = convertSettings(raw)
+    // Validate everything first and keep the source stamp until all obsolete fields are gone.
+    async function rewrite<K extends 'sessions' | 'boards' | 'activities'>(name: K) {
+      const table = source.table(name)
+      if (!table.entries) throw new Error('Cannot enumerate stored Nexus data')
+      for (const [key, row] of table.entries()) await table.put(key, row)
+    }
+    await rewrite('sessions')
+    await rewrite('boards')
+    await rewrite('activities')
     if (converted !== raw) await source.global.set(converted)
     return converted
   } finally { await source.close() }
@@ -157,9 +179,9 @@ export async function openStorage(storage: Storage) {
   try { return await storage.open(spec) } catch (error) {
     if (!record(error) || error.code !== 'version-mismatch') throw error
   }
-  const converted = await convertV1(storage)
+  const converted = await cleanStorage(storage)
   // Reopen with strict schemas, then publish the new version in a single host write.
-  const upgrade = { ...spec, compatibleVersions: [1] }
+  const upgrade = { ...spec, compatibleVersions: [2, 1] }
   const data = await storage.open(upgrade)
   try {
     if ((data.global.get() ?? '') !== converted) throw new Error('Nexus settings changed during conversion')

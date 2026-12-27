@@ -8,7 +8,7 @@ import { effortOptions, modelGroups, modelSummary, targetFor } from '../src/clie
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { initialChoice, maxScenarioLength, parseGlobalDefaults, settingFor } from '../src/shared.ts'
-import { templateFor } from '../src/templates.ts'
+import { getTemplate } from '../src/templates.ts'
 
 const a = { provider: 'one', model: 'shared' }
 const b = { provider: 'two', model: 'shared' }
@@ -251,55 +251,26 @@ async function applyOk(store, change) {
   return data
 }
 
-test('设置接口将看板与卡片绑定写入同一预设，会话覆盖不改变默认项', async t => {
+test('设置接口独立保存看板与卡片，目录即时生效且不预选交付卡片', async t => {
   const host = await setup()
   const page = settingsFor(host, ''), session = settingsFor(host)
   t.after(() => { page.dispose(); session.dispose() })
   await applyOk(page)
-  const template = { ...templateFor('final'), id: 'review-result', name: '检查结果' }
+  const template = { ...getTemplate('development'), id: 'review-result', name: '检查结果' }
   await applyOk(page, { saveTemplate: template })
   const board = { ...defaultBoard, repeatLimit: 7, repeatEnabled: false }
-  const templateBindings = { decision: 'decision', final: template.id, alert: 'round' }
-  const configured = await applyOk(page, { board, templateBindings })
-  assert.equal(configured.templateId, template.id)
+  const configured = await applyOk(page, { board })
+  assert.deepEqual(configured.library.templates, [template])
   assert.equal(host.rows.size, 0)
   const inherited = await applyOk(session)
   assert.deepEqual(inherited.board, board)
-  assert.deepEqual(inherited.templateBindings, templateBindings)
-  assert.equal(host.api.template('s').id, template.id)
-  await applyOk(session, { templateOverride: 'brief' })
-  assert.equal(host.api.template('s').id, 'brief')
-  assert.equal((await applyOk(page)).templateId, template.id)
-  await page.load({ deleteTemplate: template.id })
-  assert.equal(page.snapshot().error, 'in-use')
-  const reset = await applyOk(session, { templateBindings: {} })
-  assert.equal(reset.templateId, undefined)
-  assert.equal(reset.templateOverride, 'brief')
-  assert.deepEqual(reset.board, board)
-  await applyOk(page)
+  assert.deepEqual(inherited.library.templates, [template])
+  assert.match(host.api.catalog('s'), /review-result/)
+  assert.doesNotMatch(host.api.catalog('s'), /blocks.summary|sections/)
   const removed = await applyOk(page, { deleteTemplate: template.id })
   assert.deepEqual(removed.library.templates, [])
-})
-
-test('跨会话模板引用阻止插件页删除及切换卡片类型，解除覆盖后可删除', async t => {
-  const host = await setup()
-  const page = settingsFor(host, ''), session = settingsFor(host)
-  t.after(() => { page.dispose(); session.dispose() })
-  await applyOk(page)
-  const identity = { id: 'private-report', name: '会话报告' }
-  const template = { ...templateFor('final'), ...identity }
-  const before = await applyOk(page, { saveTemplate: template })
-  await applyOk(session)
-  await applyOk(session, { templateOverride: template.id })
-  for (const change of [{ deleteTemplate: template.id }, { saveTemplate: { ...templateFor('decision'), ...identity } }]) {
-    await page.load(change)
-    assert.equal(page.snapshot().error, 'in-use')
-    assert.deepEqual(page.snapshot().data.library, before.library)
-    assert.equal(host.api.template('s').id, template.id)
-  }
-  await applyOk(session, { templateOverride: null })
-  const removed = await applyOk(page, { deleteTemplate: template.id })
-  assert.deepEqual(removed.library.templates, [])
+  assert.doesNotMatch(host.api.catalog('s'), /review-result/)
+  assert.deepEqual((await applyOk(session)).board, board)
 })
 
 test('派发上限按成功新建计数，失败释放，并行请求不能重复使用最后一个名额', async () => {

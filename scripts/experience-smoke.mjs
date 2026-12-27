@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { SessionSettings } from '../src/client/store.ts'
 import { createLiveStore } from '../src/client/live-store.ts'
 import { cardDefinition } from '../src/client/surfaces.ts'
-import { cardMoments, getTemplate } from '../src/templates.ts'
+import { getTemplate } from '../src/templates.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { isTaskBook, taskSnapshot } from '../src/tasks.ts'
 
@@ -15,8 +15,8 @@ const call = (name, args) => ({ type: 'tool-call', id: `exp-${++next}`, name, ar
 const tasks = args => call('nexus_tasks', args)
 const stop = () => ({ type: 'finish', reason: { kind: 'stop' } })
 const status = session => session.readEvents?.() ?? session.snapshotEvents()
-const templatePrompt = req => req.messages.filter(m => m.source?.kind === 'runtime-context').at(-1)?.source.sections
-  .find(s => s.name === 'nexus:reply-template')?.text
+const catalogPrompt = req => req.messages.filter(m => m.source?.kind === 'runtime-context').at(-1)?.source.sections
+  .find(s => s.name === 'nexus:catalog')?.text
 
 function decision(taskId) {
   return {
@@ -33,7 +33,7 @@ function decision(taskId) {
 }
 
 function delivery(file) {
-  return call('nexus_deliver', { sections: [
+  return call('nexus_card', { action: 'deliver', cardId: 'case-one', sections: [
     { id: 'summary', text: 'Reviewed.' },
     { id: 'changes', items: [{ title: 'Scope', text: 'Checked the value', file, line: 1 }] },
     { id: 'files', files: [{ path: file }] },
@@ -65,7 +65,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
   ctx.on('tools/result', (run, result) => {
     if (result.isError) failed.reject(new Error(`${run.name}: ${result.error.message}`))
     outcomes.push({ name: run.name, agentId: run.agent?.id, value: result.value })
-    if (run.name === 'nexus_deliver') delivered.resolve()
+    if (run.name === 'nexus_card' && !result.isError && JSON.parse(result.value).terminal) delivered.resolve()
   })
   const latest = (id, name = 'nexus_tasks') => JSON.parse(outcomes.findLast(row => row.agentId === id && row.name === name).value)
   ctx.on('subagent/end', event => { if (event.parentSessionId === agent.id) workerDone.resolve(event) })
@@ -83,28 +83,27 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
   try {
     await changes()
     await changes({ models: [route] })
-    const custom = { ...getTemplate(), id: 'case-one', name: '验收模板' }
+    const custom = { ...getTemplate('development'), id: 'case-one', name: '验收卡片', description: '任务验收后说明工作结果' }
     const form = { ...getTemplate('decision'), id: 'case-form', name: '验收选项' }
     form.ui = form.ui.map(node => node.bind === 'note' ? { ...node, required: true } : node)
-    const extra = { id: 'audit', name: '核查', color: '#3864AA', tools: [], commands: [], paths: ['*/scope.ts'] }
-    const board = { ...defaultBoard, phases: [extra, ...defaultBoard.phases] }
+    const review = { name: '核查范围', description: '核对当前设置和改动' }
+    const check = { name: '验证改动', description: '运行必要的检查' }
+    const board = { ...defaultBoard, phases: [review, check] }
     await changes({ saveTemplate: custom })
     await changes({ saveTemplate: form })
-    const bindings = { final: custom.id, decision: form.id, progress: 'progress', round: 'round', change: 'change', alert: 'alert' }
-    await changes({ templateBindings: bindings, board })
-    const first = await changes({ templateOverride: 'brief' })
-    assert.deepEqual(first.library.profiles[0].templateBindings, bindings)
-    assert.equal(ctx.nexusDispatch.template(agent.id).id, 'brief')
-    adapter.respond = async req => { requests.push(req); return text('OK') }
+    await changes({ board })
+    adapter.respond = async req => { requests.push(req); return text('First observation. Second observation.') }
     follow('One short answer')
     await wait(agent.whenIdle())
     assert.equal(requests.length, 1)
-    assert.match(templatePrompt(requests[0]), /关键前提/)
+    assert.match(catalogPrompt(requests[0]), /任务验收后说明工作结果/)
+    assert.deepEqual(JSON.parse(catalogPrompt(requests[0]).split('\n').at(-1)).phases, board.phases)
+    assert.doesNotMatch(catalogPrompt(requests[0]), /blocks.summary|边界设计与自主判断/)
+    assert(requests[0].tools.some(t => t.name === 'nexus_card'))
     assert(requests[0].tools.some(t => t.name === 'nexus_tasks'))
     assert(!requests[0].tools.some(t => ['wait_agent', 'get_subagent_result', 'read', 'write'].includes(t.name)))
     const assignment = requests[0].tools.find(t => t.name === 'subagent').parameters.properties
     assert(assignment.task_id && !assignment.mode && !assignment.isolation)
-    await changes({ templateOverride: null })
     const input = join(cwd, 'scope.ts'), file = join(cwd, 'review.cjs')
     await writeFile(input, 'export const scope = 1')
     let rootStep = 0, workerStep = 0, workerRequest, taskId, goalId, beforeReopen
@@ -119,9 +118,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
         }
         case 4:
           taskId = latest(agent.id).changes.find(t => t.parentId === goalId).id
-          return call('nexus_decide', decision(taskId))
+          return call('nexus_card', { action: 'ask', cardId: form.id, decision: decision(taskId) })
         case 5: {
-          const choice = latest(agent.id, 'nexus_decide')
+          const choice = latest(agent.id, 'nexus_card')
           assert.equal(choice.label, 'A')
           assert.equal(choice.related[0].label, 'Detailed')
           return call('subagent', { name: 'writer', task_id: taskId, description: 'Scoped review', prompt: 'Inspect the current setting.',
@@ -135,17 +134,17 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert(notices[0].content.some(b => b.text === 'Checked'))
           const again = decision(taskId)
           again.options.reverse()
-          return call('nexus_decide', again)
+          return call('nexus_card', { action: 'ask', cardId: form.id, decision: again })
         }
         case 8: {
-          const reused = latest(agent.id, 'nexus_decide')
+          const reused = latest(agent.id, 'nexus_card')
           assert.equal(reused.index, 2)
           assert.equal(reused.note, 'Keep it')
           assert.equal(reused.related[0].label, 'Detailed')
-          return text('Sorry, this is an unstructured answer.')
+          return call('nexus_card', { action: 'read', cardId: custom.id })
         }
         case 9:
-          assert(req.messages.some(m => m.source?.kind === 'nexus-format'))
+          assert.deepEqual(latest(agent.id, 'nexus_card').sections.map(s => s.id), ['summary', 'changes', 'files', 'boundary'])
           return delivery(file)
         case 10: return tasks({ action: 'list', id: taskId })
         case 11: {
@@ -169,26 +168,41 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert.equal(policy.mode, 'workspace-write')
           assert.equal(policy.workspaceRoot, ctx.sandboxPolicy.resolve({ session: agent.session }).workspaceRoot)
           assert.equal(ctx.workingDirectory.get(child.session), ctx.workingDirectory.get(agent.session))
-          for (const name of ['nexus_tasks', 'read', 'write', shell]) assert(req.tools.some(t => t.name === name), name)
-          assert(!req.tools.some(t => ['nexus_decide', 'nexus_deliver', 'ask_user_question', 'subagent'].includes(t.name)))
-          return tasks({ action: 'list', id: taskId })
+          for (const name of ['nexus_tasks', 'nexus_card', 'read', 'write', shell]) assert(req.tools.some(t => t.name === name), name)
+          assert(!req.tools.some(t => ['ask_user_question', 'subagent'].includes(t.name)))
+          assert.deepEqual(req.tools.find(t => t.name === 'nexus_card').parameters.properties.action.enum, ['list', 'read', 'publish', 'update'])
+          assert.match(JSON.stringify(req.messages), /核对当前设置和改动/)
+          assert(!JSON.stringify(req.messages).includes(form.id))
+          assert.equal(req.tools.find(t => t.name === 'nexus_tasks').parameters.properties.phase.type, 'string')
+          return tasks({ action: 'update', phase: review.name })
         }
         case 2: {
-          const [task] = latest(req.sessionId).tasks
+          const [task] = latest(req.sessionId).changes
           assert.equal(task.status, 'running')
+          assert.equal(task.id, taskId)
+          assert.equal(task.phase, review.name)
           assert.equal(task.parentId, goalId)
           assert.deepEqual(task.owners, [req.sessionId])
-          return tasks({ action: 'update', id: task.id, version: task.version, phase: 'audit', progress: 40 })
+          return tasks({ action: 'update', id: task.id, version: task.version, progress: 40 })
         }
         case 3: return call('read', { file_path: input })
         case 4: return call('write', { file_path: file, content: 'module.exports = 1' })
         case 5: return call('read', { file_path: file })
-        case 6: return call(shell, { description: 'Check the generated review file', command: 'node --check review.cjs' })
-        case 7: {
+        case 6: return tasks({ action: 'update', phase: check.name })
+        case 7: return call(shell, { description: 'Check the generated review file', command: 'node --check review.cjs' })
+        case 8: {
           const check = outcomes.findLast(result => result.name === shell).value
           assert.equal(check.kind, 'foreground')
           assert.equal(check.exitCode, 0, JSON.stringify(check))
           assert.equal(check.sandbox?.mode, 'workspace-write')
+          return call('nexus_card', { action: 'publish', taskId, cardId: 'progress', summary: 'Working' })
+        }
+        case 9: {
+          const { publicationId } = latest(req.sessionId, 'nexus_card')
+          assert(publicationId)
+          return call('nexus_card', { action: 'update', publicationId, summary: 'Checked scope' })
+        }
+        case 10: {
           return text('Checked')
         }
         default: throw new Error('Unexpected worker continuation')
@@ -204,7 +218,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert.equal(pending.question, 'Scope?')
     assert.equal(pending.related[0].question, 'Output?')
     assert.deepEqual(pending.template, form)
-    assert.match(templatePrompt(requests.at(-1)), /边界设计与自主判断/)
+    assert.match(catalogPrompt(requests.at(-1)), /验收卡片/)
     const answer = { id: pending.id, index: 0, note: 'Keep it', related: [{ index: 1, note: 'Include evidence' }] }
     await assert.rejects(feed.answer(agent.id, { ...answer, index: 1 }), /stale/)
     await assert.rejects(feed.answer(agent.id, { ...answer, related: [] }), /stale/)
@@ -221,9 +235,8 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert.equal(log.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
     assert.match(JSON.stringify(workerRequest.messages), /Only check review.cjs/)
     assert.match(JSON.stringify(workerRequest.messages), /Do not create persistent test files/)
-    for (const kind of ['subagent-settled', 'nexus-format']) {
-      assert.equal(log.filter(e => e.type === 'user/message' && e.data.source?.kind === kind).length, 1, kind)
-    }
+    assert.equal(log.filter(e => e.type === 'user/message' && e.data.source?.kind === 'subagent-settled').length, 1)
+    assert(!log.some(e => e.data.source?.kind === 'nexus-format'))
     const results = log.filter(e => e.type === 'tool/result' && e.data.meta?.nexusDelivery === 1)
     assert.equal(results.length, 1)
     const [result] = results
@@ -232,9 +245,13 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     const card = cardDefinition.buildLocationData({ state }, 'turn').value
     assert.deepEqual(card.template, custom)
     assert.equal(card.blocks.files.files[0].kind, 'source')
-    const { activity, tasks: book, config, templates, sessions } = await live(true)
+    const { activity, tasks: book, config, cards, sessions } = await live(true)
     assert.deepEqual(config, board)
-    assert.deepEqual(cardMoments.map(moment => templates[moment].id), cardMoments.map(moment => bindings[moment]))
+    assert.equal(cards.length, 1)
+    assert.equal(cards[0].taskId, taskId)
+    assert.equal(cards[0].authorId, child.id)
+    assert.equal(cards[0].card.work.summary, 'Checked scope')
+    assert.equal(cards[0].card.work.progress, 40)
     assert.deepEqual(sessions, []) // The isolated host has no workspace registry.
     assert(isTaskBook(book))
     assert.equal(book.tasks.length, 2)
@@ -242,16 +259,22 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(book.history.some(row => row.actorId === child.id && row.changes.some(t => t.id === taskId && t.progress === 40)))
     assert.equal(activity.workers[0].id, child.id)
     assert.equal(activity.workers[0].status, 'completed')
-    assert.deepEqual(activity.events.map(event => event.tool), ['read', 'write', 'read', shell])
-    assert.deepEqual(activity.events.map(event => event.phase), ['audit', 'execute', 'research', 'test'])
+    assert.deepEqual(activity.events.map(event => event.tool), ['nexus_tasks', 'read', 'write', 'read', 'nexus_tasks', shell])
+    const reports = activity.events.filter(event => event.phase)
+    assert.deepEqual(reports.map(e => e.phase), [review.name, check.name])
+    assert.equal(reports[0].end, reports[1].start)
+    // DSH can dispose the worker before sending its settlement notice.
+    const settledAt = book.history.find(e => e.action === 'settle').at
+    assert(activity.events.at(-1).end <= reports[1].end && reports[1].end <= settledAt)
+    for (const event of reports) assert.equal(activity.durations[event.phase], event.end - event.start)
     assert(activity.events.every(event => event.agentId === child.id && event.taskId === taskId && event.end >= event.start))
     assert(activity.files.some(item => item.path.endsWith('review.cjs') && item.created && item.kind === 'source'))
     assert.equal(activity.events.at(-1).outcome, 'passed')
     const metrics = card.blocks.telemetry.data
     assert.deepEqual(metrics.counts, activity.counts)
     assert.deepEqual(metrics.durations, activity.durations)
-    assert.equal(metrics.phaseNames.audit, extra.name)
-    assert.equal(metrics.counts.research, 1)
+    assert(!('phaseNames' in metrics || 'phaseColors' in metrics))
+    assert.deepEqual(metrics.counts, { 核查范围: 1, 验证改动: 1 })
     assert.equal(metrics.passed, 1)
     assert.equal(metrics.failed + metrics.pending, 0)
     assert(card.work.agents.some(row => row.id === child.id && row.status === 'completed'))
@@ -269,9 +292,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(!('sessions' in current))
     assert.deepEqual(taskSnapshot(current.tasks, beforeReopen), book.tasks)
     await changes({ saveTemplate: { ...custom, name: '新名字' } })
-    assert.equal(card.template.name, '验收模板')
-    assert.equal(ctx.nexusDispatch.template(agent.id).name, '新名字')
-    console.log(`DSH ${version}: real task handoff/reopen, grouped decision replay, native sandbox and wake, measured ${shell} check and durable card OK`)
+    assert.equal(card.template.name, '验收卡片')
+    assert.match(ctx.nexusDispatch.catalog(agent.id), /新名字/)
+    console.log(`DSH ${version}: real two-field Chinese phase reports, switch, automatic stop, task handoff/reopen, measured ${shell} check and durable card OK`)
   } finally {
     release.resolve()
     off(); feed.dispose(); store.dispose()

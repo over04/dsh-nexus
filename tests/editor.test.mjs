@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cardTypes } from '../src/reply.ts'
-import { configOf } from '../src/shared.ts'
-import { bindingsFor, builtins, cardMoments, isTemplate, maxDepth, maxNodes, supportsMoment, templateFor, validateFields } from '../src/templates.ts'
-import { en as cardEn, zh as cardZh } from '../src/client/cards.ts'
+import { bindingsFor, builtins, getTemplate, isTemplate, maxDepth, maxNodes, validateFields } from '../src/templates.ts'
+import { displayTemplate, en as cardEn, zh as cardZh } from '../src/client/cards.ts'
 import { en, zh } from '../src/client/editor.ts'
-import { assignment, bindingName, bindingsOf, canInsert, components, duplicateNode, editBindings, newNode, newSection,
-  newTemplate, previewCard, setRole, templateIssue } from '../src/client/editor-data.ts'
+import { bindingName, canInsert, components, duplicateNode, newNode, newSection,
+  newTemplate, previewCard, previewData, setRole, templateIssue } from '../src/client/editor-data.ts'
 import { dropSlot, insertSlot, outline, parents, parseSource, placeNode, recordEdit, replaceNode, startHistory, stepHistory } from '../src/client/studio-model.ts'
 
 const t = key => zh[key] ?? cardZh[key] ?? key
@@ -14,75 +13,54 @@ const text = id => ({ id, type: 'text', text: id })
 const stack = (id, ...children) => ({ id, type: 'stack', children })
 const ids = nodes => nodes.map(n => n.id)
 
-test('六个时机可独立指定、切换和恢复默认，顶栏只接收最终回复', () => {
-  let bindings = editBindings({ templateId: 'brief' }, 'round', 'alert')
-  assert.deepEqual(bindings, { final: 'brief', round: 'alert' })
-  const custom = cardMoments.map(moment => newTemplate(t, undefined, moment))
-  for (const [index, moment] of cardMoments.entries()) {
-    const template = custom[index]
-    assert(isTemplate(template), moment)
-    assert(supportsMoment(template, moment))
-    assert.equal(supportsMoment(template, 'final'), moment === 'final')
-    bindings = editBindings({ templateBindings: bindings }, moment, template.id)
-  }
-  const removed = editBindings({ templateBindings: bindings }, 'change')
-  for (const [index, moment] of cardMoments.entries()) {
-    assert.equal(templateFor(moment, bindings, custom), custom[index])
-    assert.equal(templateFor(moment, removed, custom), moment === 'change' ? templateFor(moment) : custom[index])
+const draft = (mode = 'display') => ({ ...newTemplate(t, undefined, mode), description: '工作内容及适用场景' })
+
+test('新建卡片只选展示或交互，名称和介绍为必填字段，介绍支持多行', () => {
+  assert.equal(zh.tplNew, '新建卡片')
+  assert.equal(zh.tplCopy, '复制卡片')
+  assert.equal(zh.tplEdit, '编辑卡片')
+  assert.equal(zh.tplDescription, '介绍')
+  assert(!Object.values(zh).some(label => /模板|时机/.test(label)))
+  for (const mode of ['display', 'interactive']) {
+    const card = newTemplate(t, undefined, mode)
+    assert.equal(card.mode, mode)
+    assert.equal(card.description, '')
+    assert.equal(templateIssue(card), 'tplMissingDescription')
+    assert.equal(templateIssue({ ...card, name: '  ' }), 'tplMissingName')
+    assert.equal(templateIssue({ ...card, description: '  \n' }), 'tplMissingDescription')
+    assert.equal(parseSource(JSON.stringify(card), card.id), 'tplInvalid')
+    card.description = '进展汇报。\n用于交代当前成果。'
+    assert.equal(templateIssue(card), undefined)
+    assert.deepEqual(parseSource(JSON.stringify(card), card.id), card)
+    assert(isTemplate({ ...card, description: '文'.repeat(1000) }))
+    assert(!isTemplate({ ...card, description: '文'.repeat(1001) }))
   }
 })
 
-test('恢复内置模板清除当前绑定并回读默认选项，最终回复同步清除顶栏默认值', () => {
-  assert.equal(zh.tplRestoreBuiltin, '恢复内置模板')
-  assert.equal(en.tplRestoreBuiltin, 'Restore built-in template')
-  const custom = cardMoments.map(moment => newTemplate(t, undefined, moment))
-  const original = Object.fromEntries(cardMoments.map((id, i) => [id, custom[i].id]))
-  const profile = configOf({ preset: 'standard', models: [] }, { templateBindings: original })
-  for (const moment of cardMoments) {
-    const restored = configOf(profile, { templateBindings: editBindings(profile, moment) })
-    const bindings = bindingsOf(restored)
-    assert.equal(bindings[moment], undefined)
-    assert.equal(templateFor(moment, bindings, custom).id, moment === 'final' ? 'development' : moment)
-    assert.equal(restored.templateId, moment === 'final' ? undefined : original.final)
-    for (const other of cardMoments.filter(key => key !== moment)) assert.equal(bindings[other], original[other])
+test('内置卡片名称与介绍本地化，副本保持用户填写的介绍', () => {
+  const english = key => en[key] ?? cardEn[key] ?? key
+  for (const card of builtins) {
+    const localized = displayTemplate(card, english)
+    assert.equal(displayTemplate(card, t).description, card.description)
+    assert(localized.description && localized.description !== card.description)
+    const copy = newTemplate(english, localized)
+    assert.equal(copy.description, localized.description)
+    copy.description = card.description
+    assert.equal(displayTemplate(copy, english).description, card.description)
   }
-  assert.deepEqual(profile.templateBindings, original)
 })
 
-test('编辑内置副本仅预览指定时机，保存到模板库后须显式应用才会替换当前选择', () => {
-  assert.equal(zh.tplUnused, '尚未使用')
-  const current = { final: 'brief', round: 'progress' }
-  for (const moment of cardMoments) {
-    const copy = newTemplate(t, templateFor(moment, current))
-    const draft = assignment(copy, current, moment)
-    assert.equal(draft.preview, moment)
-    assert.deepEqual(draft.usage, [])
-    assert(draft.targets.includes(moment))
-    assert.notEqual(templateFor(moment, current, [copy]).id, copy.id)
-    const applied = editBindings({ templateBindings: current }, moment, copy.id)
-    assert.equal(templateFor(moment, applied, [copy]), copy)
-    const active = assignment(copy, applied, moment)
-    assert.deepEqual(active.usage, [moment])
-    assert(!active.targets.includes(moment))
-  }
-  assert.deepEqual(current, { final: 'brief', round: 'progress' })
+test('阶段预览使用用户配置的名称，不预置隐藏阶段或改写卡片', () => {
+  const card = getTemplate('development')
+  assert.deepEqual(previewData(t, card).phases.counts, {})
+  const phases = [{ name: '撰写初稿', description: '完成初稿' }, { name: '校对·终稿', description: '核对最终内容' }]
+  const data = previewData(t, card, phases)
+  assert.deepEqual(data.phases.counts, { 撰写初稿: 1, '校对·终稿': 1 })
+  assert.deepEqual(data.blocks.telemetry.data, data.phases)
+  assert(!JSON.stringify(card).includes('撰写初稿'))
 })
 
-test('未绑定工作模板只提供兼容时机，多个实际绑定与预览时机独立显示', () => {
-  const template = newTemplate(t, undefined, 'alert')
-  const unused = assignment(template, {}, 'decision')
-  assert.equal(unused.preview, undefined)
-  assert.deepEqual(unused.usage, [])
-  assert.deepEqual(unused.targets, ['progress', 'round', 'change', 'alert'])
-  const active = assignment(template, { change: template.id, alert: template.id }, 'progress')
-  assert.equal(active.preview, 'progress')
-  assert.deepEqual(active.usage, ['change', 'alert'])
-  assert.deepEqual(active.targets, ['progress', 'round'])
-  assert.equal(assignment(newTemplate(t), {}, 'alert').preview, 'final')
-  assert.equal(assignment(newTemplate(t, undefined, 'decision'), {}).preview, 'decision')
-})
-
-test('展示及交互模板复制时重建嵌套标识、交付字段和条件绑定，示例数据不随模板保存', () => {
+test('展示及交互卡片复制时重建嵌套标识、内容字段和条件绑定，示例数据不随卡片保存', () => {
   for (const template of builtins) {
     const copy = newTemplate(t, template)
     assert(isTemplate(copy), template.name)
@@ -96,7 +74,7 @@ test('展示及交互模板复制时重建嵌套标识、交付字段和条件�
     assert.deepEqual(Object.keys(blocks), ids(copy.sections))
     assert.deepEqual(copy, before)
   }
-  const original = newTemplate(t)
+  const original = draft()
   original.sections.push(newSection(t, 'telemetry'))
   original.ui[0].when = { bind: 'blocks.' + original.sections[1].id + '.data.passed', op: 'eq', value: 4 }
   const copy = newTemplate(t, original)
@@ -110,19 +88,18 @@ test('组件库遵守绑定来源和交互约束，内置文案不重复覆盖',
   assert.deepEqual(Object.keys(zh).filter(key => key in cardZh), [])
   assert.deepEqual(Object.keys(en).filter(key => key in cardEn), [])
   const covered = new Set()
-  for (const moment of ['decision', 'progress', 'final']) {
-    const template = newTemplate(t, undefined, moment)
+  for (const template of [draft('interactive'), draft(), newTemplate(t, getTemplate('progress'))]) {
     for (const type of cardTypes) {
       assert(zh[components[type]] && en[components[type]])
       if (!canInsert(template, type)) continue
       const item = newNode(t, template, type)
       if (item.bind) assert(bindingsFor(template, type).includes(item.bind), type)
-      assert(isTemplate({ ...template, ui: [...template.ui, item] }), type + '/' + moment)
+      assert(isTemplate({ ...template, ui: [...template.ui, item] }), type + '/' + template.mode)
       covered.add(type)
     }
     for (const path of bindingsFor(template)) assert(bindingName(t, template, path))
   }
-  const interactive = templateFor('decision')
+  const interactive = getTemplate('decision')
   assert(!canInsert(interactive, 'submit'))
   assert(!canInsert(interactive, 'phases'))
   const ui = interactive.ui.filter(n => n.type !== 'submit')
@@ -167,7 +144,7 @@ test('无效目标、循环、超限和原位放置不丢失节点', () => {
 })
 
 test('复制表单组件自动生成独立字段，主问题、固定选项、多选和多行输入按真实契约校验', () => {
-  const template = newTemplate(t, undefined, 'decision')
+  const template = draft('interactive')
   const main = template.ui.find(n => n.type === 'choices')
   const extra = setRole(template, main, true)
   assert.deepEqual(setRole(template, extra, false), main)
@@ -193,14 +170,15 @@ test('复制表单组件自动生成独立字段，主问题、固定选项、�
   assert.equal(templateIssue(template), 'tplBadField')
 })
 
-test('可视化修改、JSON 回写、撤销和重做共享完整模板与选中状态', () => {
-  const initial = newTemplate(t)
+test('可视化修改、JSON 回写、撤销和重做共享完整卡片与选中状态', () => {
+  const initial = draft()
   let history = startHistory(initial)
   const current = { template: { ...initial, name: '修改' }, selected: '' }
   history = recordEdit(history, current, 'name')
   history = recordEdit(history, { ...current, template: { ...initial, name: '修改名称' } }, 'name')
   assert.equal(history.past.length, 1)
   const next = structuredClone(history.current.template)
+  next.description = '更新后的卡片介绍'
   next.ui[0].style = { tone: 'accent', padding: 12 }
   const json = JSON.stringify(next, null, 2)
   assert.deepEqual(parseSource(json, initial.id), next)
@@ -211,6 +189,7 @@ test('可视化修改、JSON 回写、撤销和重做共享完整模板与选中
   const undo = stepHistory(history, false)
   assert.equal(undo.current.selected, '')
   assert.equal(undo.current.template.name, '修改名称')
+  assert.equal(undo.current.template.description, initial.description)
   assert.equal(stepHistory(undo, true).current.template, next)
   assert.equal(recordEdit(undo, current).future.length, 0)
   assert.equal(stepHistory(undo, false).current.template, initial)

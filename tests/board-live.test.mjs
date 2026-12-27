@@ -4,13 +4,12 @@ import { createLiveStore } from '../src/client/live-store.ts'
 import { createLiveFeed } from '../src/live.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { emptyTaskBook } from '../src/tasks.ts'
-import { cardMoments, templateFor } from '../src/templates.ts'
+import { getTemplate } from '../src/templates.ts'
 
 function project({ id }) {
-  const zero = { research: 0, execute: 0, test: 0 }
   return { id, title: `Session ${id}`, tasks: emptyTaskBook(id), config: defaultBoard,
-    templates: Object.fromEntries(cardMoments.map(key => [key, templateFor(key)])),
-    activity: { coordinatorId: id, workers: [], events: [], files: [], counts: zero, durations: zero, passed: 0, failed: 0, pending: 0, warning: false } }
+    cards: [],
+    activity: { coordinatorId: id, workers: [], events: [], files: [], counts: {}, durations: {}, passed: 0, failed: 0, pending: 0, warning: false } }
 }
 
 function subscribe(source) {
@@ -34,8 +33,8 @@ test('one shared live feed upgrades and downgrades comparison mode without leaki
   t.after(() => { store.dispose(); host.dispose() })
   const question = { question: 'Choose', context: 'Scope', options: [
     { label: 'one', description: 'small', impact: ['a'] }, { label: 'two', description: 'large', impact: ['b'] }] }
-  const answer = host.ask(main, question, new AbortController().signal)
-  const peer = host.ask(other, question, new AbortController().signal).catch(error => error.name)
+  const answer = host.ask(main, question, new AbortController().signal, getTemplate('decision'))
+  const peer = host.ask(other, question, new AbortController().signal, getTemplate('decision')).catch(error => error.name)
   const toolbar = store.source('main'), board = store.source('main', true)
   const toolbarSub = subscribe(toolbar)
   const normal = await toolbarSub.first
@@ -49,9 +48,8 @@ test('one shared live feed upgrades and downgrades comparison mode without leaki
   assert.equal(requests[1].params.has('since'), false)
   assert.equal(requests[0].request.signal.aborted, true)
   assert.deepEqual(compared.update.sessions.map(session => session.id), ['other'])
-  assert.equal(compared.update.sessions[0].templates.round.id, 'round')
+  assert.deepEqual(compared.update.sessions[0].cards, [])
   assert.equal(compared.update.sessions[0].pendingDecision, true)
-  assert.equal(compared.update.sessions[0].templates.decision, undefined)
   assert.equal(compared.update.sessions[0].decision, undefined)
   assert.equal(board.decisionTarget('main'), 'main')
   assert.equal(board.decisionTarget('other'), 'other')
@@ -88,16 +86,15 @@ test('one shared live feed upgrades and downgrades comparison mode without leaki
   assert.equal(await peer, 'AbortError')
 })
 
-test('rejects mismatched scopes, decisions on comparison rows and incompatible live templates', { timeout: 2000 }, async () => {
+test('rejects mismatched scopes, decisions on comparison rows and invalid published cards', { timeout: 2000 }, async () => {
   const valid = { ...project({ id: 'main' }), revision: 'r' }
   const foreign = project({ id: 'other' })
-  delete foreign.templates.decision
   for (const changes of [
     { id: 'wrong' }, { tasks: foreign.tasks }, { activity: foreign.activity },
     { pendingDecision: 1 }, { sessions: [{ ...foreign, pendingDecision: 'yes' }] },
-    { sessions: [project({ id: 'other' })] }, { sessions: [{ ...valid, templates: {} }] },
+    { sessions: [{ ...foreign, cards: [{}] }] }, { sessions: [{ ...valid, cards: [] }] },
     { sessions: [{ ...foreign, decision: { id: 'private' } }] }, { sessions: [foreign, foreign] },
-    { templates: { round: templateFor('decision') } }, { config: { ...defaultBoard, phases: [] } },
+    { cards: [{ card: getTemplate('decision') }] }, { config: { ...defaultBoard, phases: [{ id: 'test', name: '无效', description: '测试' }] } },
   ]) {
     const store = createLiveStore(async () => Response.json({ ...valid, ...changes }), () => false)
     const sub = subscribe(store.source('main', true))
