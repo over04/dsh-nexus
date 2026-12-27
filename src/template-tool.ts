@@ -18,7 +18,7 @@ export const templateCommand = cardInput(z.discriminatedUnion('action', [
 
 type Tool = Parameters<PresetContext['tools']['register']>[0]
 
-export function templateTool(execute: NonNullable<Dispatch['template']>): Tool {
+export function templateTool(execute: Dispatch['template']): Tool {
   return {
     name: templateManagementTool, host: 'independent',
     description: 'Manage global card templates. List or read before saving or removing.',

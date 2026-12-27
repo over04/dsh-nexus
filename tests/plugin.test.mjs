@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { apply, Config, name } from '../src/index.ts'
+import { apply, name } from '../src/index.ts'
 import { apply as register } from '../src/dispatch.ts'
 import { SessionSettings } from '../src/client/store.ts'
 import { parse } from 'yaml'
@@ -20,7 +20,6 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
   const provider = row => /tool-(?:executor|registry)-native$|^dsh-nexus\/tools$/.test(row.name)
   assert.equal(insert.some(provider), false)
-  assert.notEqual(insert.find(row => row.id === 'dsh-nexus').config?.allowTemplateManagement, true)
   const { plugins } = insert.find(row => row.id === 'preset-nexus').config
   const roots = plugins.filter(provider)
   assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
@@ -34,12 +33,11 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   assert.match(prefix, /group related decisions.*reuse confirmed answers/i)
 })
 
-test('主代理开放协调、决策和交付工具，条件选模不变，子代理不参与用户决策', () => {
-  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'nexus_tasks', 'nexus_card']
+test('主代理固定开放模板管理，只有选模工具按模型数量提供', () => {
+  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'nexus_tasks', 'nexus_card', 'nexus_template']
   assert.deepEqual([...coreCoordinatorTools], base)
   assert.deepEqual(allowedCoordinatorTools(false), base)
   assert.deepEqual(allowedCoordinatorTools(true), [...base, 'list_subagent_models'])
-  assert.deepEqual(allowedCoordinatorTools(false, true), [...base, 'nexus_template'])
   assert.deepEqual(coordinatorOnlyTools, [
     'ask_user_question', 'present', 'subagent', 'subagent_fork',
     'session_send_message', 'nexus_template',
@@ -92,6 +90,7 @@ test('派遣仅接收业务字段，转发任务标识、选模和按需验证�
       start: async (...args) => { calls.push(args); return { kind: 'activation', name: 'w' } },
       models: async () => [],
       tasks: async (agent, input) => ({ agent: agent.id, action: input.action }),
+      template: async () => ({ revision: 0, templates: [] }),
       allowedTools: () => allowed,
     },
   })
@@ -100,7 +99,7 @@ test('派遣仅接收业务字段，转发任务标识、选模和按需验证�
   assert.equal(limit.required, true)
   assert.match(limit.text({ session: run.agent }), /: 3[.]/)
   assert.equal(balance.text({ session: run.agent }), 'New-worker slots left: 1.')
-  assert.deepEqual([...tools.keys()].sort(), ['list_subagent_models', 'nexus_card', 'nexus_tasks', 'subagent'])
+  assert.deepEqual([...tools.keys()].sort(), ['list_subagent_models', 'nexus_card', 'nexus_tasks', 'nexus_template', 'subagent'])
   assert.deepEqual(JSON.parse(await tools.get('nexus_tasks').execute({ action: 'list' }, run)), {
     agent: 'parent', action: 'list',
   })
@@ -227,7 +226,7 @@ test('前端 Store 队列合并等待真实结算、支持在途 reload、409 lo
   store3.dispose()
 })
 
-async function harness(config) {
+async function harness() {
   const old = { id: 'interrupted', name: 'old-worker', label: 'Interrupted job', status: 'running', startedAt: 100 }
   const rows = new Map([['s-old', { preset: 'review', models: [a], revision: 1, workers: [old] }]])
   const tables = new Map([['sessions', rows]])
@@ -340,7 +339,7 @@ async function harness(config) {
     },
     connection: { fetch: { register: entry => { route = entry.fetch; return () => {} } } },
   }
-  await apply(ctx, config)
+  await apply(ctx)
   await emit('agent/created', { agent })
   const start = async (name, options) => {
     const { changes } = await api.tasks(agent, { action: 'create', title: name, revision: book()?.revision ?? 0 }, signal)
@@ -369,35 +368,39 @@ function templateRegistration(host) {
   return { tool: tools.get('nexus_template'), guard, run: { agent: host.agent, signal: new AbortController().signal } }
 }
 
-test('模板管理由宿主配置显式授权，未开启和子代理均不可用', async t => {
-  assert.deepEqual(Config.parse(undefined), { allowTemplateManagement: false })
-  assert.deepEqual(Config.parse({}), { allowTemplateManagement: false })
-  assert(!Config.safeParse({ allowTemplateManagement: 'true' }).success)
-  for (const config of [undefined, { allowTemplateManagement: false }, { allowTemplateManagement: true }]) {
-    const enabled = config?.allowTemplateManagement === true
-    const h = await harness(config)
-    t.after(h.dispose)
-    const { tool, guard, run } = templateRegistration(h)
-    assert.equal(!!tool, enabled)
-    assert.equal(h.api.allowedTools(h.agent).includes('nexus_template'), enabled)
-    assert.equal(guard({ ...run, name: 'nexus_template' })?.info.code, enabled ? undefined : 'UNKNOWN_TOOL')
-    if (!tool) continue
-    assert.deepEqual(tool.parameters.properties.action.enum, ['list', 'read', 'save', 'remove'])
-    assert.equal(tool.parameters.properties.template.properties, undefined)
-    await assert.rejects(tool.execute({ action: 'list' }, { ...run, agent: { ...h.agent } }), /authorized Nexus coordinator/)
-    await h.start('worker')
-    const [worker] = h.launches
-    assert(!worker.tools.has('nexus_template'))
-    assert(!h.api.allowedTools(worker.child).includes('nexus_template'))
-    assert.match(worker.guard('nexus_template'), /coordinator/)
-    await assert.rejects(tool.execute({ action: 'list' }, { ...run, agent: worker.child }), /authorized Nexus coordinator/)
-    await worker.dispose()
-    await worker.end('completed')
+test('模板管理默认可用，只有当前 Nexus 主代理可访问全局模板库', async t => {
+  const h = await harness()
+  t.after(h.dispose)
+  const { tool, guard, run } = templateRegistration(h)
+  assert(h.api.allowedTools(h.agent).includes('nexus_template'))
+  assert.equal(guard({ ...run, name: 'nexus_template' }), undefined)
+  assert.deepEqual(tool.parameters.properties.action.enum, ['list', 'read', 'save', 'remove'])
+  assert.equal(tool.parameters.properties.template.properties, undefined)
+  const ordinary = { id: 'ordinary', session: { id: 'ordinary' }, ctx: {} }
+  h.agents.set(ordinary.id, ordinary)
+  await h.emit('agent/created', { agent: ordinary })
+  await h.start('worker')
+  const [worker] = h.launches
+  assert(!worker.tools.has('nexus_template'))
+  assert.match(worker.guard('nexus_template'), /coordinator/)
+  for (const agent of [worker.child, ordinary, { ...h.agent }]) {
+    assert(!h.api.allowedTools(agent).includes('nexus_template'))
+    assert.equal(guard({ ...run, agent, name: 'nexus_template' }).info.code, 'UNKNOWN_TOOL')
+    await assert.rejects(tool.execute({ action: 'list' }, { ...run, agent }), /active Nexus coordinator/)
   }
+  await worker.dispose()
+  await worker.end('completed')
+})
+
+test('卸载插件后原主代理不能再调用已取得的模板工具', async () => {
+  const h = await harness()
+  const { tool, run } = templateRegistration(h)
+  await h.dispose()
+  await assert.rejects(tool.execute({ action: 'list' }, run), /active Nexus coordinator/)
 })
 
 test('模板工具与设置共用库版本，支持增修读删并且不写会话配置', async t => {
-  const h = await harness({ allowTemplateManagement: true })
+  const h = await harness()
   t.after(h.dispose)
   const { tool, run } = templateRegistration(h)
   const call = cmd => tool.execute(cmd, run).then(JSON.parse)
@@ -438,7 +441,7 @@ test('模板工具与设置共用库版本，支持增修读删并且不写会�
 })
 
 test('模板全局写入串行处理，排队提交重新验证当前主代理身份', async t => {
-  const h = await harness({ allowTemplateManagement: true })
+  const h = await harness()
   t.after(h.dispose)
   const { tool, run } = templateRegistration(h)
   const call = cmd => tool.execute(cmd, run).then(JSON.parse)
@@ -454,7 +457,7 @@ test('模板全局写入串行处理，排队提交重新验证当前主代理�
   const inFlight = save(before.revision, { ...managementTemplate, name: '已进入提交' })
   await entered.promise
   const queued = save(before.revision, { ...other, name: '身份已失效' })
-  const rejected = assert.rejects(queued, /authorized Nexus coordinator/)
+  const rejected = assert.rejects(queued, /active Nexus coordinator/)
   try {
     await new Promise(resolve => setImmediate(resolve))
     h.agents.set(h.agent.id, { ...h.agent })

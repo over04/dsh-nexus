@@ -26,9 +26,6 @@ import { bindTimelineIsolation } from './timeline.ts'
 
 export const name = 'dsh-nexus'
 export const inject = ['agents', 'agentPresets', 'tools', 'subagents', 'sessionProjections', 'storageDomain', 'connection']
-export const Config = z.strictObject({
-  allowTemplateManagement: z.boolean().default(false).describe('Allow Nexus main agents to manage the global card template library.'),
-}).prefault({})
 
 const maxStoredWorkers = 32
 
@@ -94,9 +91,7 @@ const editFailure = (error: string, status: number) => ({ error, status })
 type EditResult = { snapshot: Snapshot & { library: ProfileLibrary } } | ReturnType<typeof editFailure>
 const editReply = (result: EditResult) => 'error' in result ? reply({ error: result.error }, result.status) : reply(result.snapshot)
 
-export async function apply(ctx: Host, config?: z.input<typeof Config>) {
-  let allowTemplateManagement = config?.allowTemplateManagement === true
-  ctx.effect(() => () => { allowTemplateManagement = false })
+export async function apply(ctx: Host) {
   const windows = await ctx.sessionProjections.register(contextWindows)
   const data = await openStorage(ctx.storageDomain)
   const saved = data.table('sessions')
@@ -224,9 +219,8 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
     return models.filter(route => !contains(unavailable, route))
   }
 
-  const canManageTemplates = (agent: Agent) => allowTemplateManagement && isNexus(agent)
   function desiredTools(agent: Agent): string[] {
-    return allowedCoordinatorTools(effectiveModels(agent).length > 1, canManageTemplates(agent))
+    return allowedCoordinatorTools(effectiveModels(agent).length > 1)
   }
 
   function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot & { library: ProfileLibrary } {
@@ -383,6 +377,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
 
   // Changing the tool mask must not reopen the current runtime-context window.
   const coordinators = new Map<Agent, CoordinatorBinding>()
+  const isActiveCoordinator = (agent: Agent) => coordinators.has(agent) && isNexus(agent)
   let syncingMasks = false
   function detachCoordinator(agent: Agent) {
     const binding = coordinators.get(agent)
@@ -571,7 +566,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
     })
     // Only the short commit uses the shared lock. Capability checks above may take time.
     return serial(preferenceWrites, async () => {
-      if (signal.aborted || (agent && !isNexus(agent)) || (templateCaller && !canManageTemplates(templateCaller))) {
+      if (signal.aborted || (agent && !isNexus(agent)) || (templateCaller && !isActiveCoordinator(templateCaller))) {
         return editFailure('session', 409)
       }
       if (agent && changesMode && locked(agent)) return editFailure('locked', 409)
@@ -605,7 +600,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
   async function manageTemplates(agent: Agent, input: unknown, signal: AbortSignal) {
     function requireCoordinator() {
       signal.throwIfAborted()
-      if (!canManageTemplates(agent)) throw new Error('Only an authorized Nexus coordinator can manage card templates')
+      if (!isActiveCoordinator(agent)) throw new Error('Only an active Nexus coordinator can manage card templates')
     }
     requireCoordinator()
     const cmd = templateCommand.parse(input)
@@ -628,7 +623,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
     if ('error' in result) {
       signal.throwIfAborted()
       if (result.error === 'stale') throw new Error('Template library revision conflict. List or read before retrying.')
-      if (result.error === 'session') throw new Error('Only an authorized Nexus coordinator can manage card templates')
+      if (result.error === 'session') throw new Error('Only an active Nexus coordinator can manage card templates')
       if (result.error === 'duplicate') throw new Error('Card template name is already in use')
       if (result.error === 'invalid') throw new Error('Unknown card template. List the current library.')
       throw new Error(`Could not save the card template library: ${result.error}`)
@@ -729,7 +724,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
 
   const dispatch: Dispatch = {
     catalog: dashboard.catalog,
-    ...(allowTemplateManagement && { template: manageTemplates }),
+    template: manageTemplates,
     canRender: live.canRender,
     async tasks(agent, input, signal) {
       signal.throwIfAborted()
@@ -746,7 +741,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
       return { limit: row?.dispatchLimit, used: row?.dispatchCount ?? 0 }
     },
     allowedTools(agent) {
-      return desiredTools(agent)
+      return isActiveCoordinator(agent) ? desiredTools(agent) : []
     },
     async models(agent) {
       const config = await settings(agent)

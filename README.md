@@ -29,15 +29,7 @@
 
 ### 模板管理：`nexus_template`
 
-`nexus_template` 默认关闭。授权后，只有 Nexus 主代理能用该工具查看和修改全局卡片模板；子代理和普通会话不可用。未授权时仍可在「插件 → Nexus → 卡片」管理模板，`nexus_card` 不受此开关影响。
-
-在当前使用的 DSH 配置档（Profile）的 `cordis.patch.yml` 中添加以下覆盖项，通常位于 `~/.dsh/profiles/<profile>/cordis.patch.yml`。如果已有 `id: dsh-nexus` 的覆盖项，则只在该项的 `config` 下设置此字段。保存后重启 DSH；设为 `false` 或移除此字段可撤销授权。
-
-```yaml
-- id: dsh-nexus
-  config:
-    allowTemplateManagement: true
-```
+Nexus 主代理可直接使用 `nexus_template` 查看、新建、修改和删除全局卡片模板。子代理和普通会话不能使用此工具。用户也可在「插件 → Nexus → 卡片」管理同一模板库。
 
 `list` 返回模板目录和库的 `revision`，`read` 按 `id` 返回完整模板和当前 `revision`。`save` 接收完整模板，同一 `id` 会整体替换；`remove` 按 `id` 删除。两种写入都须使用最新的 `revision`，冲突时重新读取。以下为逐次调用的参数，示例假定初始修订号为 `0`、保存后为 `1`。
 

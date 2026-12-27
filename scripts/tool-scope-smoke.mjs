@@ -173,7 +173,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     for (const name of [...timeline, 'todo_write']) assert(!childTools.includes(name), name)
     assert(!worker.messages.some(m => m.source?.kind === 'todo-reminder'))
     for (const name of [cua, direct, 'read', 'write', 'edit', 'nexus_tasks', 'nexus_card', independent]) assert(childTools.includes(name), name)
-    for (const name of ['ask_user_question', 'subagent', 'subagent_fork']) assert(!childTools.includes(name), name)
+    for (const name of ['ask_user_question', 'subagent', 'subagent_fork', 'nexus_template']) assert(!childTools.includes(name), name)
     assert.equal(requests.at(-1).sessionId, agent.id)
     assert.deepEqual(names(requests.at(-1).tools), base)
     const notices = requests.at(-1).messages.filter(m => m.source?.kind === 'subagent-settled')
@@ -182,6 +182,19 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     assert.equal(requests.at(-1).messages.filter(m => m.source?.kind === 'runtime-context').length, 1)
     assert.equal((await execute(agent, independent)).isError, true)
     await assertScope(agent, base)
+
+    const manage = async args => {
+      const result = await execute(agent, 'nexus_template', args)
+      assert.equal(result.isError, false, JSON.stringify(result.error))
+      return JSON.parse(result.value)
+    }
+    const template = { id: 'scope', name: 'Scope', description: 'Tool scope check', mode: 'display', sections: [],
+      ui: [{ id: 'result', type: 'text', bind: 'summary' }] }
+    const { revision } = await manage({ action: 'list' })
+    const saved = await manage({ action: 'save', revision, template })
+    assert.deepEqual((await manage({ action: 'read', id: template.id })).template, template)
+    await manage({ action: 'remove', revision: saved.revision, id: template.id })
+    assert(!(await manage({ action: 'list' })).templates.some(t => t.id === template.id))
   } finally {
     store.dispose()
     await handle.dispose()
@@ -194,6 +207,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     const included = include(other)
     included.register(definition(late))
     const normal = names(read(other))
+    assert(!normal.includes('nexus_template'))
     for (const name of [cua, direct, late, 'late_global', 'read', 'write', 'todo_write', ...timeline]) assert(normal.includes(name), name)
     await ctx.agentPresets.select(other, 'nexus')
     assert.equal(ctx.tools.get('todo_write', other), undefined)
@@ -228,7 +242,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
         assert(sdk.includes(`tools.${name}: (args:`), name)
         assert(!sdk.includes(`tools.${name}: (args: unknown)`), name)
       }
-      for (const name of [...timeline, 'todo_write']) assert(!sdk.includes(`tools.${name}:`), name)
+      for (const name of [...timeline, 'todo_write', 'nexus_template']) assert(!sdk.includes(`tools.${name}:`), name)
     } finally { settings.dispose(); await ptc.dispose() }
   }
   console.log(`DSH ${version}: actual Nexus requests and headers ${base.length} -> ${base.length} -> ${multi.length} -> ${base.length}. PTC, late tools and duplicate schemas excluded. Timeline and Todo isolation, worker, wake and control OK.`)

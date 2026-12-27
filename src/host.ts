@@ -58,7 +58,7 @@ export interface Activation {
 export interface Dispatch {
   catalog(sessionId: string): string
   card(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
-  template?(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
+  template(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
   canRender(sessionId: string): boolean
   budget(sessionId: string): { limit?: number; used: number }
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
