@@ -3,6 +3,7 @@ import { coordinatorTools } from './policy.ts'
 import { validWorkerName } from './shared.ts'
 import { cardTool } from './card-tool.ts'
 import { taskTool } from './task-tool.ts'
+import { templateTool } from './template-tool.ts'
 
 export const name = 'nexus-dispatch'
 export const inject = ['tools', 'nexusDispatch', 'systemPrompt']
@@ -84,6 +85,7 @@ function caller(run: ToolRun): Agent {
 export function apply(ctx: PresetContext) {
   ctx.tools.register(taskTool(ctx.nexusDispatch.tasks))
   ctx.tools.register(cardTool(ctx.nexusDispatch))
+  if (ctx.nexusDispatch.template) ctx.tools.register(templateTool(ctx.nexusDispatch.template))
   ctx.systemPrompt.context({
     name: 'nexus:catalog', order: 125, required: true, interpolate: false,
     text: ({ session, agent }) => {

@@ -7,6 +7,7 @@ import { createLiveStore } from '../src/client/live-store.ts'
 import { cardDefinition } from '../src/client/surfaces.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { isTaskBook, taskSnapshot } from '../src/tasks.ts'
+import { unknownCardMessage } from '../src/templates.ts'
 
 const text = text => ({ type: 'text', text })
 let next = 0
@@ -19,26 +20,25 @@ const catalogPrompt = req => req.messages.filter(m => m.source?.kind === 'runtim
 const catalogData = req => JSON.parse(catalogPrompt(req).split('\n').at(-1))
 
 function decision(taskId) {
-  return {
+  return [{
     taskId, question: 'Scope?', context: 'Choose scope', options: [
       { label: 'A', description: 'Keep the session setting', impact: ['Local'] },
       { label: 'B', description: 'Remove every setting', impact: ['Global'], excluded: 'Out of scope' },
       { label: 'C', description: 'Use preset defaults', impact: ['Preset'] },
     ],
-    related: [{ taskId, question: 'Output?', context: 'Choose the detail level', options: [
+  }, { taskId, question: 'Output?', context: 'Choose the detail level', options: [
       { label: 'Brief', description: 'Summary only', impact: ['Length'] },
       { label: 'Detailed', description: 'Include evidence', impact: ['Evidence'] },
-    ] }],
-  }
+  ] }]
 }
 
 function delivery(file) {
-  return call('nexus_card', { action: 'deliver', cardId: 'case-one', sections: [
-    { id: 'summary', text: 'Reviewed.' },
-    { id: 'changes', items: [{ title: 'Scope', text: 'Checked the value', file, line: 1 }] },
-    { id: 'files', files: [{ path: file }] },
-    { id: 'boundary', items: [{ title: 'Only A', text: 'Kept the current setting', reason: 'Local only' }] },
-  ] })
+  return call('nexus_card', { action: 'deliver', cardId: 'case-one', data: { sections: {
+    summary: { text: 'Reviewed.' },
+    changes: { items: [{ title: 'Scope', text: 'Checked the value', file, line: 1 }] },
+    files: { files: [{ path: file }] },
+    boundary: { items: [{ title: 'Only A', text: 'Kept the current setting', reason: 'Local only' }] },
+  } } })
 }
 
 export async function verifyExperience({ ctx, adapter, createSession, createUserMessage, route, cwd, version, shell }) {
@@ -63,6 +63,10 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     awaiting.resolve(update.decision)
   })
   ctx.on('tools/result', (run, result) => {
+    if (run.name === 'nexus_card' && run.arguments?.cardId === 'review') {
+      if (!result.isError || result.error.message !== unknownCardMessage) failed.reject(new Error('Expected an unknown-card failure'))
+      return
+    }
     if (result.isError) failed.reject(new Error(`${run.name}: ${result.error.message}`))
     outcomes.push({ name: run.name, agentId: run.agent?.id, value: result.value })
     if (run.name === 'nexus_card' && !result.isError && JSON.parse(result.value).terminal) delivered.resolve()
@@ -122,19 +126,27 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     let rootStep = 0, workerStep = 0, workerRequest, taskId, goalId, beforeReopen
     function coordinator(req) {
       switch (++rootStep) {
-        case 1:
-          assert.deepEqual(catalogData(req), { phases: board.phases,
-            cards: [custom, form, progress].map(({ id, name, description }) => ({ id, name, description })) })
+        case 1: {
+          const { phases, cards } = catalogData(req)
+          assert.deepEqual(phases, board.phases)
+          assert.deepEqual(cards.map(({ schemaVersion, ...entry }) => {
+            assert.match(schemaVersion, /^v1-[a-f0-9]{16}$/)
+            return entry
+          }), [custom, form, progress].map(({ id, name, description }) => ({ id, name, description })))
+          const cardParameters = request => request.tools.find(t => t.name === 'nexus_card').parameters
+          assert.deepEqual(cardParameters(req), cardParameters(requests[0]))
           return tasks({ action: 'list' })
+        }
         case 2: return tasks({ action: 'create', revision: latest(agent.id).revision, kind: 'goal', title: 'Check scope' })
         case 3: {
           const { changes, revision } = latest(agent.id)
-          goalId = changes.find(t => t.kind === 'goal').id
+          assert.equal(changes.length, 1)
+          goalId = changes[0].id
           return tasks({ action: 'create', revision, parentId: goalId, title: 'Review' })
         }
         case 4:
-          taskId = latest(agent.id).changes.find(t => t.parentId === goalId).id
-          return call('nexus_card', { action: 'ask', cardId: form.id, decision: decision(taskId) })
+          taskId = latest(agent.id).changes.find(t => t.version === 1).id
+          return call('nexus_card', { action: 'ask', cardId: form.id, questions: decision(taskId) })
         case 5: {
           const choice = latest(agent.id, 'nexus_card')
           assert.equal(choice.label, 'A')
@@ -148,9 +160,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert.equal(notices.length, 1)
           assert.equal(notices[0].source.senderSessionId, workerRequest.sessionId)
           assert(notices[0].content.some(b => b.text === 'Checked'))
-          const again = decision(taskId)
+          const [again, ...related] = decision(taskId)
           again.options.reverse()
-          return call('nexus_card', { action: 'ask', cardId: form.id, decision: again })
+          return call('nexus_card', { action: 'ask', cardId: form.id, decision: { ...again, related } })
         }
         case 8: {
           const reused = latest(agent.id, 'nexus_card')
@@ -160,7 +172,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           return call('nexus_card', { action: 'read', cardId: custom.id })
         }
         case 9:
-          assert.deepEqual(latest(agent.id, 'nexus_card').sections.map(s => s.id), ['summary', 'changes', 'files', 'boundary'])
+          assert.deepEqual(latest(agent.id, 'nexus_card').data.properties.sections.required, ['summary', 'changes', 'files', 'boundary'])
           return delivery(file)
         case 10: return tasks({ action: 'list', id: taskId })
         case 11: {
@@ -169,8 +181,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert.equal(view.tasks[0].status, 'completed')
           return tasks({ action: 'reopen', id: taskId, version: view.tasks[0].version })
         }
-        case 12: return tasks({ action: 'diff', from: beforeReopen })
-        case 13: return text('Reopened')
+        case 12: return tasks({ action: 'history', from: beforeReopen })
+        case 13: return call('nexus_card', { action: 'read', cardId: 'review' })
+        case 14: return text('Reopened')
         default: throw new Error('Unexpected coordinator continuation')
       }
     }
@@ -194,13 +207,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           return tasks({ action: 'update', phase: review.name })
         }
         case 2: {
-          const [task] = latest(req.sessionId).changes
-          assert.equal(task.status, 'running')
-          assert.equal(task.id, taskId)
-          assert.equal(task.phase, review.name)
-          assert.equal(task.parentId, goalId)
-          assert.deepEqual(task.owners, [req.sessionId])
-          return tasks({ action: 'update', id: task.id, version: task.version, progress: 40 })
+          const [receipt] = latest(req.sessionId).changes
+          assert.deepEqual(receipt, { id: taskId, version: receipt.version })
+          return tasks({ action: 'update', ...receipt, progress: 40 })
         }
         case 3: return call('read', { file_path: input })
         case 4: return call('write', { file_path: file, content: 'module.exports = 1' })
@@ -212,7 +221,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert.equal(check.kind, 'foreground')
           assert.equal(check.exitCode, 0, JSON.stringify(check))
           assert.equal(check.sandbox?.mode, 'workspace-write')
-          return call('nexus_card', { action: 'publish', taskId, cardId: progress.id, summary: 'Working' })
+          return call('nexus_card', { action: 'publish', taskId, cardId: progress.id, data: { summary: 'Working' } })
         }
         case 9: {
           const { publicationId } = latest(req.sessionId, 'nexus_card')
@@ -274,6 +283,11 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(isTaskBook(book))
     assert.equal(book.tasks.length, 2)
     assert.equal(book.tasks.find(t => t.id === taskId).status, 'completed')
+    const reported = book.history.find(row => row.actorId === child.id && row.reportedPhase === review.name)?.changes.find(task => task.id === taskId)
+    assert.equal(reported?.status, 'running')
+    assert.equal(reported.phase, review.name)
+    assert.equal(reported.parentId, goalId)
+    assert.deepEqual(reported.owners, [child.id])
     assert(book.history.some(row => row.actorId === child.id && row.changes.some(t => t.id === taskId && t.progress === 40)))
     assert.equal(activity.workers[0].id, child.id)
     assert.equal(activity.workers[0].status, 'completed')
@@ -301,7 +315,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(card.work.tasks.some(row => row.id === taskId && row.status === 'completed'))
     follow('Reopen the review')
     await wait(agent.whenIdle())
-    assert.equal(rootStep, 13)
+    assert.equal(rootStep, 14)
+    const error = (await status(agent.session)).findLast(e => e.type === 'tool/result' && e.data.message.isError)
+    assert.deepEqual(error?.data.message.content, [text(`Error: ${unknownCardMessage}`)])
     const [diff] = latest(agent.id).changes
     assert.equal(diff.before.id, taskId)
     assert.equal(diff.before.status, 'completed')

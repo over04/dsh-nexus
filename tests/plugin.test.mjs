@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { apply, name } from '../src/index.ts'
+import { apply, Config, name } from '../src/index.ts'
 import { apply as register } from '../src/dispatch.ts'
 import { SessionSettings } from '../src/client/store.ts'
 import { parse } from 'yaml'
@@ -20,6 +20,7 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
   const provider = row => /tool-(?:executor|registry)-native$|^dsh-nexus\/tools$/.test(row.name)
   assert.equal(insert.some(provider), false)
+  assert.notEqual(insert.find(row => row.id === 'dsh-nexus').config?.allowTemplateManagement, true)
   const { plugins } = insert.find(row => row.id === 'preset-nexus').config
   const roots = plugins.filter(provider)
   assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
@@ -38,9 +39,10 @@ test('主代理开放协调、决策和交付工具，条件选模不变，子�
   assert.deepEqual([...coreCoordinatorTools], base)
   assert.deepEqual(allowedCoordinatorTools(false), base)
   assert.deepEqual(allowedCoordinatorTools(true), [...base, 'list_subagent_models'])
+  assert.deepEqual(allowedCoordinatorTools(false, true), [...base, 'nexus_template'])
   assert.deepEqual(coordinatorOnlyTools, [
     'ask_user_question', 'present', 'subagent', 'subagent_fork',
-    'session_send_message',
+    'session_send_message', 'nexus_template',
   ])
 })
 
@@ -222,27 +224,30 @@ test('前端 Store 队列合并等待真实结算、支持在途 reload、409 lo
   store3.dispose()
 })
 
-async function harness() {
+async function harness(config) {
   const old = { id: 'interrupted', name: 'old-worker', label: 'Interrupted job', status: 'running', startedAt: 100 }
   const rows = new Map([['s-old', { preset: 'review', models: [a], revision: 1, workers: [old] }]])
   const tables = new Map([['sessions', rows]])
   let defaults = serializeGlobalDefaults({ preset: 'review', models: [a, b] })
   const launches = [], notices = [], effects = []
+  const mainTools = new Map(), deliveries = []
   const listeners = new Map()
   const emit = (event, payload, ...args) => Promise.all((listeners.get(event) ?? []).map(fn => fn(payload, ...args)))
   const agent = {
     id: 's', status: 'running', session: { id: 's', header: {} }, inbox: { nextStep: [], nextTurn: [] },
     step: input => input, runtimeContext: { project: () => undefined },
     options: { provider: 'one', model: 'shared' }, inject: message => notices.push(message),
-    ctx: { tools: { restrict: () => () => {} } },
+    ctx: { tools: { register: tool => { mainTools.set(tool.name, tool); return () => mainTools.delete(tool.name) },
+      restrict: () => () => {} } },
   }
   const agents = new Map([[agent.id, agent]])
   const signal = new AbortController().signal
-  let api, sequence = 0
-  async function activate(id, name) {
+  let api, route, sequence = 0
+  const hooks = {}
+  async function activate(id, name, status = 'running') {
     const tools = new Map(), prompts = new Map(), guards = new Set(), masks = new Set()
     const prompt = entry => { prompts.set(entry.name, entry); return () => prompts.delete(entry.name) }
-    const child = { id, name, root: agent, status: 'running', session: { id, header: { parentSession: agent.id },
+    const child = { id, name, root: agent, status, session: { id, header: { parentSession: agent.id },
       append: () => assert.fail('Nexus 不应改写宿主会话策略') },
       ctx: { tools: {
         register: tool => { tools.set(tool.name, tool); return () => tools.delete(tool.name) },
@@ -275,7 +280,7 @@ async function harness() {
     provide: (key, service) => { if (key === 'nexusDispatch') api = service },
     sessionProjections: { register: async definition => ({ stateOf: () => ({ ...definition.init({}, 0), correction: 'needed' }) }) },
     storageDomain: { open: async () => ({
-      global: { get: () => defaults, set: async value => { defaults = value } },
+      global: { get: () => defaults, set: async value => { await hooks.beforeGlobalWrite?.(); defaults = value } },
       table(name) {
         if (!tables.has(name)) tables.set(name, new Map())
         const data = tables.get(name)
@@ -297,6 +302,26 @@ async function harness() {
     agentPresets: { list: async () => catalog, composedPreset: c => c === agent.ctx ? 'nexus' : 'review' },
     subagents: {
       rootOf: current => current.root ?? current, namesOf: current => ({ self: current.name, parent: 'lead' }),
+      resolveName: async (_, name) => rows.get(agent.id)?.workers?.find(row => row.name === name)?.id ?? name,
+      async sendMessage(sender, target, content, { signal }) {
+        const row = rows.get(sender.id)?.workers?.find(row => row.id === target)
+        if (!row) throw new Error('Native target unavailable')
+        const active = agents.get(target)
+        const activation = active ? undefined : await activate(target, row.name, 'idle')
+        if (content[0].text === 'Reject delivery') {
+          await activation.dispose()
+          await activation.end('error')
+          throw new Error('Native inbox rejected the message')
+        }
+        signal.throwIfAborted()
+        const child = active ?? activation.child
+        child.status = 'running'
+        const id = 'message-' + (deliveries.length + 1)
+        await emit('agent/inbox/inserted', { agent: child, message: { id,
+          source: { kind: 'agent-message', form: 'relay', senderSessionId: sender.id }, content } })
+        deliveries.push({ activation, content })
+        return id
+      },
       resolveMaxDepth: () => 2,
       startActivation: async payload => {
         if (payload.name === 'failed') throw new Error('activation rejected')
@@ -310,16 +335,130 @@ async function harness() {
         return { childId: payload.childId, name }
       },
     },
-    connection: { fetch: { register: () => () => {} } },
+    connection: { fetch: { register: entry => { route = entry.fetch; return () => {} } } },
   }
-  await apply(ctx)
+  await apply(ctx, config)
   await emit('agent/created', { agent })
   const start = (name, options) => api.start(agent, { description: name, prompt: 'Check', name, ...options }, signal)
   const row = name => rows.get(agent.id)?.workers?.find(worker => worker.name === name)
   const stop = () => emit('agent/turn-stopping', { agent, signal, turn: 1 })
   const dispose = async () => { for (const effect of effects.reverse()) await effect() }
-  return { api, agent, rows, row, emit, launches, notices, start, activate, stop, dispose }
+  const request = (query, body) => route(new Request(`http://local/api/nexus/dispatch?${query}`, body ? {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  } : {}))
+  const send = (args, caller = agent) => mainTools.get('send_message').execute(args, { agent: caller, signal })
+  const book = () => tables.get('boards').get(agent.id)
+  return { api, agent, rows, row, emit, launches, notices, start, activate, stop, dispose, request, agents, hooks, send, book, deliveries }
 }
+
+const managementTemplate = { id: 'review-result', name: '复核结果', description: '用于复核汇报', mode: 'display', sections: [],
+  ui: [{ id: 'result', type: 'text', bind: 'summary' }] }
+
+function templateRegistration(host) {
+  const tools = new Map()
+  let guard
+  register({ nexusDispatch: host.api, systemPrompt: { context() {} }, tools: {
+    register: tool => tools.set(tool.name, tool), guard: check => { guard = check },
+  } })
+  return { tool: tools.get('nexus_template'), guard, run: { agent: host.agent, signal: new AbortController().signal } }
+}
+
+test('模板管理由宿主配置显式授权，未开启和子代理均不可用', async t => {
+  assert.deepEqual(Config.parse(undefined), { allowTemplateManagement: false })
+  assert.deepEqual(Config.parse({}), { allowTemplateManagement: false })
+  assert(!Config.safeParse({ allowTemplateManagement: 'true' }).success)
+  for (const config of [undefined, { allowTemplateManagement: false }, { allowTemplateManagement: true }]) {
+    const enabled = config?.allowTemplateManagement === true
+    const h = await harness(config)
+    t.after(h.dispose)
+    const { tool, guard, run } = templateRegistration(h)
+    assert.equal(!!tool, enabled)
+    assert.equal(h.api.allowedTools(h.agent).includes('nexus_template'), enabled)
+    assert.equal(guard({ ...run, name: 'nexus_template' })?.info.code, enabled ? undefined : 'UNKNOWN_TOOL')
+    if (!tool) continue
+    assert.deepEqual(tool.parameters.properties.action.enum, ['list', 'read', 'save', 'remove'])
+    assert.equal(tool.parameters.properties.template.properties, undefined)
+    await assert.rejects(tool.execute({ action: 'list' }, { ...run, agent: { ...h.agent } }), /authorized Nexus coordinator/)
+    await h.start('worker')
+    const [worker] = h.launches
+    assert(!worker.tools.has('nexus_template'))
+    assert(!h.api.allowedTools(worker.child).includes('nexus_template'))
+    assert.match(worker.guard('nexus_template'), /coordinator/)
+    await assert.rejects(tool.execute({ action: 'list' }, { ...run, agent: worker.child }), /authorized Nexus coordinator/)
+    await worker.dispose()
+    await worker.end('completed')
+  }
+})
+
+test('模板工具与设置共用库版本，支持增修读删并且不写会话配置', async t => {
+  const h = await harness({ allowTemplateManagement: true })
+  t.after(h.dispose)
+  const { tool, run } = templateRegistration(h)
+  const call = cmd => tool.execute(cmd, run).then(JSON.parse)
+  assert.equal((await h.request(`sessionId=${h.agent.id}`)).status, 200)
+  const beforeSessions = structuredClone(h.rows)
+  const beforeHttp = await (await h.request('view=profiles')).json()
+  const cardList = () => h.api.card(h.agent, { action: 'list' }, run.signal)
+  const listing = await call({ action: 'list' })
+  assert.deepEqual(listing, { revision: beforeHttp.library.revision, templates: [] })
+  assert.deepEqual((await cardList()).cards, [])
+  await assert.rejects(call({ action: 'save', revision: listing.revision, template: { ...managementTemplate, ui: [] } }), /Invalid card template/)
+  await assert.rejects(call({ action: 'save', revision: listing.revision, template: managementTemplate, models: [] }))
+  await assert.rejects(call({ action: 'save', template: managementTemplate }))
+  const { ui: _ui, sections: _sections, ...entry } = managementTemplate
+  const saved = await call({ action: 'save', revision: listing.revision, template: managementTemplate })
+  assert.deepEqual(saved, { id: managementTemplate.id, revision: listing.revision + 1 })
+  assert.deepEqual(await call({ action: 'list' }), { revision: saved.revision, templates: [entry] })
+  assert.deepEqual(await call({ action: 'read', id: saved.id }), { revision: saved.revision, template: managementTemplate })
+  assert((await cardList()).cards.some(card => card.id === saved.id))
+  assert.equal((await h.request('view=profiles', { profileId: beforeHttp.profileId, revision: beforeHttp.revision,
+    libraryRevision: beforeHttp.library.revision, deleteTemplate: saved.id })).status, 409)
+  await assert.rejects(call({ action: 'remove', id: saved.id, revision: listing.revision }), /revision conflict/)
+  await assert.rejects(call({ action: 'save', revision: saved.revision, template: { ...managementTemplate, id: 'duplicate' } }), /already in use/)
+  const updated = { ...managementTemplate, name: '最终复核' }
+  const edit = await call({ action: 'save', revision: saved.revision, template: updated })
+  assert.equal(edit.revision, saved.revision + 1)
+  assert.deepEqual((await call({ action: 'read', id: saved.id })).template, updated)
+  const configured = await (await h.request('view=profiles')).json()
+  assert.deepEqual(configured.library.templates, [updated])
+  assert.deepEqual(configured.library.profiles, beforeHttp.library.profiles)
+  const removed = await call({ action: 'remove', id: saved.id, revision: edit.revision })
+  assert.deepEqual(await call({ action: 'list' }), { revision: removed.revision, templates: [] })
+  assert.deepEqual((await cardList()).cards, [])
+  for (const cmd of [{ action: 'read', id: saved.id }, { action: 'remove', revision: removed.revision, id: saved.id }]) {
+    await assert.rejects(call(cmd), /Unknown card template/)
+  }
+  assert.deepEqual(h.rows, beforeSessions)
+})
+
+test('模板全局写入串行处理，排队提交重新验证当前主代理身份', async t => {
+  const h = await harness({ allowTemplateManagement: true })
+  t.after(h.dispose)
+  const { tool, run } = templateRegistration(h)
+  const call = cmd => tool.execute(cmd, run).then(JSON.parse)
+  const save = (revision, template) => call({ action: 'save', revision, template })
+  const { revision } = await call({ action: 'list' })
+  const other = { ...managementTemplate, id: 'other', name: '候选模板' }
+  const writes = await Promise.allSettled([save(revision, managementTemplate), save(revision, other)])
+  assert.equal(writes.filter(result => result.status === 'fulfilled').length, 1)
+  assert.match(writes.find(result => result.status === 'rejected').reason.message, /revision conflict/)
+  const before = await call({ action: 'list' })
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  h.hooks.beforeGlobalWrite = () => { entered.resolve(); return release.promise }
+  const inFlight = save(before.revision, { ...managementTemplate, name: '已进入提交' })
+  await entered.promise
+  const queued = save(before.revision, { ...other, name: '身份已失效' })
+  const rejected = assert.rejects(queued, /authorized Nexus coordinator/)
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    h.agents.set(h.agent.id, { ...h.agent })
+  } finally { release.resolve() }
+  await inFlight
+  await rejected
+  const { library } = await (await h.request('view=profiles')).json()
+  assert.equal(library.revision, before.revision + 1)
+  assert(!library.templates.some(row => row.name === '身份已失效'))
+})
 
 test('子代理不能经会话工具唤醒主会话或其他工作区，普通会话不受限制', async t => {
   const h = await harness()
@@ -371,6 +510,7 @@ test('原生并行派遣只转发模型、深度、验证和指令，保留任�
     assert.equal(one.guard(name), undefined)
   }
   assert.equal(one.guard('send_message', { agent: 'two' }), undefined)
+  assert.match(one.guard('send_message', { agent: 'two', task_id: 's:2' }), /only the coordinator/i)
   assert.match(one.guard('send_message', { agent: 'lead' }), /final reply/)
   await h.emit('tools/change')
   await h.emit('agent/pre-step', { agent: one.child }, async () => {})
@@ -393,9 +533,36 @@ test('结算先于派遣返回时仅消费一次，同一代理续派不采纳�
   assert.equal(h.row('fast').status, 'completed')
   await first.end('aborted')
   assert.equal(h.row('fast').status, 'completed')
-  const second = await h.activate(first.child.id, 'fast')
+  const old = structuredClone(h.book().tasks[0])
+  const tasks = args => h.api.tasks(h.agent, args, new AbortController().signal)
+  const create = async title => (await tasks({ action: 'create', revision: h.book().revision, title })).changes[0].id
+  const taskId = await create('New task')
+  const send = (task_id = taskId, message = 'New assignment', agent = 'fast') => h.send({ agent, message, task_id })
+  await assert.rejects(send(undefined, undefined, 'foreign-worker'), /existing worker/i)
+  await assert.rejects(send('other:1'), /unknown task.*this session/i)
+  await assert.rejects(send(old.id), /unfinished task/i)
+  await assert.rejects(send(), /assign the task/i)
+  await assert.rejects(h.send({ agent: 'fast', message: 'Worker assignment', task_id: taskId }, first.child), /only the Nexus coordinator/i)
+  await tasks({ action: 'assign', id: taskId, revision: h.book().revision, owners: [first.child.id] })
+  const dependency = await create('Dependency')
+  await tasks({ action: 'update', id: taskId, revision: h.book().revision, dependsOn: [dependency] })
+  await assert.rejects(send(), /unfinished dependencies/i)
+  await tasks({ action: 'update', id: taskId, revision: h.book().revision, dependsOn: [] })
+  const beforeDelivery = structuredClone(h.book())
+  await assert.rejects(send(taskId, 'Reject delivery'), /native inbox rejected/i)
+  assert.deepEqual(h.book(), beforeDelivery)
+  assert.equal(h.row('fast').summary, 'Instant')
+  assert.deepEqual(await send(), { messageId: 'message-1' })
+  const { activation: second, content } = h.deliveries[0]
+  assert.equal(second.child.id, first.child.id)
+  assert(content.some(block => block.text === `Nexus task ID: ${taskId}`))
+  assert.deepEqual(h.book().tasks[0], old)
+  assert.equal(h.book().tasks.find(task => task.id === taskId).runs[0].runId, second.run.runId)
   assert.equal(h.row('fast').status, 'running')
   assert.equal(h.row('fast').summary, undefined)
+  await assert.rejects(send(), /worker is running/i)
+  assert.deepEqual(await h.send({ agent: 'fast', message: 'Ordinary message' }), { messageId: 'message-2' })
+  assert.deepEqual(h.deliveries[1].content, [{ type: 'text', text: 'Ordinary message' }])
   await first.end('completed', [{ type: 'text', text: 'Late' }])
   await h.emit('subagent/end', { ...second.run, parentSessionId: 'foreign', stopReason: 'error' })
   assert.equal(h.row('fast').status, 'running')
@@ -406,6 +573,9 @@ test('结算先于派遣返回时仅消费一次，同一代理续派不采纳�
   await second.end('completed', [{ type: 'text', text: 'Duplicate' }])
   assert.equal(h.row('fast').status, 'error')
   assert.equal(h.row('fast').summary, undefined)
+  assert.deepEqual(h.book().tasks[0], old)
+  assert.equal(h.book().tasks.find(task => task.id === taskId).status, 'blocked')
+  assert.equal(h.book().tasks.find(task => task.id === taskId).runs[0].status, 'blocked')
   assert.equal(h.notices.length, 0, 'Only DSH delivers the completion notice')
   h.agent.inbox.nextTurn.push({ source: { kind: 'subagent-settled', stopReason: 'error' } })
   await h.stop()
@@ -413,6 +583,13 @@ test('结算先于派遣返回时仅消费一次，同一代理续派不采纳�
   h.agent.inbox.nextTurn.length = 0
   await h.stop()
   assert.equal(h.notices.length, 0)
+  assert.deepEqual(await h.send({ agent: 'fast', message: 'Continue the same task' }), { messageId: 'message-3' })
+  const third = h.deliveries[2].activation
+  assert.equal(h.book().tasks.find(task => task.id === taskId).runs[0].runId, third.run.runId)
+  await third.dispose()
+  await third.end('completed')
+  assert.equal(h.book().tasks.find(task => task.id === taskId).status, 'completed')
+  assert.deepEqual(h.book().tasks[0], old)
   assert.equal(h.api.budget(h.agent.id).used, 1)
 })
 

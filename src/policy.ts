@@ -5,17 +5,19 @@ export const coreCoordinatorTools = [
 ] as const
 
 export const modelDiscoveryTool = 'list_subagent_models'
+export const templateManagementTool = 'nexus_template'
 
-// Full ceiling permitted on a Nexus coordinator (model discovery is exposed conditionally).
-export const coordinatorTools: readonly string[] = [...coreCoordinatorTools, modelDiscoveryTool]
+// Full ceiling; discovery and template management are exposed conditionally.
+export const coordinatorTools: readonly string[] = [...coreCoordinatorTools, modelDiscoveryTool, templateManagementTool]
 
 // Workers coordinate through guarded peer messages and return results through DSH notices.
 // Direct Session delivery would bypass both routes and can wake unrelated workspaces.
 export const coordinatorOnlyTools: readonly string[] = [
   'ask_user_question', 'present', 'subagent', 'subagent_fork',
-  'session_send_message',
+  'session_send_message', templateManagementTool,
 ]
 
-export function allowedCoordinatorTools(includeModelDiscovery: boolean): string[] {
-  return includeModelDiscovery ? [...coreCoordinatorTools, modelDiscoveryTool] : [...coreCoordinatorTools]
+export function allowedCoordinatorTools(includeModelDiscovery: boolean, includeTemplates = false): string[] {
+  return [...coreCoordinatorTools, ...(includeModelDiscovery ? [modelDiscoveryTool] : []),
+    ...(includeTemplates ? [templateManagementTool] : [])]
 }

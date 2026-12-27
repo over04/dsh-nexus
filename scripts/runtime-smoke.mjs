@@ -12,6 +12,7 @@ const sessionsOnly = process.argv.includes('--sessions')
 const communicationOnly = process.argv.includes('--communication')
 const capacityOnly = process.argv.includes('--capacity')
 const experienceOnly = process.argv.includes('--experience')
+let standardProgress = false
 const shell = process.platform === 'win32' ? 'pwsh' : 'bash'
 assert(process.env.DSH_CLI, 'Run with dsh-plugin-tools compat exec --offline')
 const host = createRequire(process.env.DSH_CLI)
@@ -75,9 +76,14 @@ function entries() {
   if (capacityOnly) rows.find(row => row.id === 'subagent').config = { maxActiveSubagents: 1 }
   rows.find(row => row.id === 'subagent-model-selection-settings').config = { enabled: false, allowedModels: [] }
   const standard = rows.find(row => row.id === 'preset-standard').config
+  const groupedControls = standard.plugins.find(row => row.id === 'delegation')?.config?.find(row => row.id === 'tool-subagent-control')
   standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
     ...(experienceOnly ? [`tool-${shell}`] : []),
     ...(communicationOnly ? ['progress-updates', 'tool-subagent-control'] : [])].includes(row.id))
+  if (communicationOnly && groupedControls && !standard.plugins.some(row => row.id === groupedControls.id)) {
+    standard.plugins.push(groupedControls)
+  }
+  standardProgress = standard.plugins.some(row => row.id === 'progress-updates')
   if (sessionsOnly) standard.plugins.push({ id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' })
   if (hasPtc) {
     const ptc = rows.find(row => row.id === 'preset-ptc').config
@@ -480,7 +486,7 @@ async function main() {
   if (capacityOnly) return withHost(verifyCapacity)
   if (communicationOnly) {
     const { verifyCommunication } = await import('./session-smoke.mjs')
-    return withHost((ctx, adapter) => verifyCommunication({ ctx, adapter, createSession, createUserMessage, route, version }))
+    return withHost((ctx, adapter) => verifyCommunication({ ctx, adapter, createSession, createUserMessage, route, version, standardProgress }))
   }
   if (process.argv.includes('--model-http')) {
     const { verifyModelHttp } = await import('./model-http-smoke.mjs')

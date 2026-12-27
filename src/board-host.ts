@@ -9,12 +9,22 @@ import { dispatchTask, emptyTaskBook, runTaskCommand, settleTask } from './tasks
 import { createLiveFeed } from './live.ts'
 import { appendMessage, bindDiscussion, messageTargets } from './discussion.ts'
 import { createMonitor, lastSample } from './monitor.ts'
-import { assembleCard, cardFields } from './delivery.ts'
+import { cardFields, schemaVersion, submitCard } from './delivery.ts'
 import type { Activity } from './activity.ts'
 import type { BoardMessage, BoardSession } from './dashboard.ts'
 import type { Agent, Domain, Host, Serial, StoredActivity, SubagentRunEvent } from './host.ts'
 import type { ProfileLibrary, WorkerRecord } from './shared.ts'
+import type { Template } from './reply.ts'
 import type { TaskBook } from './tasks.ts'
+
+function cardEntry(template: Template) {
+  const { id, name, description } = template
+  return { id, name, description, schemaVersion: schemaVersion(template) }
+}
+
+function cardSpec(template: Template) {
+  return { ...cardEntry(template), mode: template.mode, ...cardFields(template) }
+}
 
 export interface ActiveRun extends SubagentRunEvent {
   parent: Agent
@@ -86,7 +96,7 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
   function directory(id: string, worker: boolean) {
     const { board, templates } = settings(id)
     const cards = templates.filter(card => !worker || card.mode === 'display')
-      .map(({ id, name, description }) => ({ id, name, description }))
+      .map(cardEntry)
     return { phases: board.phases, cards }
   }
   function catalog(id: string, worker = false) {
@@ -298,12 +308,9 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
       if (worker && template.mode === 'interactive') throw new Error('Only the coordinator can use interactive cards')
       return template
     }
-    if (cmd.action === 'read') {
-      const template = resolve(cmd.cardId)
-      return { id: template.id, name: template.name, description: template.description, mode: template.mode, ...cardFields(template) }
-    }
+    if (cmd.action === 'read' && cmd.cardId !== undefined) return cardSpec(resolve(cmd.cardId))
     // A decision can wait across many steps. It must not hold the session write lock.
-    if (cmd.action === 'ask') return JSON.parse(await live.ask(agent, cmd.decision, signal, resolve(cmd.cardId)))
+    if (cmd.action === 'ask') return JSON.parse(await live.ask(agent, cmd.questions ?? cmd.decision, signal, resolve(cmd.cardId)))
     return serial(id, async () => {
       signal.throwIfAborted()
       if (owner(agent) !== parent) throw new Error('Agent is no longer bound to this session')
@@ -322,6 +329,16 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
         return published.filter(row => row.taskId === cmd.taskId && row.authorId === agent.id)
           .map(row => ({ publicationId: row.id, cardId: row.card.template.id, turn: row.turn }))
       }
+      const publicationById = (key: string | undefined) => {
+        const row = published.find(entry => entry.id === key && entry.authorId === agent.id)
+        if (!row) throw new Error('Unknown publication or not its author')
+        return row
+      }
+      if (cmd.action === 'read') {
+        const row = publicationById(cmd.publicationId)
+        assigned(row.taskId)
+        return cardSpec(row.card.template)
+      }
       restore(id)
       const activity = snapshot(id)
       // Keep historical intervals in the session, not in new cards after phases are disabled.
@@ -330,15 +347,11 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
         activity.durations = {}
         activity.events = activity.events.filter(event => !event.phase)
       }
-      const fields = { ...(cmd.title && { title: cmd.title }), ...(cmd.summary && { summary: cmd.summary }),
-        ...(cmd.reason && { reason: cmd.reason }) }
-      const contents = { sections: cmd.sections }
       if (cmd.action === 'deliver') {
         if (awaiting()) throw new Error('Review outstanding completion notices before delivery. End your turn if only waiting remains.')
-        return assembleCard(resolve(cmd.cardId), contents, activity, { ...workData(titleOf(parent, book), book, activity), ...fields })
+        return submitCard(resolve(cmd.cardId), cmd, activity, workData(titleOf(parent, book), book, activity))
       }
-      const prior = cmd.action === 'update' ? published.find(row => row.id === cmd.publicationId && row.authorId === agent.id) : undefined
-      if (cmd.action === 'update' && !prior) throw new Error('Unknown publication or not its author')
+      const prior = cmd.action === 'update' ? publicationById(cmd.publicationId) : undefined
       const task = assigned(cmd.action === 'publish' ? cmd.taskId : prior!.taskId)
       const template = cmd.action === 'publish' ? resolve(cmd.cardId) : prior!.card.template
       const events = activity.events.filter(e => e.taskId === task.id)
@@ -349,7 +362,7 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
         return changes.length ? [{ ...row, changes }] : []
       })
       const work = workData(task.title, { ...book, tasks: [task], history }, scoped)
-      const card = assembleCard(template, contents, scoped, { ...work, status: task.status, summary: task.note, ...fields })
+      const card = submitCard(template, cmd, scoped, { ...work, status: task.status, summary: task.note })
       const publication = { id: prior?.id ?? randomUUID(), authorId: agent.id, taskId: task.id, turn: rootTurn(parent), card }
       await cards.put(id, [...published.filter(row => row.id !== publication.id), publication])
       live.changed(id)

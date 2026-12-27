@@ -80,6 +80,11 @@ function question(input: Record<string, unknown>): DecisionQuestion {
 
 // Only the host can supply a request id or form. Related questions cannot nest.
 export function decisionInput(value: unknown): DecisionInput {
+  if (Array.isArray(value)) {
+    if (!value.length || value.length > maxRelated + 1) throw new Error(`Provide 1–${maxRelated + 1} questions`)
+    const [first, ...related] = value
+    return decisionInput({ ...fields(first, questionKeys, 'question'), ...(related.length ? { related } : {}) })
+  }
   const input = fields(value, [...questionKeys, 'related'], 'decision')
   const first = question(input)
   if (input.related === undefined) return first

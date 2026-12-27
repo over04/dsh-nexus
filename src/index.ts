@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
@@ -16,14 +17,18 @@ import { choice, maxResultLength, openStorage } from './storage.ts'
 import { createBoardHost, lastObservation } from './board-host.ts'
 import type { ActiveRun } from './board-host.ts'
 import { cardTool } from './card-tool.ts'
-import { bindPeerMessages, bindWorkerPrompt } from './communication.ts'
+import { bindPeerMessages, bindWorkerPrompt, sendMessageTool } from './communication.ts'
 import { startWorker } from './activation.ts'
 import { taskTool } from './task-tool.ts'
-import { validateDispatch } from './tasks.ts'
+import { templateCommand } from './template-tool.ts'
+import { validateContinuation, validateDispatch } from './tasks.ts'
 import { bindTimelineIsolation } from './timeline.ts'
 
 export const name = 'dsh-nexus'
 export const inject = ['agents', 'agentPresets', 'tools', 'subagents', 'sessionProjections', 'storageDomain', 'connection']
+export const Config = z.strictObject({
+  allowTemplateManagement: z.boolean().default(false).describe('Allow Nexus main agents to manage the global card template library.'),
+}).prefault({})
 
 const maxStoredWorkers = 32
 
@@ -85,8 +90,13 @@ function bindAll(...installers: (() => () => void)[]) {
 }
 
 const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
+const editFailure = (error: string, status: number) => ({ error, status })
+type EditResult = { snapshot: Snapshot & { library: ProfileLibrary } } | ReturnType<typeof editFailure>
+const editReply = (result: EditResult) => 'error' in result ? reply({ error: result.error }, result.status) : reply(result.snapshot)
 
-export async function apply(ctx: Host) {
+export async function apply(ctx: Host, config?: z.input<typeof Config>) {
+  let allowTemplateManagement = config?.allowTemplateManagement === true
+  ctx.effect(() => () => { allowTemplateManagement = false })
   const windows = await ctx.sessionProjections.register(contextWindows)
   const data = await openStorage(ctx.storageDomain)
   const saved = data.table('sessions')
@@ -107,6 +117,11 @@ export async function apply(ctx: Host) {
     runId?: string; settlement?: Settlement; committed?: Promise<void>
   }
   const startingChildren = new Map<string, Launch>()
+  interface Continuation {
+    parent: Agent; cancel: AbortController; run?: ActiveRun; startedAt?: number; settlement?: Settlement; messageId?: string
+  }
+  const continuing = new Map<string, Continuation>()
+  const deliveryScope = new AsyncLocalStorage<Continuation>()
   function workerCount(parentId: string) {
     let count = 0
     for (const run of liveWorkers.values()) if (run.parentSessionId === parentId) count++
@@ -209,11 +224,12 @@ export async function apply(ctx: Host) {
     return models.filter(route => !contains(unavailable, route))
   }
 
+  const canManageTemplates = (agent: Agent) => allowTemplateManagement && isNexus(agent)
   function desiredTools(agent: Agent): string[] {
-    return allowedCoordinatorTools(effectiveModels(agent).length > 1)
+    return allowedCoordinatorTools(effectiveModels(agent).length > 1, canManageTemplates(agent))
   }
 
-  function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot {
+  function snapshotOf(current: Choice, presets: Snapshot['presets'], book: ProfileLibrary, agent?: Agent): Snapshot & { library: ProfileLibrary } {
     return {
       ...configOf(current), profileId: current.profileId ?? initialProfileId, library: book,
       ...(agent ? { dispatchCount: current.dispatchCount ?? 0 } : {}),
@@ -270,20 +286,72 @@ export async function apply(ctx: Host) {
     return current
   })
 
-  async function updateLedger(
+  async function writeLedger(
     parentId: string, id: string, runId: string | undefined, start: boolean,
     mutate: (previous?: WorkerRecord) => WorkerRecord | undefined, taskId?: string,
   ): Promise<void> {
-    await serial(parentId, async () => {
-      const existing = saved.get(parentId)
-      if (!existing) return
-      const rows = existing.workers ?? []
-      const record = mutate(rows.find(row => row.id === id))
-      if (!record) return
-      const workers = [...rows.filter(row => row.id !== id), record]
-      const next = choice.parse({ ...existing, workers: trimWorkers(workers) })
-      await saved.put(parentId, next)
-      await dashboard.recordWorker(parentId, record, runId, start, taskId)
+    const existing = saved.get(parentId)
+    if (!existing) return
+    const rows = existing.workers ?? []
+    const record = mutate(rows.find(row => row.id === id))
+    if (!record) return
+    const workers = [...rows.filter(row => row.id !== id), record]
+    const next = choice.parse({ ...existing, workers: trimWorkers(workers) })
+    await saved.put(parentId, next)
+    await dashboard.recordWorker(parentId, record, runId, start, taskId)
+  }
+
+  function updateLedger(...args: Parameters<typeof writeLedger>) {
+    return serial(args[0], () => writeLedger(...args))
+  }
+
+  async function sendMessage(parent: Agent, address: string, message: string, signal: AbortSignal, taskId?: string) {
+    signal.throwIfAborted()
+    if (!isNexus(parent)) throw new Error('Only the Nexus coordinator can use this registration')
+    const target = await ctx.subagents.resolveName(parent, address, signal)
+    const content = [{ type: 'text' as const, text: message }]
+    if (taskId === undefined) return ctx.subagents.sendMessage(parent, target, content, { signal })
+
+    // Hold the task book stable until the native receipt. Lifecycle edges can still arrive;
+    // only the activation created by this delivery is staged, without making a durable change.
+    return serial(parent.id, async () => {
+      signal.throwIfAborted()
+      if (coordinator(parent.id) !== parent) throw new Error('Session unavailable')
+      const book = dashboard.bookOf(parent.id)
+      const prior = saved.get(parent.id)?.workers?.find(row => row.id === target)
+      if (target === parent.id || (!prior && !Object.hasOwn(book.agentNames ?? {}, target))) {
+        throw new Error('Select an existing worker in this Nexus session')
+      }
+      if (ctx.agents.get(target) || liveWorkers.has(target) || startingChildren.has(target)) {
+        throw new Error('Target worker is running or has not finished settling')
+      }
+      const task = validateContinuation(book, taskId, target)
+      const pending: Continuation = { parent, cancel: new AbortController() }
+      continuing.set(target, pending)
+      content.push({ type: 'text', text: `Nexus task ID: ${task.id}` })
+      let accepted = false
+      try {
+        const deliverySignal = AbortSignal.any([signal, pending.cancel.signal])
+        const messageId = await deliveryScope.run(pending, () => ctx.subagents.sendMessage(parent, target, content, { signal: deliverySignal }))
+        accepted = true
+        const { run, startedAt, settlement } = pending
+        if (!run || startedAt === undefined || pending.messageId !== messageId) throw new Error('Message delivered but no matching task activation was recorded')
+        await writeLedger(parent.id, target, run.runId, true, () => ({
+          id: target, name: run.name, label: task.title, startedAt, status: 'running',
+          ...(prior?.route && { route: prior.route }), ...(prior?.reasoningEffort && { reasoningEffort: prior.reasoningEffort }),
+          ...settlement,
+        }), task.id)
+        // Settlement may have arrived while the durable write was in flight.
+        if (!settlement && pending.settlement) await writeLedger(parent.id, target, run.runId, false, previous =>
+          previous?.status === 'running' ? { ...previous, ...pending.settlement } : undefined)
+        return messageId
+      } finally {
+        continuing.delete(target)
+        if (!accepted && pending.run && liveWorkers.get(target) === pending.run) {
+          liveWorkers.delete(target)
+          detachWorker(pending.run.child)
+        }
+      }
     })
   }
 
@@ -313,6 +381,9 @@ export async function apply(ctx: Host) {
   function detachCoordinator(agent: Agent) {
     const binding = coordinators.get(agent)
     if (!binding) return
+    for (const pending of continuing.values()) {
+      if (pending.parent === agent) pending.cancel.abort(new Error('Nexus coordinator is no longer available'))
+    }
     for (const run of liveWorkers.values()) {
       if (run.parent === agent) void endWorker({ ...run, stopReason: 'aborted' })?.catch(() => {
         // A failed final write is reconciled on the next open.
@@ -348,6 +419,7 @@ export async function apply(ctx: Host) {
 
   function bindCoordinatorLoop(agent: Agent) {
     return bindAll(
+      () => agent.ctx.tools.register(sendMessageTool(sendMessage)),
       () => bindRequestTools(agent, () => desiredTools(agent)),
       () => bindContextWindow(agent, windows),
       () => bindTimelineIsolation(agent),
@@ -450,23 +522,24 @@ export async function apply(ctx: Host) {
     if ((await Promise.all(check.map(listed))).includes(false)) return 'models'
   }
 
-  async function edit(current: Choice, presets: Snapshot['presets'], change: Mutation | undefined, signal: AbortSignal, agent?: Agent) {
+  async function edit(current: Choice, presets: Snapshot['presets'], change: Mutation | undefined, signal: AbortSignal,
+    { agent, templateCaller }: { agent?: Agent; templateCaller?: Agent } = {}): Promise<EditResult> {
     const raw = data.global.get()
     const book = readLibrary(raw, presets)
-    if (!change) return reply(snapshotOf(current, presets, book, agent))
+    if (!change) return { snapshot: snapshotOf(current, presets, book, agent) }
     const profileId = current.profileId ?? initialProfileId
     if (change.revision !== current.revision || (change.profileId !== undefined && change.profileId !== profileId)
-      || (change.libraryRevision !== undefined && change.libraryRevision !== book.revision)) return reply({ error: 'stale' }, 409)
+      || (change.libraryRevision !== undefined && change.libraryRevision !== book.revision)) return editFailure('stale', 409)
     const update = editProfile(book, profileId, current, change)
-    if (typeof update === 'string') return reply({ error: update }, update === 'stale' ? 409 : 422)
+    if (typeof update === 'string') return editFailure(update, update === 'stale' ? 409 : 422)
     const next = update.config
     const changesMode = change.preset !== undefined || next.preset !== current.preset
-    if (agent && changesMode && locked(agent)) return reply({ error: 'locked' }, 409)
+    if (agent && changesMode && locked(agent)) return editFailure('locked', 409)
     if ((changesMode || change.profile?.kind === 'use' || !next.preset) && !presets.some(p => p.id === next.preset)) {
-      return reply({ error: 'preset' }, 422)
+      return editFailure('preset', 422)
     }
     const problem = await validateModels(current, next, change, signal)
-    if (problem) return reply({ error: problem }, 422)
+    if (problem) return editFailure(problem, 422)
     const candidate = choice.parse({
       ...next, profileId: update.profileId, revision: current.revision + 1,
       ...(current.dispatchCount !== undefined ? { dispatchCount: current.dispatchCount } : {}),
@@ -474,9 +547,11 @@ export async function apply(ctx: Host) {
     })
     // Only the short commit uses the shared lock. Capability checks above may take time.
     return serial(preferenceWrites, async () => {
-      if (signal.aborted || (agent && (ctx.agents.get(agent.id) !== agent || !isNexus(agent)))) return reply({ error: 'session' }, 409)
-      if (agent && changesMode && locked(agent)) return reply({ error: 'locked' }, 409)
-      if (data.global.get() !== raw) return reply({ error: 'stale' }, 409)
+      if (signal.aborted || (agent && !isNexus(agent)) || (templateCaller && !canManageTemplates(templateCaller))) {
+        return editFailure('session', 409)
+      }
+      if (agent && changesMode && locked(agent)) return editFailure('locked', 409)
+      if (data.global.get() !== raw) return editFailure('stale', 409)
       try {
         if (agent) {
           await saved.put(agent.id, candidate)
@@ -489,7 +564,7 @@ export async function apply(ctx: Host) {
         }
       } catch {
         if (agent) await saved.put(agent.id, current)
-        return reply({ error: 'storage' }, 503)
+        return editFailure('storage', 503)
       }
       if (agent && (change.models !== undefined || change.profile?.kind === 'use')) {
         missing.set(agent, (missing.get(agent) ?? []).filter(route => contains(candidate.models, route)))
@@ -499,8 +574,42 @@ export async function apply(ctx: Host) {
         if (!isDeepStrictEqual(current.board?.phases, candidate.board?.phases)) dashboard.closeMissingPhases(agent.id)
         live.changed(agent.id)
       }
-      return reply(snapshotOf(candidate, presets, update.library, agent))
+      return { snapshot: snapshotOf(candidate, presets, update.library, agent) }
     })
+  }
+
+  async function manageTemplates(agent: Agent, input: unknown, signal: AbortSignal) {
+    function requireCoordinator() {
+      signal.throwIfAborted()
+      if (!canManageTemplates(agent)) throw new Error('Only an authorized Nexus coordinator can manage card templates')
+    }
+    requireCoordinator()
+    const cmd = templateCommand.parse(input)
+    if (cmd.action === 'list' || cmd.action === 'read') {
+      const { revision, templates = [] } = readLibrary(data.global.get(), [])
+      if (cmd.action === 'list') return { revision, templates: templates.map(({ id, name, description, mode }) => ({ id, name, description, mode })) }
+      const template = templates.find(row => row.id === cmd.id)
+      if (!template) throw new Error('Unknown card template. List the current library.')
+      return { revision, template }
+    }
+
+    const presets = await roster()
+    requireCoordinator()
+    const book = readLibrary(data.global.get(), presets)
+    const row = profileById(book)!
+    const change = { profileId: row.id, revision: cmd.revision, libraryRevision: cmd.revision,
+      ...(cmd.action === 'save' ? { saveTemplate: cmd.template } : { deleteTemplate: cmd.id }) }
+    // A template caller must still own the coordinator at commit, but never writes a session snapshot.
+    const result = await edit({ ...configOf(row), profileId: row.id, revision: book.revision }, presets, change, signal, { templateCaller: agent })
+    if ('error' in result) {
+      signal.throwIfAborted()
+      if (result.error === 'stale') throw new Error('Template library revision conflict. List or read before retrying.')
+      if (result.error === 'session') throw new Error('Only an authorized Nexus coordinator can manage card templates')
+      if (result.error === 'duplicate') throw new Error('Card template name is already in use')
+      if (result.error === 'invalid') throw new Error('Unknown card template. List the current library.')
+      throw new Error(`Could not save the card template library: ${result.error}`)
+    }
+    return { revision: result.snapshot.library.revision, id: cmd.action === 'save' ? cmd.template.id : cmd.id }
   }
 
   ctx.connection.fetch.register({
@@ -520,7 +629,7 @@ export async function apply(ctx: Host) {
           const selected = profileById(book, change?.profileId ?? params.get('profileId') ?? book.defaultId)
           if (change && !selected) return reply({ error: 'stale' }, 409)
           const row = selected ?? profileById(book)!
-          return await edit({ ...configOf(row), profileId: row.id, revision: book.revision }, presets, change, request.signal)
+          return editReply(await edit({ ...configOf(row), profileId: row.id, revision: book.revision }, presets, change, request.signal))
         }
         const key = id.parse(change ? change.sessionId : params.get('sessionId'))
         // The browser catalog omits inputModalities. This read is optional, independent of settings and
@@ -554,7 +663,7 @@ export async function apply(ctx: Host) {
           const current = await bind(agent, presets)
           if (ctx.agents.get(key) !== agent || !isNexus(agent)) return reply({ error: 'session' }, 409)
           syncCoordinator(agent)
-          return edit(current, presets, change, request.signal, agent)
+          return editReply(await edit(current, presets, change, request.signal, { agent }))
         })
       } catch (error) {
         return error instanceof z.ZodError || error instanceof SyntaxError ? reply({ error: 'invalid' }, 400) : reply({ error: 'unavailable' }, 503)
@@ -594,6 +703,7 @@ export async function apply(ctx: Host) {
 
   const dispatch: Dispatch = {
     catalog: dashboard.catalog,
+    ...(allowTemplateManagement && { template: manageTemplates }),
     canRender: live.canRender,
     async tasks(agent, input, signal) {
       signal.throwIfAborted()
@@ -722,6 +832,20 @@ export async function apply(ctx: Host) {
     if (syncingMasks) return
     for (const agent of [...coordinators.keys()]) syncCoordinator(agent, true)
   })
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    const pending = continuing.get(agent.id)
+    if (pending?.run?.child !== agent || pending.messageId) return
+    if (deliveryScope.getStore() === pending && message && typeof message === 'object' && 'id' in message
+      && typeof message.id === 'string' && 'source' in message && message.source && typeof message.source === 'object') {
+      const source = message.source
+      if ('kind' in source && source.kind === 'agent-message' && 'form' in source && source.form === 'relay'
+        && 'senderSessionId' in source && source.senderSessionId === pending.parent.id) {
+        pending.messageId = message.id
+        return
+      }
+    }
+    pending.cancel.abort(new Error('Target worker received unrelated work before delivery'))
+  })
   ctx.on('subagent/start', (info: SubagentRunEvent) => {
     const { id, parentSessionId: parentId, runId } = info
     if (!runId || info.local === false || id === parentId) return
@@ -738,7 +862,19 @@ export async function apply(ctx: Host) {
     // A replacement Agent is a new residency. Settle the missing edge before its new assignment.
     const interrupted = displaced && endWorker({ ...displaced, stopReason: 'aborted' })
     const startedAt = Date.now()
-    liveWorkers.set(id, { ...info, parent, child, name })
+    const run: ActiveRun = { ...info, parent, child, name }
+    liveWorkers.set(id, run)
+    const continuation = continuing.get(id)
+    if (continuation?.parent === parent && continuation === deliveryScope.getStore()) {
+      continuation.run = run
+      continuation.startedAt = startedAt
+      if (child.status !== 'idle' || child.inbox?.nextStep.length || child.inbox?.nextTurn.length) {
+        continuation.cancel.abort(new Error('Target worker already has work'))
+      }
+      syncWorker(child)
+      return
+    }
+    continuation?.cancel.abort(new Error('Target worker started another activation'))
     syncWorker(child)
     if (pending && !pending.runId) {
       pending.startedAt = startedAt
@@ -764,6 +900,11 @@ export async function apply(ctx: Host) {
     const settlement: Settlement = {
       status, endedAt: Date.now(), ...closingText(info.lastAssistantMessage),
       ...(status === 'aborted' ? { superseded: true } : {}),
+    }
+    const continuation = continuing.get(info.id)
+    if (continuation?.run === run) {
+      continuation.settlement = settlement
+      return
     }
     const pending = startingChildren.get(info.id)
     if (pending?.runId === info.runId) {

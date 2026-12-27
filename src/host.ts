@@ -58,6 +58,7 @@ export interface Activation {
 export interface Dispatch {
   catalog(sessionId: string): string
   card(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
+  template?(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
   canRender(sessionId: string): boolean
   budget(sessionId: string): { limit?: number; used: number }
   start(agent: Agent, job: Assignment, signal: AbortSignal): Promise<Activation>
@@ -121,6 +122,8 @@ interface NexusHost {
     prompt?: unknown
     rootOf(agent: Agent): Agent
     namesOf(agent: Agent): { self: string; parent?: string }
+    resolveName(agent: Agent, name: string, signal: AbortSignal): Promise<string>
+    sendMessage(agent: Agent, target: string, content: { type: 'text'; text: string }[], options: { signal: AbortSignal }): Promise<string>
     resolveMaxDepth(): number | undefined
     startActivation(options: {
       provider: 'spawn'; parent: Agent; agentPreset: string; signal: AbortSignal; label: string; name?: string

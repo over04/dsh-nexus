@@ -1,5 +1,31 @@
 import type { Agent, Host, ToolRun } from './host'
 
+export function sendMessageTool(send: (agent: Agent, target: string, message: string, signal: AbortSignal, taskId?: string) => Promise<string>) {
+  return {
+    name: 'send_message', host: 'independent' as const,
+    description: 'Send a message to another agent. A working agent receives it at its next step; an idle agent starts a new turn. Returns delivery confirmation.',
+    parameters: { type: 'object', additionalProperties: false, required: ['agent', 'message'], properties: {
+      agent: { type: 'string', description: 'The name or session ID of another agent, as shown by list_agents.' },
+      message: { type: 'string', description: 'The message to deliver.' },
+      task_id: { type: 'string', minLength: 1, maxLength: 2048,
+        description: 'Bind an idle worker to this open task. Assign the task to the worker with nexus_tasks first.' },
+    } },
+    isConcurrencySafe: () => false,
+    output: {
+      schema: { type: 'object', additionalProperties: false, required: ['messageId'], properties: { messageId: { type: 'string' } } },
+      render: (input: unknown) => [{ type: 'text' as const, text: `message delivered to agent ${input && typeof input === 'object' && 'agent' in input ? input.agent : ''}` }],
+    },
+    async execute(input: unknown, run: ToolRun) {
+      if (!run.agent) throw new Error('send_message requires a calling agent')
+      if (!input || typeof input !== 'object' || !('agent' in input) || typeof input.agent !== 'string'
+        || !('message' in input) || typeof input.message !== 'string') throw new Error('Expected an agent and message')
+      const taskId = 'task_id' in input ? input.task_id : undefined
+      if (taskId !== undefined && (typeof taskId !== 'string' || !taskId.trim() || taskId.length > 2048)) throw new Error('Invalid task_id')
+      return { messageId: await send(run.agent, input.agent, input.message, run.signal, taskId) }
+    },
+  }
+}
+
 // The host delivers one completion notice per activation to the coordinator.
 export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], catalog?: () => string) {
   const prompt = agent.ctx.systemPrompt
@@ -52,6 +78,7 @@ export function bindPeerMessages(
 
   function check(sender: Agent, rootId: string, run: ToolRun) {
     const args = run.arguments
+    if (args && typeof args === 'object' && 'task_id' in args) return 'Only the coordinator can bind a task.'
     const to = args && typeof args === 'object' && 'agent' in args ? args.agent : undefined
     if (to === 'lead' || to === rootId) return 'Return results or critical decisions in your final reply.'
     if (typeof to !== 'string' || !to || to === sender.id) return 'Message an active peer only.'

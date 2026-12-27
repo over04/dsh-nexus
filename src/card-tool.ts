@@ -1,20 +1,25 @@
 import { z } from 'zod'
 import { isCard, plainReply } from './card-data.ts'
-import { decisionSchema } from './decision.ts'
-import { sectionSchema } from './delivery.ts'
+import { maxRelated } from './decision-types.ts'
 import type { Dispatch, PresetContext } from './host.ts'
 import { record } from './templates.ts'
 
 const id = z.string().trim().min(1).max(1024)
 const text = z.string().trim().min(1).max(4000).optional()
-const content = { title: text, summary: text, reason: text, sections: z.array(z.unknown()).max(12).default([]) }
+const workFields = { title: text, summary: text, reason: text }
+const data = z.strictObject({ ...workFields, sections: z.record(z.string(), z.unknown()).optional() })
+const content = { data: data.optional(), ...workFields, sections: z.array(z.unknown()).max(12).optional() }
+const oneContent = (cmd: { data?: unknown; title?: unknown; summary?: unknown; reason?: unknown; sections?: unknown }) =>
+  cmd.data === undefined || [cmd.title, cmd.summary, cmd.reason, cmd.sections].every(value => value === undefined)
 export const cardCommand = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list'), taskId: id.optional() }),
-  z.strictObject({ action: z.literal('read'), cardId: id }),
-  z.strictObject({ action: z.literal('publish'), cardId: id, taskId: id, ...content }),
-  z.strictObject({ action: z.literal('update'), publicationId: id, ...content }),
-  z.strictObject({ action: z.literal('ask'), cardId: id, decision: z.unknown() }),
-  z.strictObject({ action: z.literal('deliver'), cardId: id, ...content }),
+  z.strictObject({ action: z.literal('read'), cardId: id.optional(), publicationId: id.optional() })
+    .refine(cmd => Boolean(cmd.cardId) !== Boolean(cmd.publicationId), 'Specify one card or publication ID'),
+  z.strictObject({ action: z.literal('publish'), cardId: id, taskId: id, ...content }).refine(oneContent, 'Do not mix data and legacy fields'),
+  z.strictObject({ action: z.literal('update'), publicationId: id, ...content }).refine(oneContent, 'Do not mix data and legacy fields'),
+  z.strictObject({ action: z.literal('ask'), cardId: id, questions: z.array(z.unknown()).min(1).max(maxRelated + 1).optional(),
+    decision: z.unknown().optional() }).refine(cmd => (cmd.questions === undefined) !== (cmd.decision === undefined), 'Provide questions only'),
+  z.strictObject({ action: z.literal('deliver'), cardId: id, ...content }).refine(oneContent, 'Do not mix data and legacy fields'),
 ])
 
 type Tool = Parameters<PresetContext['tools']['register']>[0]
@@ -32,15 +37,16 @@ export function cardTool(dispatch: Dispatch, worker = false): Tool {
   const string = { type: 'string' }
   return {
     name: 'nexus_card', host: 'independent',
-    description: 'List cards, read fields, or publish and update your task cards. Measured fields are automatic.' +
+    description: 'List configured cards; read the selected template or publication before filling it.' +
       (worker ? '' : ' Never use cards to request system permissions.'),
     parameters: { type: 'object', required: ['action'], additionalProperties: false, properties: {
       action: { type: 'string', enum: actions },
-      cardId: { ...string, description: 'Configured card ID. Required except for list and update.' },
-      taskId: { ...string, description: 'Required to publish; with list, show your publications for the task.' },
-      publicationId: { ...string, description: 'Update: published ID; send all replacement fields.' },
-      title: string, summary: string, reason: string, sections: sectionSchema,
-      ...(!worker && { decision: decisionSchema }),
+      cardId: { ...string, description: worker ? 'Template ID from list: read or publish.' : 'Template ID from list: read, publish, ask or deliver.' },
+      taskId: { ...string, description: 'Publish target, or list your publications for this task.' },
+      publicationId: { ...string, description: 'Read or update your published snapshot.' },
+      data: { type: 'object', description: 'Display fields from read; update replaces all content.' },
+      ...(!worker && { questions: { type: 'array', items: { type: 'object' }, minItems: 1, maxItems: maxRelated + 1,
+        description: 'Ask using the spec from read: primary question first, then related questions.' } }),
     } },
     isConcurrencySafe: () => false,
     output: {

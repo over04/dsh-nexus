@@ -35,6 +35,8 @@ test('工具复用宿主身份和取消信号，不接受会话、轮次或身�
   assert.equal(tool.host, 'independent')
   assert.equal(tool.isConcurrencySafe(), false)
   assert.equal(tool.parameters.additionalProperties, false)
+  assert.match(tool.parameters.properties.action.description, /list, history, create/)
+  assert.equal(tool.parameters.properties.action.enum, undefined)
   assert.equal(tool.parameters.properties.phase.type, 'string')
   assert.equal(tool.parameters.properties.phase.anyOf, undefined)
   await assert.rejects(tool.execute({ action: 'list' }, { signal: run.signal }), /live Nexus/)
@@ -45,10 +47,19 @@ test('工具复用宿主身份和取消信号，不接受会话、轮次或身�
   }
   const value = await tool.execute(input, run)
   assert.deepEqual(tool.output.render(input, value), [{ type: 'text', text: value }])
-  const view = JSON.parse(await tool.execute({ action: 'list' }, run))
+  const call = async input => JSON.parse(await tool.execute(input, run))
+  const view = await call({ action: 'list' })
   assert.equal(view.revision, 1)
   assert.equal(view.agentNames[a.id], a.name)
-  assert.equal(view.tasks[0].id, JSON.parse(value).changes[0].id)
+  const [{ id, version }] = view.tasks
+  assert.deepEqual(JSON.parse(value), { revision: 1, changes: [{ id, version }] })
+  assert.deepEqual(await call({ action: 'split', id, revision: 1, parts: ['左', '右'] }), { revision: 2, changes: [
+    { id, version: 2 }, { id: 'alpha:2', version: 1 }, { id: 'alpha:3', version: 1 },
+  ] })
+  assert.deepEqual(await call({ action: 'update', id: 'alpha:2', version: 1, note: '以独立用例验证' }),
+    { revision: 3, changes: [{ id: 'alpha:2', version: 2 }] })
+  assert.equal((await call({ action: 'list', id: 'alpha:2' })).tasks[0].note, '以独立用例验证')
+  assert.deepEqual(await call({ action: 'history', from: 0 }), await call({ action: 'diff', from: 0 }))
   for (const actor of [{ ...root, sessionId: 'beta' }, { ...root, agentId: 'id-z' }]) {
     assert.throws(() => runTaskCommand(book, actor, { action: 'list' }), /session/)
   }
@@ -108,6 +119,10 @@ test('分支读取只返回本次授权内的任务和备注，移交从列表�
   for (const key of [goalId, moved]) assert.throws(() => query(alice, { action: 'list', id: key }), /Unknown task/)
   assert.deepEqual(query(alice, { action: 'history' }).history.map(row => row.ids), [[id, keep], [id]])
   assert.equal(query(alice, { action: 'history', id: moved }).total, 0)
+  for (const actor of [alice, bob, root]) for (const input of [
+    { action: 'snapshot', revision: old }, { action: 'snapshot', turn: 1 },
+    { action: 'diff', from: old }, { action: 'diff', from: assigned, to: old, limit: 1 },
+  ]) assert.deepEqual(query(actor, { ...input, action: 'history' }), query(actor, input))
   assert.deepEqual(query(alice, { action: 'snapshot', revision: old }).tasks.map(t => t.id), [id, keep])
   assert.equal(query(alice, { action: 'diff', from: old, to: assigned }).total, 0)
   assert.equal(query(bob, { action: 'snapshot', revision: old }).total, 0)
@@ -221,8 +236,12 @@ test('历史快照与差异按主会话轮次回读，支持分页与跨轮重�
   book = write(book, { action: 'update', id, phase: '验证结果', progress: 75, status: 'running' }, next)
   const query = input => runTaskCommand(book, next, input).result
   assert.deepEqual(query({ action: 'snapshot', turn: 1 }).tasks, first.tasks)
-  assert.deepEqual(query({ action: 'snapshot', revision: 0 }).tasks, [])
-  assert.throws(() => query({ action: 'snapshot', turn: 3 }))
+  assert.deepEqual(query({ action: 'history', revision: 0 }).tasks, [])
+  assert.throws(() => query({ action: 'history', turn: 3 }), /Unknown turn/)
+  assert.throws(() => query({ action: 'history', turn: 1, revision: 0 }), /either turn or revision/)
+  for (const selectors of [{ from: 0, revision: 1 }, { to: 1 }, { turn: 1, id }]) {
+    assert.throws(() => query({ action: 'history', ...selectors }))
+  }
   const page = query({ action: 'history', id, limit: 1 })
   assert.equal(page.history[0].revision, 4)
   assert.equal(query({ action: 'history', offset: page.nextOffset }).history[0].action, 'reopen')

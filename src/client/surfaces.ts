@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { maxMessageLength } from '../dashboard.ts'
 import { cardFromMeta, isCard } from '../card-data.ts'
 import type { ReplyCard } from '../reply.ts'
-import { record } from '../templates.ts'
+import { record, unknownCardMessage } from '../templates.ts'
 import { presetId } from '../shared.ts'
 import { createBoard } from './board.ts'
 import { createCard } from './cards.ts'
@@ -275,8 +275,13 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
   })
   const tool = 'tool.call.toolview'
   ctx.slots.inject(tool, () => ctx.slots.register({ name: tool, key: 'nexus_card', locale },
-    function Tool({ block, t }: { block: { isError?: boolean }; t: Translate }) {
-      return block.isError ? h('span', { className: 'nexus-field-error' }, t('invalid')) : null
+    function Tool({ block, t }: { block: { isError?: boolean; content?: readonly unknown[] }; t: Translate }) {
+      if (!block.isError) return null
+      // The Host puts the thrown message in a text block, including for nested program calls.
+      const reason = block.content?.flatMap(row => record(row) && row.type === 'text' && typeof row.text === 'string' ? [row.text] : [])
+        .join('\n').trim().replace(/^Error:\s*/, '')
+      const message = reason === unknownCardMessage ? t('cardToolMissing') : reason || t('cardToolFailed')
+      return h('span', { className: 'nexus-field-error', role: 'alert' }, message)
     }))
   return function BoardEntry(props: EntryProps) { return h(Live, { ...props, seat: 'trigger' }) }
 }

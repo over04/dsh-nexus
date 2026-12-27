@@ -388,7 +388,9 @@ test('绑定任务按中文阶段名上报，更名和清空立即收尾，不�
   }
   await assert.rejects(report('inspect'), /Unknown phase name/)
   await assert.rejects(report(null))
-  const { changes: [task] } = await report('阅读')
+  const { changes: [receipt] } = await report('阅读')
+  const { tasks: [task] } = await child.task({ action: 'list', id: receipt.id })
+  assert.deepEqual(receipt, { id: task.id, version: task.version })
   assert.equal(task.phase, '阅读')
   assert.match(h.api.catalog('a'), /阅读/)
   await report('阅读')
@@ -441,17 +443,28 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   const call = input => tool.execute(input, { agent: child.agent, signal }).then(JSON.parse)
   const catalog = await call({ action: 'list' })
   assert.deepEqual(catalog.phases, [{ name: '阅读', description: '核实材料' }])
-  assert.deepEqual(catalog.cards, [delivery, progress].map(({ id, name, description }) => ({ id, name, description })))
+  assert.deepEqual(catalog.cards.map(({ schemaVersion, ...entry }) => {
+    assert.match(schemaVersion, /^v1-[a-f0-9]{16}$/)
+    return entry
+  }), [delivery, progress].map(({ id, name, description }) => ({ id, name, description })))
+  assert.deepEqual(JSON.parse(h.api.catalog('a', true).split('\n').at(-1)), catalog)
   const fields = await call({ action: 'read', cardId: delivery.id })
-  assert.deepEqual(fields.sections.map(row => row.id), ['summary', 'points', 'boundary'])
-  assert.deepEqual(Object.keys(fields).sort(), ['description', 'id', 'measured', 'mode', 'name', 'optional', 'sections'])
-  await assert.rejects(call({ action: 'ask', cardId: form.id, decision }), /Unavailable/)
+  assert.deepEqual(fields.data.properties.sections.required, ['summary', 'points', 'boundary'])
+  assert.equal(fields.schemaVersion, catalog.cards[0].schemaVersion)
+  assert.deepEqual(Object.keys(fields).sort(), ['data', 'description', 'id', 'measured', 'mode', 'name', 'schemaVersion'])
+  assert(!('questions' in tool.parameters.properties))
+  const interactive = await h.api.card(a, { action: 'read', cardId: form.id }, signal)
+  assert.deepEqual(interactive.questions.items.required, ['question', 'context', 'options'])
+  assert.deepEqual(interactive.answerFields, [{ name: 'note', kind: 'input', required: false }])
+  await assert.rejects(h.api.card(a, { action: 'ask', cardId: form.id, decision, questions: [decision] }, signal), /Provide questions/)
+  await assert.rejects(call({ action: 'ask', cardId: form.id, questions: [decision] }), /Unavailable/)
   await assert.rejects(h.api.card(child.agent, { action: 'deliver', cardId: progress.id }, signal), /coordinator/)
   await assert.rejects(call({ action: 'read', cardId: form.id }), /coordinator/)
   await assert.rejects(call({ action: 'read', cardId: 'missing' }), /Unknown card/)
-  const args = { action: 'publish', taskId: task.id, cardId: progress.id, summary: '开始核对' }
+  const args = { action: 'publish', taskId: task.id, cardId: progress.id, data: { summary: '开始核对' } }
   await assert.rejects(call({ ...args, taskId: other.id }), /outside/)
-  await assert.rejects(call({ ...args, progress: 90 }))
+  await assert.rejects(call({ ...args, data: { progress: 90 } }))
+  await assert.rejects(call({ ...args, summary: '混合格式' }), /Do not mix data/)
   const { tasks: [assigned] } = await child.task({ action: 'list' })
   await child.task({ action: 'update', id: task.id, version: assigned.version, phase: '阅读', progress: 40 })
   const before = await h.live('a')
@@ -464,8 +477,11 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   assert.equal(initial.card.work.summary, '开始核对')
   assert.deepEqual(initial.card.work.tasks.map(t => t.id), [task.id])
   assert.equal(initial.card.work.phases.counts.阅读, 1)
-  const update = { action: 'update', publicationId, summary: '已核对' }
+  const update = { action: 'update', publicationId, data: { summary: '已核对' } }
+  const read = { action: 'read', publicationId }
   await assert.rejects(h.api.card(a, update, signal), /author/)
+  await assert.rejects(h.api.card(a, read, signal), /author/)
+  assert.equal((await call(read)).schemaVersion, catalog.cards[1].schemaVersion)
   await call(update)
   const after = await h.live('a')
   assert.equal(after.cards.length, 1)
@@ -473,6 +489,7 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   assert.equal((await call({ action: 'list', taskId: task.id }))[0].publicationId, publicationId)
   await h.task(a, { action: 'assign', id: task.id, revision: after.tasks.revision, owners: ['lead'] })
   await assert.rejects(call(update), /outside/)
+  await assert.rejects(call(read), /outside/)
   await assert.rejects(child.task({ action: 'update', phase: '阅读' }), /dispatched task/)
   await child.end('completed')
   await h.close()
@@ -497,20 +514,34 @@ test('空目录不提供默认交付，显式配置后可交付且目录更新�
   }
   assert.equal((await edit({ saveTemplate: delivery }, 0)).status, 200)
   const { id, name: originalName, description } = delivery
-  assert.deepEqual((await listing()).cards, [{ id, name: originalName, description }])
+  const [{ schemaVersion, ...entry }] = (await listing()).cards
+  assert.deepEqual(entry, { id, name: originalName, description })
+  const catalogs = () => [h.api.catalog('a'), h.api.catalog('a', true)]
+  const originalCatalogs = catalogs()
   const task = await h.create(a, '进度')
   await h.task(a, { action: 'update', id: task.id, version: 1, progress: 50, status: 'running' })
   const current = await h.live('a')
   assert.equal(current.templates, undefined)
-  const card = await h.api.card(a, { action: 'deliver', cardId: delivery.id, sections: [{ id: 'summary', text: '进度正常' },
-    ...['points', 'boundary'].map(id => ({ id, items: [{ title: '数据', text: '核实' }] }))] }, signal)
+  const data = { sections: { summary: { text: '进度正常' },
+    ...Object.fromEntries(['points', 'boundary'].map(id => [id, { items: [{ title: '数据', text: '核实' }] }])) } }
+  const card = await h.api.card(a, { action: 'deliver', cardId: id, data }, signal)
+  const { publicationId } = await h.api.card(a, { action: 'publish', taskId: task.id, cardId: id, data }, signal)
   assert.equal(card.work.progress, 50)
   assert.equal(card.work.status, 'running')
   assert.equal(card.work.tasks[0].id, task.id)
   assert.deepEqual(card.work.rounds.map(row => row.turn), [1])
-  const name = '最终验收'
-  assert.equal((await edit({ saveTemplate: { ...delivery, name } }, 1)).status, 200)
-  assert.equal((await h.api.card(a, { action: 'read', cardId: delivery.id }, signal)).name, name)
+  const styled = { ...delivery, ui: [...delivery.ui, { id: 'decoration', type: 'text', text: '仅界面显示' }] }
+  assert.equal((await edit({ saveTemplate: styled }, 1)).status, 200)
+  assert.deepEqual(catalogs(), originalCatalogs)
+  const changed = { ...styled, sections: styled.sections.map(s => s.id === 'summary' ? { ...s, limit: 2 } : s) }
+  assert.equal((await edit({ saveTemplate: changed }, 2)).status, 200)
+  const [rootCatalog, workerCatalog] = catalogs().map(text => JSON.parse(text.split('\n').at(-1)))
+  assert.notEqual(rootCatalog.cards[0].schemaVersion, schemaVersion)
+  assert.equal(rootCatalog.cards[0].schemaVersion, workerCatalog.cards[0].schemaVersion)
+  assert.equal((await h.api.card(a, { action: 'read', cardId: id }, signal)).data.properties.sections.properties.summary.properties.text.maxLength, 2)
+  assert.equal((await h.api.card(a, { action: 'read', publicationId }, signal)).schemaVersion, schemaVersion)
+  await assert.rejects(h.api.card(a, { action: 'deliver', cardId: id, data }, signal), /character limit/)
+  await h.api.card(a, { action: 'update', publicationId, data }, signal)
   assert.equal(card.template.name, delivery.name)
 })
 

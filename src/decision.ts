@@ -154,6 +154,4 @@ const questionSchema = {
   },
 }
 
-export const decisionSchema = { ...questionSchema, properties: { ...questionSchema.properties,
-  related: { type: 'array', minItems: 1, maxItems: maxRelated, items: questionSchema },
-} }
+export const questionsSchema = { type: 'array', minItems: 1, maxItems: maxRelated + 1, items: questionSchema }

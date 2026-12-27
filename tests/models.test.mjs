@@ -162,7 +162,7 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
     id: 's', status: 'running', session: { id: 's', header: {} },
     step: input => input,
     runtimeContext: { project: () => undefined },
-    ctx: { tools: { restrict: () => () => {} }, systemPrompt: { context: () => assert.fail('模型变更不应注册上下文') } },
+    ctx: { tools: { register: () => () => {}, restrict: () => () => {} }, systemPrompt: { context: () => assert.fail('模型变更不应注册上下文') } },
   }
   async function activate(id, name) {
     const register = () => () => {}
@@ -267,7 +267,9 @@ test('设置接口独立保存看板与卡片，目录即时生效且不预选�
   assert.deepEqual(inherited.board, board)
   assert.deepEqual(inherited.library.templates, [template])
   assert.deepEqual(catalog().phases, board.phases)
-  assert.deepEqual(catalog().cards, [{ id: template.id, name: template.name, description: template.description }])
+  const [{ schemaVersion, ...entry }] = catalog().cards
+  assert.match(schemaVersion, /^v1-[a-f0-9]{16}$/)
+  assert.deepEqual(entry, { id: template.id, name: template.name, description: template.description })
   const removed = await applyOk(page, { deleteTemplate: template.id })
   assert.deepEqual(removed.library.templates, [])
   assert.deepEqual(catalog().cards, [])

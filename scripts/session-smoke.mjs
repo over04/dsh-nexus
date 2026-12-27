@@ -71,37 +71,63 @@ function scenarios(ctx, adapter, createUserMessage) {
   return { calls, next, seen, send, clock, children, engine }
 }
 
-async function configureWorker(ctx, agent, route) {
+async function configureWorker(ctx, agent, route, board) {
   const handler = ctx.connection.createSharedFetchHandler('/api')
-  const response = await handler.fetch(new Request('http://localhost/api/nexus/dispatch', {
+  const write = data => handler.fetch(new Request('http://localhost/api/nexus/dispatch', {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ sessionId: agent.id, revision: 0, models: [route] }),
+    body: JSON.stringify({ sessionId: agent.id, ...data }),
   }), ctx.connection.browserPeer)
-  assert.equal(response.status, 200, await response.text())
+  const response = await write({ revision: 0, models: [route] })
+  const settings = await response.json()
+  assert.equal(response.status, 200, JSON.stringify(settings))
+  if (board) {
+    const configured = await write({ revision: settings.revision, libraryRevision: settings.library.revision, board })
+    assert.equal(configured.status, 200, await configured.text())
+  }
 }
 
 // Native tools, delivery, persistence and cold continuation; only model replies are scripted.
-export async function verifyCommunication({ ctx, adapter, createSession, createUserMessage, route, version }) {
+export async function verifyCommunication({ ctx, adapter, createSession, createUserMessage, route, version, standardProgress }) {
+  // Legacy tool masks require every denied global name even in this minimal host.
+  const removePlanningTools = typeof ctx.tools.setRoot === 'function' ? []
+    : ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply'].map(name => ctx.tools.register({
+      name, host: 'independent', description: name, parameters: { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: () => [] }, execute: () => assert.fail('Unexpected planning tool'),
+    }))
   const handle = await createSession(ctx, 'nexus-communication', 'nexus')
   const { agent } = handle
   const reviewReady = Promise.withResolvers()
   const sent = Promise.withResolvers()
   const done = Promise.withResolvers()
   const starts = [], deliveries = [], workerRequests = []
+  const deliveryErrors = []
+  const phase = { name: '复核新任务', description: '检查新任务结果' }
+  const signal = new AbortController().signal
+  const tasks = args => ctx.nexusDispatch.tasks(agent, args, signal)
+  const list = () => tasks({ action: 'list' })
+  let oldTask, newTaskId
   const delegate = (name, prompt, details = {}) => call('subagent', { name, prompt, description: name, ...details })
-  const send = (agent, message) => call('send_message', { agent, message })
+  const send = (agent, message, task_id) => call('send_message', { agent, message, task_id })
   const contains = (messages, value) => messages.some(m => m.content.some(b => b.text === value))
   try {
-    await configureWorker(ctx, agent, route)
+    await configureWorker(ctx, agent, route, { phases: [phase] })
     ctx.on('subagent/start', ({ id }) => starts.push(id))
     ctx.on('tools/result', (run, result) => {
-      if (run.name === 'send_message') deliveries.push([run.arguments.agent, !result.isError])
+      if (run.name !== 'send_message') return
+      deliveries.push([run.arguments.agent, !result.isError])
+      if (result.isError) deliveryErrors.push([run.arguments.agent, result.error?.message])
     })
     let stage = 0, reviewerStep = 0, writerStep = 0
     adapter.respond = async request => {
       if (request.sessionId === agent.id) {
         const received = notices(request)
-        if (stage === 0) { stage++; return delegate('probe', 'Inspect') }
+        if (stage === 0) {
+          const sendTool = request.tools.find(tool => tool.name === 'send_message')
+          assert.equal(sendTool.parameters.properties.task_id.type, 'string')
+          assert(!sendTool.parameters.required.includes('task_id'))
+          stage++
+          return delegate('probe', 'Inspect')
+        }
         if (stage === 1 && contains(received, 'Finding A')) { stage++; return delegate('review', 'Review A') }
         if (stage === 2) {
           await reviewReady.promise
@@ -109,8 +135,14 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
           return delegate('writer', 'Implement A', { verification: 'Review A only', persistent_tests: 'none' })
         }
         if (stage === 3 && contains(received, 'Choose A or B?') && contains(received, 'Reviewed')) {
+          const book = await list()
+          oldTask = book.tasks.find(task => task.title === 'writer')
+          assert.equal(oldTask.status, 'completed')
+          const created = await tasks({ action: 'create', revision: book.revision, title: 'Apply decision' })
+          newTaskId = created.changes[0].id
+          await tasks({ action: 'assign', revision: created.revision, id: newTaskId, owners: ['writer'] })
           stage++
-          return send('writer', 'Choose A')
+          return send('writer', 'Choose A', newTaskId)
         }
         if (stage === 4 && contains(received, 'Done A')) { done.resolve(request); return text('Summary') }
         return finish('stop')
@@ -130,13 +162,23 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
         case 3: return send('probe', 'Wake idle reader')
         case 4: return send('review', 'Check field A')
         case 5: sent.resolve(); return text('Choose A or B?')
+        case 6: {
+          const { tasks } = await list()
+          assert(contains(request.messages, `Nexus task ID: ${newTaskId}`))
+          assert.deepEqual(tasks.find(task => task.id === oldTask.id), oldTask)
+          const active = tasks.find(task => task.id === newTaskId)
+          assert.equal(active.status, 'running')
+          assert.equal(active.runs[0].agentId, request.sessionId)
+          assert.notEqual(active.runs[0].runId, oldTask.runs[0].runId)
+          return call('nexus_tasks', { action: 'update', phase: phase.name })
+        }
         default: return text('Done A')
       }
     }
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text('Implement the change')] }))
     const last = await done.promise
     await agent.whenIdle()
-    assert.deepEqual(deliveries, [['lead', false], [agent.id, false], ['probe', false], ['review', true], ['writer', true]])
+    assert.deepEqual(deliveries, [['lead', false], [agent.id, false], ['probe', false], ['review', true], ['writer', true]], JSON.stringify(deliveryErrors))
     assert.equal(starts.length, 4)
     assert.equal(starts[2], starts[3])
     assert.equal(ctx.nexusDispatch.budget(agent.id).used, 3)
@@ -150,7 +192,14 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     const handler = ctx.connection.createSharedFetchHandler('/api')
     const response = await handler.fetch(new Request('http://localhost/api/nexus/dispatch?view=live&sessionId=' + encodeURIComponent(agent.id)), ctx.connection.browserPeer)
     assert.equal(response.status, 200)
-    const { messages } = await response.json()
+    const { messages, tasks: book, activity } = await response.json()
+    assert.deepEqual(book.tasks.find(task => task.id === oldTask.id), oldTask)
+    const next = book.tasks.find(task => task.id === newTaskId)
+    assert.equal(next.status, 'completed')
+    assert.equal(next.phase, phase.name)
+    assert.deepEqual(next.runs.map(run => [run.agentId, run.status]), [[starts[2], 'completed']])
+    const reports = activity.events.filter(event => event.phase === phase.name)
+    assert.deepEqual(reports.map(event => event.taskId), [newTaskId])
     assert.deepEqual(messages.map(m => [m.from, m.to, m.text]), [
       [starts[2], starts[1], 'Check field A'], [agent.id, starts[2], 'Choose A'],
     ])
@@ -165,15 +214,17 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     const control = await createSession(ctx, 'communication-control', 'standard')
     try {
       const baseline = await ctx.systemPrompt.assemble({ scope: control.agent, agent: control.agent })
-      assert(baseline.sections.some(s => s.name === 'behavior:progress-updates' && s.text))
+      if (standardProgress) assert(baseline.sections.some(s => s.name === 'behavior:progress-updates' && s.text))
       assert(baseline.contexts.some(s => s.name === 'subagent:identity' && s.text.includes('send_message')))
+      assert(!ctx.tools.get('send_message', control.agent).parameters.properties.task_id)
     } finally { await control.dispose() }
-    console.log(`DSH ${version}: 0 progress relays, live peer reached, idle peer rejected, decision resumed the same writer, other presets unchanged.`)
+    console.log(`DSH ${version}: peer rules and normal messages unchanged; the same worker ran, reported phase, and completed only its explicitly assigned next task.`)
   } finally {
     reviewReady.resolve()
     sent.resolve()
     await ctx.subagents.drainDescendants([agent])
     await handle.dispose()
+    for (const remove of removePlanningTools) remove()
   }
 }
 

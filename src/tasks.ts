@@ -3,7 +3,7 @@ import { isPhaseName } from './phases.ts'
 import type { PhaseDefinition } from './phases.ts'
 
 export const taskStatuses = ['pending', 'running', 'blocked', 'completed', 'cancelled'] as const
-export const taskActions = ['list', 'history', 'snapshot', 'diff', 'create', 'update', 'assign', 'split', 'merge', 'reopen'] as const
+export const taskWrites = ['create', 'update', 'assign', 'split', 'merge', 'reopen'] as const
 
 const integer = z.int().check(z.gte(0))
 const positive = z.int().check(z.gte(1))
@@ -254,6 +254,14 @@ const commandSchema = z.discriminatedUnion('action', [
 ])
 type Command = z.infer<typeof commandSchema>
 
+function parseTaskCommand(input: unknown): Command {
+  if (input !== null && typeof input === 'object' && 'action' in input && input.action === 'history') {
+    if ('from' in input || 'to' in input) return commandSchema.parse({ ...input, action: 'diff' })
+    if ('revision' in input || 'turn' in input) return commandSchema.parse({ ...input, action: 'snapshot' })
+  }
+  return commandSchema.parse(input)
+}
+
 // The short form is only for a phase report from the currently dispatched worker.
 // Resolve it under the session write lock, never from a guessed task or a caller-supplied identity.
 function reportTarget(tasks: TaskNode[], actor: TaskActor, command: Command) {
@@ -348,7 +356,7 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
   const lead = agentId === sessionId
   if (sessionId !== book.sessionId || (!lead && !workers.has(agentId))) throw new Error('Agent is not bound to this session')
   integer.parse(turn)
-  const command = commandSchema.parse(input)
+  const command = parseTaskCommand(input)
   const { tasks, history, revision } = book
   const assigned = (task: TaskNode) => lead || (task.kind !== 'goal' && task.owners.includes(agentId))
   function authorize(task: TaskNode) {
@@ -491,6 +499,18 @@ export function validateDispatch(book: TaskBook, taskId?: string): void {
   if (!ready(book.tasks, task)) throw new Error('Unfinished dependencies')
 }
 
+export function validateContinuation(book: TaskBook, taskId: string, workerId: string) {
+  validateDispatch(book, taskId)
+  const task = required(book.tasks, taskId)
+  if (closed(task) || task.doneBy?.includes(workerId)) throw new Error('Select an unfinished task')
+  if (!task.owners.includes(workerId)) throw new Error('Assign the task to the target worker first')
+  if (task.blockedBy?.includes(book.sessionId)) throw new Error('The coordinator has blocked this task')
+  if (book.tasks.some(node => node.runs?.some(run => run.agentId === workerId && run.status === 'running'))) {
+    throw new Error('Target worker still has an active task run')
+  }
+  return task
+}
+
 interface DispatchWorker { id: string; name?: string; label: string; runId?: string }
 
 // Each activation binds one logical task. A native wakeup resumes its latest binding, not a new row.
@@ -513,7 +533,8 @@ export function dispatchTask(book: TaskBook, worker: DispatchWorker, turn: numbe
     ...(worker.name && { workerNames: { [worker.name]: workerId } }) }
   const { put, add, transfer, finish, at } = editBook(book, actor, 'dispatch')
   const goal = book.tasks.filter(task => task.kind === 'goal' && !closed(task)).at(-1)
-  const owners = unique([...(existing?.owners ?? []).filter(key => key !== book.sessionId), workerId])
+  const owners = taskId && existing?.owners.includes(workerId) ? existing.owners
+    : unique([...(existing?.owners ?? []).filter(key => key !== book.sessionId), workerId])
   const node = existing ? transfer(existing, owners) : add(title.parse(worker.label.replace(/\s+/g, ' ')), goal, owners)
   const runs = (node.runs ?? []).filter(run => run.agentId !== workerId)
   runs.push({ agentId: workerId, status: 'running', startedAt: at, ...(worker.runId && { runId: worker.runId }) })

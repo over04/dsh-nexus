@@ -17,7 +17,7 @@
               complete: true
               prefix: >-
                 Handle simple requests yourself. Track delegated work with nexus_tasks; pass task_id and specify focused verification when spawning.
-                Prefer reusing suitable idle agents: nexus_tasks assign, then send_message with the task ID. Do not spawn without slots.
+                Prefer reusing suitable idle agents: use nexus_tasks assign, then use send_message with task_id set to the new task ID. Omit task_id for ordinary messages or to continue the same task. Do not spawn without slots.
                 Start independent work together. Check each completion notice against its assignment once. When only waiting, end your turn; do not poll.
                 Use a matching configured card: interactive for decisions, display for delivery. Otherwise use text. Group related decisions and reuse confirmed answers.
           - id: time-context

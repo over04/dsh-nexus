@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { isCard, plainReply } from '../src/card-data.ts'
-import { assembleCard, cardFields } from '../src/delivery.ts'
+import { assembleCard, cardFields, schemaVersion, submitCard } from '../src/delivery.ts'
 import { cardTool } from '../src/card-tool.ts'
 import { getTemplate, isTemplate } from '../src/templates.ts'
-import { cardDefinition, fileAddress, noteDefinition } from '../src/client/surfaces.ts'
+import { cardDefinition, createSurfaces, fileAddress, noteDefinition } from '../src/client/surfaces.ts'
 import { newSection, newTemplate } from '../src/client/editor-data.ts'
 import { createCardView } from '../src/client/card-view.ts'
-import { zh } from '../src/client/locale.ts'
+import { en, zh } from '../src/client/locale.ts'
 import { contextWindows } from '../src/runtime-context.ts'
 
 const display = { id: 'release-summary', mode: 'display', name: '说明检查结果', description: '交付复核结果', sections: [
@@ -71,12 +71,24 @@ test('交付冻结独立界面与已绑定真实字段，不开放界面和阶�
   template.ui.push({ id: 'extra', type: 'text', text: '仅界面中的说明' })
   const model = JSON.stringify(cardFields(template))
   assert(!model.includes('仅界面中的说明'))
+  const { data } = cardFields(template)
+  assert.deepEqual(data.properties.sections.required, ['summary', 'boundary'])
+  assert.deepEqual(Object.keys(data.properties.sections.properties), ['summary', 'changes', 'files', 'boundary'])
+  assert.equal(schemaVersion(template), schemaVersion(display))
+  const reordered = { ...template, sections: [...template.sections].reverse().map(s => ({ ...s, title: '仅显示' })) }
+  assert.equal(schemaVersion(reordered), schemaVersion(display))
+  const bound = { ...template, ui: [...template.ui, { id: 'note', type: 'text', bind: 'summary' }] }
+  assert.notEqual(schemaVersion(bound), schemaVersion(display))
   const sample = activity()
   sample.durations.评审 = 1250
   sample.counts.评审 = 1
   const work = { progress: 50, tasks: [{ title: '工作', status: 'running', internal: 'omit' }],
     agents: [{ name: 'worker', status: 'completed' }], rounds: [{ turn: 3 }], secret: 'omit' }
   const card = assembleCard(template, input(), sample, work)
+  const sections = Object.fromEntries(input().sections.map(({ id, ...fields }) => [id, fields]))
+  assert.deepEqual(submitCard(template, { data: { sections } }, sample, work), card)
+  assert.throws(() => submitCard(template, { data: { sections: { ...sections, telemetry: {} } } }, sample, work), /host-only/)
+  assert.throws(() => submitCard(template, { data: { sections: { ...sections, summary: { id: 'summary', text: '已定位' } } } }, sample, work), /embedded id/)
   template.ui.pop()
   sample.durations.评审 = 10
   work.tasks[0].title = '已更新'
@@ -87,6 +99,11 @@ test('交付冻结独立界面与已绑定真实字段，不开放界面和阶�
   assert(isCard(JSON.parse(JSON.stringify(card))))
   const form = { ...newTemplate(key => zh[key], undefined, 'interactive'), description: '确认检查范围' }
   assert(isTemplate(form))
+  const withNote = { ...form, ui: [...form.ui, { id: 'extra-input', type: 'input', field: 'details', event: 'note' }] }
+  const required = { ...withNote, ui: withNote.ui.map(node => node.id === 'extra-input' ? { ...node, required: true } : node) }
+  assert.notEqual(schemaVersion(withNote), schemaVersion(form))
+  assert.notEqual(schemaVersion(withNote), schemaVersion(required))
+  assert.equal(schemaVersion(withNote), schemaVersion({ ...withNote, ui: withNote.ui.map(node => ({ ...node, label: '显示文案' })) }))
   assert.throws(() => assembleCard(form, input(), sample), /display card/)
   assert.throws(() => assembleCard(template, { ...input(), ui: [] }, sample), /Expected sections/)
   card.blocks.telemetry.data.phaseColors = { 评审: '#123456' }
@@ -132,6 +149,39 @@ test('无卡片渲染能力时继续交给模型返回分区文本，不终止�
   const [{ text }] = tool.output.render(args, result)
   assert.match(text, /plain Markdown/)
   assert(text.includes('**检查范围**'))
+})
+
+test('卡片工具视图只显示失败，以纯文本保留宿主原因', () => {
+  const entries = new Map()
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} })
+  try {
+    createSurfaces({ createElement: (type, props, ...children) => ({ type, props, children }) }, {
+      inject() {}, effect() {}, on() {},
+      slots: { inject: (_name, callback) => callback(), register: ({ name, key, locale }, view) => entries.set(name, { key, locale, view }) },
+    }, 'dsh.nexus', () => null)
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous)
+    else delete globalThis.window
+  }
+  const { key, locale, view } = entries.get('tool.call.toolview')
+  assert.equal(key, 'nexus_card')
+  assert.equal(locale, 'dsh.nexus')
+  const text = text => ({ type: 'text', text })
+  let unknownCard
+  assert.throws(() => getTemplate('review', []), error => { unknownCard = `Error: ${error.message}`; return true })
+  const literal = '<img onerror=alert(1)> **保留为文字**'
+  for (const [dict, content, message] of [
+    [zh, [text(unknownCard)], '未找到卡片模板'],
+    [en, [text(unknownCard)], 'Card template not found'],
+    [zh, [{ type: 'image' }, text('Error: ' + literal), text('实际原因')], literal + '\n实际原因'],
+    [zh, [], '卡片操作失败'],
+  ]) {
+    assert.deepEqual(view({ block: { isError: true, content }, t: key => dict[key] }),
+      { type: 'span', props: { className: 'nexus-field-error', role: 'alert' }, children: [message] })
+  }
+  assert.equal(view({ block: { isError: false, content: [text('[]')] }, t: key => zh[key] }), null)
+  assert.equal(view({ block: {}, t: key => zh[key] }), null)
 })
 
 test('普通对话、中断、多工具与附件不归入交付附言', () => {

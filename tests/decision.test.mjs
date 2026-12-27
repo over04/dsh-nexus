@@ -24,22 +24,23 @@ const question = () => ({
 
 test('工具只发起决策，不接受预填答案，也不会替用户选择推荐项', async () => {
   const decisions = createDecisions()
-  const tool = cardTool({ card: async (agent, cmd, signal) => JSON.parse(await decisions.ask(agent, cmd.decision, signal, getTemplate(cmd.cardId, [scopeForm]))) })
-  const ask = (decision, run) => tool.execute({ action: 'ask', cardId: scopeForm.id, decision }, run)
+  const tool = cardTool({ card: async (agent, cmd, signal) => JSON.parse(await decisions.ask(agent, cmd.questions, signal, getTemplate(cmd.cardId, [scopeForm]))) })
+  const ask = (question, run) => tool.execute({ action: 'ask', cardId: scopeForm.id, questions: [question] }, run)
   assert.equal(tool.name, 'nexus_card')
   assert.equal(tool.isConcurrencySafe(), false)
   assert.equal(tool.parameters.additionalProperties, false)
-  const schema = tool.parameters.properties.decision
-  assert.deepEqual(schema.required, ['question', 'context', 'options'])
-  assert.equal(schema.properties.related.items.additionalProperties, false)
-  assert.equal(schema.properties.related.maxItems, maxRelated)
+  const schema = tool.parameters.properties.questions
+  assert.equal(schema.maxItems, maxRelated + 1)
+  assert.deepEqual(schema.items, { type: 'object' })
+  assert(!('decision' in tool.parameters.properties))
+  assert(!('related' in tool.parameters.properties))
   assert.match(tool.description, /Never .*request system permissions/i)
   const { signal } = new AbortController()
   const run = { signal, agent: main('a') }
   await assert.rejects(ask(question(), { signal }), /live Nexus agent/)
   await assert.rejects(ask(question(), { signal, agent: { id: 'worker', session: { header: { parentSession: 'a' } } } }), /main session/)
   for (const patch of [{ id: 'preset' }, { index: 0 }, { template: scopeForm }, { authorization: true }]) {
-    await assert.rejects(ask({ ...question(), ...patch }, run), /Unexpected decision field/)
+    await assert.rejects(ask({ ...question(), ...patch }, run), /Unexpected question field/)
   }
   const input = question()
   const pending = ask(input, run)
@@ -83,6 +84,10 @@ test('主机和客户端共同拒绝空内容、无效选项、冲突标记和�
   for (const [patch, reason] of cases) {
     const invalid = { ...valid, ...patch }
     assert.equal(isDecision({ id: 'decision', template: scopeForm, ...invalid }), false)
+    await assert.rejects(decisions.ask(main('a'), invalid, signal, scopeForm), reason)
+  }
+  for (const [invalid, reason] of [[[], /questions/], [Array(maxRelated + 2).fill(valid), /questions/],
+    [[valid, valid], /duplicate/], [[{ ...valid, related: [valid] }], /Unexpected/], [[valid, null], /object/]]) {
     await assert.rejects(decisions.ask(main('a'), invalid, signal, scopeForm), reason)
   }
   assert.equal(decisions.pending('a'), undefined)
@@ -161,7 +166,7 @@ test('组内每道题均按发问时的表单校验，一次提交，不接受�
   const { signal } = new AbortController()
   const second = another()
   second.options[0].label = '单独迁移'
-  const pending = decisions.ask(main('a'), { ...question(), related: [second] }, signal, form)
+  const pending = decisions.ask(main('a'), [question(), second], signal, form)
   const shown = decisions.pending('a')
   assert.ok(isDecision(shown))
   assert.equal(shown.related[0].options[0].label, '单独迁移')
