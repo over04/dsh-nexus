@@ -255,13 +255,14 @@ test('explicit reports time phase intervals independently of tool calls, preserv
     testShareEnabled: true, testShareLimit: 0.01, idleGapMs: 1, stabilityPatterns: ['*--repeat*'] }
   const { board } = parseGlobalDefaults(JSON.stringify({ preset: 'standard', models: [], board: legacy }))
   assert.deepEqual(board, current)
-  let book = dispatchTask(emptyTaskBook('r'), { id: child.id, label: 'Review' }, 1, undefined, now)
+  const runId = 'review-run'
+  let book = dispatchTask(emptyTaskBook('r'), { id: child.id, label: 'Review', runId }, 1, undefined, now)
   const { id } = book.tasks[0]
   const { view, call, start, end, recordTasks } = fixture(undefined, board, () => id)
   const update = changes => {
     const input = changes.phase ? changes : { id, revision: book.revision, ...changes }
     const { book: next } = runTaskCommand(book, { sessionId: root.id, agentId: child.id, turn: 1, now,
-      workerIds: [child.id], phases: board.phases }, { action: 'update', ...input })
+      workerIds: [child.id], phases: board.phases, runId }, { action: 'update', ...input })
     recordTasks(book, next)
     book = next
   }
@@ -295,7 +296,7 @@ test('explicit reports time phase intervals independently of tool calls, preserv
   now = 100
   update({ phase: '复查 · 结果' })
   board.phases = []
-  recordTasks(book, settleTask(book, { id: child.id, status: 'completed' }, 1, 135))
+  recordTasks(book, settleTask(book, { id: child.id, status: 'completed', runId }, 1, 135))
   now = 180
   const result = view()
   assert.deepEqual(result.events.filter(e => e.phase).map(e => [e.tool, e.phase, e.start, e.end, e.taskId]), [

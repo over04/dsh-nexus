@@ -41,7 +41,6 @@ export function presetText(preset: Preset, t: (key: string) => string) {
 export const zh = {
   ...boardZh, ...boardSettingsZh, ...decisionZh, ...modalZh, ...cardsZh, ...editorZh,
   configDispatch: '代理派遣', configBoard: '任务看板', configCards: '卡片',
-  cardToolMissing: '未找到卡片模板', cardToolFailed: '卡片操作失败',
   liveError: '任务状态暂不可用', fileError: '无法打开文件', visitError: '无法打开子代理会话',
   preset: '运行模式', loading: '加载中…', saving: '保存中…', settings: '子代理设置', profile: '预设',
   sessionProfile: '当前会话预设', library: '预设库',
@@ -72,7 +71,6 @@ export type Label = keyof typeof zh
 export const en: Record<Label, string> = {
   ...boardEn, ...boardSettingsEn, ...decisionEn, ...modalEn, ...cardsEn, ...editorEn,
   configDispatch: 'Dispatch', configBoard: 'Task board', configCards: 'Cards',
-  cardToolMissing: 'Card template not found', cardToolFailed: 'Card operation failed',
   liveError: 'Task status unavailable', fileError: 'Could not open file', visitError: 'Could not open worker session',
   preset: 'Worker mode', loading: 'Loading…', saving: 'Saving…', settings: 'Worker settings', profile: 'Preset',
   sessionProfile: 'Session preset', library: 'Presets',

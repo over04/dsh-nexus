@@ -13,7 +13,7 @@ export const zh = {
   ...cardText,
   tplSummary: '结论', tplFiles: '涉及文件', tplMetrics: '核心指标', cardAgent: '代理', cardProgress: '任务进度',
   cardCopy: '复制交付', cardCopied: '已复制', cardCopyFailed: '复制失败，可手动选择正文',
-  cardExtra: '附加文字', cardDelivered: '已交付',
+  cardDelivered: '已交付',
   cardChosen: '采用方案', cardAlternatives: '放弃的备选方案', cardReason: '判断依据', cardCode: '代码变更',
   cardOpen: '在右侧代码窗打开', cardSource: '源码', cardTestFiles: '测试', cardConfig: '配置',
   cardOption: '方案', cardStatus: '评价', cardComparison: '原因与取舍',
@@ -30,7 +30,7 @@ export const zh = {
 }
 export const en: Record<keyof typeof zh, string> = {
   cardCopy: 'Copy reply', cardCopied: 'Copied', cardCopyFailed: 'Copy failed. Select the text to copy it.',
-  cardExtra: 'Additional text', cardDelivered: 'Delivered',
+  cardDelivered: 'Delivered',
   cardNoFiles: 'No files involved',
   tplSummary: 'Summary', tplFiles: 'Files', tplMetrics: 'Key metrics', cardAgent: 'Agent', cardProgress: 'Task progress',
   cardChosen: 'Chosen approach', cardAlternatives: 'Alternatives set aside', cardReason: 'Rationale', cardCode: 'Code changes',
@@ -50,7 +50,7 @@ export const en: Record<keyof typeof zh, string> = {
   cardSampleTitle: 'Session preset fix', cardSampleTask: 'Check restored settings', cardSampleAgent: 'Verification agent',
 }
 
-type Props = { t: Translate; card: ReplyCard; extra?: string } & (
+type Props = { t: Translate; card: ReplyCard } & (
   | { preview?: false; openFile(path: string, line?: number): void }
   | { preview: true; openFile?: never }
 )
@@ -93,9 +93,8 @@ export function createCard(React: typeof import('react')) {
         entry(t('cardCode'), item.code && h('pre', { tabIndex: 0 }, h('code', null, item.code)))))
   }
 
-  return function Card({ t, card, openFile, extra }: Props) {
+  return function Card({ t, card, openFile }: Props) {
     const [selected, select] = React.useState<Detail>()
-    const [showExtra, setShowExtra] = React.useState(false)
     const { template } = card
     const [copyStatus, setCopyStatus] = React.useState<'cardCopied' | 'cardCopyFailed'>()
     React.useEffect(() => {
@@ -113,11 +112,7 @@ export function createCard(React: typeof import('react')) {
       h('article', { className: 'nexus-reply', 'data-turn-card': openFile ? '' : undefined, 'aria-label': template.name },
         h(View, { template, t, data: { ...card.work, blocks: card.blocks }, openFile, selectItem: openFile ? select : undefined }),
         openFile && h('footer', null,
-          extra && h('button', { type: 'button', className: 'nexus-action', 'aria-haspopup': 'dialog',
-            onClick: () => setShowExtra(true) }, t('cardExtra')),
           h('button', { type: 'button', className: 'nexus-action', onClick: copyCard, 'aria-live': 'polite' }, t(copyStatus ?? 'cardCopy')))),
-      showExtra && extra && h(Modal, { title: t('cardExtra'), closeLabel: t('close'), onClose: () => setShowExtra(false) },
-        h('div', { className: 'nexus-reply-intro' }, extra)),
       selected && openFile && details(t, selected, () => select(undefined), openFile))
   }
 }

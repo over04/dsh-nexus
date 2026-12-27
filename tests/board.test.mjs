@@ -27,7 +27,9 @@ function fixture() {
       { action: 'update', id: taskId, version: 2 + i, phase: phase.name }).book
   }
   const done = settleTask(job, { id: 'a', status: 'completed', summary: 'Retested' }, 1, 140)
-  const tasks = dispatchTask(done, worker('b', 'Beta'), 2, taskId, 200)
+  const open = runTaskCommand(done, { ...actor, now: 160, turn: 2 },
+    { action: 'reopen', id: taskId, version: done.tasks[1].version }).book
+  const tasks = dispatchTask(open, worker('b', 'Beta'), 2, taskId, 200)
   const events = [{ ...call('a', '执行检查', 110, 125), taskId, turn: 1 },
     { ...call('b', '复核结果', 210), taskId, turn: 2 }, { ...call('root', '查阅资料', 160, 180), turn: 1 },
     { agentId: 'a', turn: 1, taskId, start: 115, end: 120, tool: 'bash', label: 'test', verification: true, outcome: 'passed' }]

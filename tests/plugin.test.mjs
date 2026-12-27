@@ -38,7 +38,11 @@ test('Nexus 的代码只从可热更新的宿主条目加载，驻留预设仅�
   assert.match(prefix, /idle agents.*nexus_tasks assign.*send_message.*task ID/i)
   assert.match(prefix, /do not spawn without slots/i)
   assert.match(prefix, /completion notice.*assignment once.*end your turn.*do not poll/i)
-  assert.match(prefix, /matching configured card.*interactive for decisions.*display for delivery.*otherwise use text/i)
+  assert.match(prefix, /before every reply to the user.*at any stage.*each card's description.*available catalog.*when to use it/i)
+  assert.match(prefix, /choose the best fit.*plain text only if no card is suitable/i)
+  assert.match(prefix, /nexus_card with ask.*interactive card.*user decision.*deliver.*display card/i)
+  assert.match(prefix, /deliver only when the reply can end the turn.*not for interim updates.*waiting for workers.*before reviewing outstanding completion notices/i)
+  assert.match(prefix, /publish action updates the task board.*does not deliver a card in the conversation/i)
   assert.match(prefix, /group related decisions.*reuse confirmed answers/i)
 })
 

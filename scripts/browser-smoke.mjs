@@ -15,6 +15,7 @@ const phasesOnly = process.argv.includes('--phases')
 const boardOnly = process.argv.includes('--board')
 const reportedPhase = '复核结果'
 const reportName = 'Fixture task report'
+const deliveryText = { failed: 'Fixture delivery correction', successful: 'Fixture delivery introduction', card: 'Fixture final report' }
 const goalTitle = 'Fixture board goal'
 const taskTitle = '检查任务看板在窄栏中的标题、状态与耗时是否仍可完整查看'.repeat(3)
 const boardPhases = ['调研', '执行']
@@ -91,12 +92,18 @@ async function scenario(request, step, fixture, waitForRelease) {
       default: return
     }
   }
-  if (step !== 1) return
+  const withText = (text, command) => [{ type: 'text', text: `**${text}**` }, call('nexus_card', command)]
+  if (fixture.cardsOnly && step === 2) return withText(fixture.deliveryText.failed, { action: 'deliver', cardId: 'missing-fixture-report' })
+  if (step !== 1 && !(fixture.cardsOnly && step === 3)) return
   if (fixture.phasesOnly) return tasks({ action: 'update', id: goalId, version: 1, phase: fixture.reportedPhase })
   const catalog = request.messages.filter(message => message.source?.kind === 'runtime-context').at(-1)?.source.sections
     .find(section => section.name === 'nexus:catalog')?.text
   const report = catalog && JSON.parse(catalog.split('\n').at(-1)).cards.find(card => card.name === fixture.reportName)
   assert(report, 'Missing configured browser report card')
+  if (fixture.cardsOnly && step === 3) {
+    await waitForRelease()
+    return withText(fixture.deliveryText.successful, { action: 'deliver', cardId: report.id, summary: fixture.deliveryText.card })
+  }
   return call('nexus_card', { action: 'publish', taskId: goalId, cardId: report.id, summary: 'Fixture published update' })
 }
 
@@ -268,7 +275,7 @@ await writeFile(join(fixture, 'index.js'), [
   'import { join } from "node:path"',
   'export const inject = ["llm"]',
   `const provider = ${JSON.stringify(provider)}` ,
-  `const input = ${JSON.stringify({ boardOnly, phasesOnly, goalTitle, taskTitle, reportedPhase, boardPhases, reportName, files })}`,
+  `const input = ${JSON.stringify({ boardOnly, phasesOnly, cardsOnly, goalTitle, taskTitle, reportedPhase, boardPhases, reportName, deliveryText, files })}`,
   `const directory = ${JSON.stringify(tmp.path)}`,
   scenario.toString(),
   'let workerCount = 0',
@@ -285,12 +292,16 @@ await writeFile(join(fixture, 'index.js'), [
   '  steps = new Map()',
   '  async *stream(request) {',
   '    const step = this.steps.get(request.sessionId) ?? 0',
-  '    const block = await scenario(request, step, input, waitForRelease)',
-  '    if (block) {',
+  '    const result = await scenario(request, step, input, waitForRelease)',
+  '    if (result) {',
   '      this.steps.set(request.sessionId, step + 1)',
-  '      yield { type: "block-start", index: 0, blockType: block.type }',
-  '      yield { type: "tool-call-delta", index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }',
-  '      yield { type: "block-end", index: 0, block }',
+  '      const blocks = Array.isArray(result) ? result : [result]',
+  '      for (const [index, block] of blocks.entries()) {',
+  '        yield { type: "block-start", index, blockType: block.type }',
+  '        if (block.type === "text") yield { type: "text-delta", index, text: block.text }',
+  '        else yield { type: "tool-call-delta", index, id: block.id, name: block.name, argumentsDelta: block.arguments }',
+  '        yield { type: "block-end", index, block }',
+  '      }',
   '      yield { type: "finish", reason: { kind: "tool-calls" } }',
   '      return',
   '    }',
@@ -446,7 +457,15 @@ try {
         const editor = page.locator('[contenteditable=true]').first()
         await editor.fill('Check the Nexus browser fixture')
         await editor.press('Enter')
-        await page.getByRole('paragraph').filter({ hasText: /^Nexus browser fixture OK$/ }).waitFor()
+        if (cardsOnly) {
+          const markdown = page.getByRole('paragraph').locator('strong').filter({ hasText: deliveryText.failed })
+          const failed = page.locator('[data-tool=nexus_card][data-state=error]').filter({ hasText: 'Unknown card' })
+          await markdown.waitFor()
+          await failed.waitFor()
+          assert.equal(await page.locator('[data-tool=nexus_card][data-state=ok]').count(), 1)
+          assert.equal(await page.locator('.nexus-field-error, [data-turn-card]').count(), 0)
+          await writeFile(join(tmp.path, `release-${viewportRun}`), '')
+        } else await page.getByRole('paragraph').filter({ hasText: /^Nexus browser fixture OK$/ }).waitFor()
         await page.locator('.nexus-gear').waitFor()
         await click(page.locator(boardOnly ? '.nexus-board-anchor' : '.nexus-board-trigger'))
         await goal.waitFor()
@@ -601,7 +620,19 @@ try {
       assert.equal(await tiles.count(), 2)
       await click(tabs.getByRole('tab', { name: 'Task board' }))
       await boardSettings.getByText(phase, { exact: true }).waitFor()
+      const delivered = page.locator('[data-turn-card]').getByText(deliveryText.card, { exact: true })
+      const confirmDelivery = async () => {
+        await delivered.waitFor()
+        for (const text of [deliveryText.failed, deliveryText.successful]) {
+          const markdown = page.getByRole('paragraph').locator('strong').filter({ hasText: text })
+          await markdown.waitFor()
+          assert.equal(await markdown.count(), 1)
+        }
+        assert.equal(await page.locator('[data-turn-card]').count(), 1)
+        assert.equal(await page.getByRole('button', { name: 'Additional text', exact: true }).count(), 0)
+      }
       await openFixture()
+      if (cardsOnly) await confirmDelivery()
       const search = board.locator('.nx-search input')
       await search.fill('unmatched-branch')
       await goal.waitFor({ state: 'hidden' })
@@ -624,8 +655,13 @@ try {
       }
       await empty.waitFor()
       assert.equal(await tiles.count(), 0)
+      if (cardsOnly) {
+        await leaveSettings()
+        await page.reload()
+        await confirmDelivery()
+      }
       assert.deepEqual(failures, [])
-      console.log(`DSH ${version}: Chromium ${viewport.width}px: phase, empty cards, modal ${JSON.stringify(bounds)}, schema, preview, save, publish and delete OK`)
+      console.log(`DSH ${version}: Chromium ${viewport.width}px: phase, empty cards, modal ${JSON.stringify(bounds)}, schema, preview, save, publish and delete OK${cardsOnly ? "; native failure, Markdown and delivery replay OK" : ""}`)
     } catch (error) {
       throw new Error(`${error.message}\nVisible text: ${(await page.locator('body').innerText()).slice(0, 1500)}\nClient errors: ${failures.join('; ')}`, { cause: error })
     } finally { await page.close() }

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { telemetryAt } from './activity.ts'
-import { cardCommand } from './card-tool.ts'
+import { cardCommand, deliveryWaiting } from './card-tool.ts'
 import { canReportPhase, defaultBoard } from './phases.ts'
 import { profileById } from './shared.ts'
 import { readLibrary } from './profiles.ts'
@@ -344,18 +344,25 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
         assigned(row.taskId)
         return cardSpec(row.card.template)
       }
-      restore(id)
-      const activity = snapshot(id)
-      // Keep historical intervals in the session, not in new cards after phases are disabled.
-      if (!settings(id).board.phases.length) {
-        activity.counts = {}
-        activity.durations = {}
-        activity.events = activity.events.filter(event => !event.phase)
+      const sample = () => {
+        restore(id)
+        const activity = snapshot(id)
+        // Keep historical intervals in the session, not in new cards after phases are disabled.
+        if (!settings(id).board.phases.length) {
+          activity.counts = {}
+          activity.durations = {}
+          activity.events = activity.events.filter(event => !event.phase)
+        }
+        return activity
       }
       if (cmd.action === 'deliver') {
-        if (awaiting()) throw new Error('Review outstanding completion notices before delivery. End your turn if only waiting remains.')
-        return submitCard(resolve(cmd.cardId), cmd, activity, workData(titleOf(parent, book), book, activity))
+        const template = resolve(cmd.cardId)
+        if (template.mode !== 'display') throw new Error('Expected a display card')
+        if (awaiting()) return deliveryWaiting
+        const activity = sample()
+        return submitCard(template, cmd, activity, workData(titleOf(parent, book), book, activity))
       }
+      const activity = sample()
       const prior = cmd.action === 'update' ? publicationById(cmd.publicationId) : undefined
       const task = assigned(cmd.action === 'publish' ? cmd.taskId : prior!.taskId)
       const template = cmd.action === 'publish' ? resolve(cmd.cardId) : prior!.card.template

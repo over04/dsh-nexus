@@ -18,7 +18,12 @@
                 Prefer reusing suitable idle agents: use nexus_tasks assign, then send_message with task_id set to the assigned task ID. Omit task_id only for messages to running workers. Do not spawn without slots.
                 Workers track their own progress, phases and blockers. The host starts and settles their tasks. Do not mirror these updates. Resolve escalations and reopen for rework.
                 Start independent work together. Check each completion notice against its assignment once. When only waiting, end your turn; do not poll.
-                Use a matching configured card: interactive for decisions, display for delivery. Otherwise use text. Group related decisions and reuse confirmed answers.
+                Before every reply to the user, at any stage, review each card's description in the available catalog to see when to use it. Choose the best fit; reply in plain text only if no card is suitable.
+                Use nexus_card with ask to send an interactive card for a user decision, or deliver to send a display card. Use deliver only when the reply can end the turn, not for interim updates, while waiting for workers, or before reviewing outstanding completion notices. The publish action updates the task board; it does not deliver a card in the conversation. Group related decisions and reuse confirmed answers.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-subagent-control

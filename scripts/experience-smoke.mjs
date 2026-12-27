@@ -229,7 +229,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
 
     const input = join(cwd, 'scope.ts'), file = join(cwd, 'review.cjs')
     await writeFile(input, 'export const scope = 1')
-    let rootStep = 0, workerStep = 0, workerRequest, taskId, goalId, beforeReopen
+    let rootStep = 0, workerStep = 0, workerRequest, taskId, goalId, beforeReopen, earlyDelivery
     function coordinator(req) {
       switch (++rootStep) {
         case 1: {
@@ -260,8 +260,16 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           return call('subagent', { name: 'writer', task_id: taskId, description: 'Scoped review', prompt: 'Inspect the current setting.',
             verification: 'Only check review.cjs', persistent_tests: 'none' })
         }
-        case 6: return stop() // The child is still held. Only the native settlement can wake the parent.
+        case 6:
+          earlyDelivery = delivery(file)
+          return earlyDelivery
         case 7: {
+          const waiting = req.messages.find(m => m.role === 'tool' && m.source?.callId === earlyDelivery.id)
+          assert.equal(waiting?.isError, false)
+          assert.deepEqual(waiting.content, [text('尚未交付：仍有子代理结果待处理。')])
+          return stop() // The child is still held. Only the native settlement can wake the parent.
+        }
+        case 8: {
           const notices = req.messages.filter(m => m.source?.kind === 'subagent-settled')
           assert.equal(notices.length, 1)
           assert.equal(notices[0].source.senderSessionId, workerRequest.sessionId)
@@ -270,26 +278,26 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           again.options.reverse()
           return call('nexus_card', { action: 'ask', cardId: form.id, decision: { ...again, related } })
         }
-        case 8: {
+        case 9: {
           const reused = latest(agent.id, 'nexus_card')
           assert.equal(reused.index, 2)
           assert.equal(reused.note, 'Keep it')
           assert.equal(reused.related[0].label, 'Detailed')
           return call('nexus_card', { action: 'read', cardId: custom.id })
         }
-        case 9:
+        case 10:
           assert.deepEqual(latest(agent.id, 'nexus_card').data.properties.sections.required, ['summary', 'changes', 'files', 'boundary'])
           return delivery(file)
-        case 10: return tasks({ action: 'list', id: taskId })
-        case 11: {
+        case 11: return tasks({ action: 'list', id: taskId })
+        case 12: {
           const view = latest(agent.id)
           beforeReopen = view.revision
           assert.equal(view.tasks[0].status, 'completed')
           return tasks({ action: 'reopen', id: taskId, version: view.tasks[0].version, note: '复核新改动' })
         }
-        case 12: return tasks({ action: 'history', from: beforeReopen })
-        case 13: return call('nexus_card', { action: 'read', cardId: 'review' })
-        case 14: return text('Reopened')
+        case 13: return tasks({ action: 'history', from: beforeReopen })
+        case 14: return call('nexus_card', { action: 'deliver', cardId: 'review' })
+        case 15: return text('Reopened')
         default: throw new Error('Unexpected coordinator continuation')
       }
     }
@@ -358,13 +366,18 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     await assert.rejects(feed.answer(agent.id, { ...answer, related: [] }), /stale/)
     await wait(feed.answer(agent.id, answer))
     await wait(agent.whenIdle())
-    assert.equal(rootStep, 6)
+    assert.equal(rootStep, 7)
+    const beforeSettlement = await status(agent.session)
+    const waiting = beforeSettlement.find(e => e.type === 'tool/result' && e.data.message.source.callId === earlyDelivery.id)
+    assert.deepEqual(waiting?.data.meta, {})
+    assert(!beforeSettlement.some(e => e.type === 'tool/result' && e.data.meta?.nexusDelivery === 1))
+    assert.deepEqual((await live()).cards, [])
     release.resolve()
     const child = await wait(workerDone.promise)
     assert.equal(child.stopReason, 'completed')
     await wait(delivered.promise)
     await wait(agent.whenIdle())
-    assert.equal(rootStep, 9)
+    assert.equal(rootStep, 10)
     const log = await status(agent.session)
     assert.equal(log.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
     assert.equal(log.filter(e => e.type === 'user/message' && e.data.source?.kind === 'runtime-context').length, 2)
@@ -424,9 +437,10 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(card.work.tasks.some(row => row.id === taskId && row.status === 'completed'))
     follow('Reopen the review')
     await wait(agent.whenIdle())
-    assert.equal(rootStep, 14)
+    assert.equal(rootStep, 15)
     const error = (await status(agent.session)).findLast(e => e.type === 'tool/result' && e.data.message.isError)
     assert.deepEqual(error?.data.message.content, [text(`Error: ${unknownCardMessage}`)])
+    assert.equal(error.data.meta, undefined)
     const [diff] = latest(agent.id).changes
     assert.equal(diff.before.id, taskId)
     assert.equal(diff.before.status, 'completed')

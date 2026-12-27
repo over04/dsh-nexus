@@ -60,7 +60,8 @@ try {
     'nexus-settings-tabs', 'nexus-board-settings', 'nexus-phase-form', 'nexus-template-settings', 'nexus-template-manager',
     'nxs-studio', 'nxs-palette', 'nxs-schema', 'nxs-identity', 'nexus-card-node', 'nexus-decision-reopen', 'nexus-reply-item',
     'nx-session', 'nx-atlas', 'nx-node-intro', 'nx-board-window', 'nx-discussion', 'nx-notes', 'nx-viz-scroll', 'nx-explorer-files',
-    'nx-history-task', 'compare=1', 'nexus-delivery-note']) assert(body.includes(entry), entry)
+    'nx-history-task', 'compare=1', 'nexus-delivery']) assert(body.includes(entry), entry)
+  assert.doesNotMatch(body, /tool\.call\.toolview|nexus-delivery-note|cardToolMissing|cardToolFailed/)
   assert.doesNotMatch(body, /templateBindings|nexus-template-bar|使用时机|卡片模板|识别规则/)
   assert.doesNotMatch(body, /nexus-alert-(?:row|details)|测试提醒|Test reminders|boardSaved/)
   assert.doesNotMatch(body, /nexus-models|nexus-popover|effortLow|\.selectModel\(|\.selectModelByUser\(|\.select\(/)

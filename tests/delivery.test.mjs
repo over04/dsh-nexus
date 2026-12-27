@@ -4,10 +4,10 @@ import { isCard, plainReply } from '../src/card-data.ts'
 import { assembleCard, cardFields, schemaVersion, submitCard } from '../src/delivery.ts'
 import { cardTool } from '../src/card-tool.ts'
 import { getTemplate, isTemplate } from '../src/templates.ts'
-import { cardDefinition, createSurfaces, fileAddress, noteDefinition } from '../src/client/surfaces.ts'
+import { cardDefinition, createSurfaces, fileAddress } from '../src/client/surfaces.ts'
 import { newSection, newTemplate } from '../src/client/editor-data.ts'
 import { createCardView } from '../src/client/card-view.ts'
-import { en, zh } from '../src/client/locale.ts'
+import { zh } from '../src/client/locale.ts'
 import { contextWindows } from '../src/runtime-context.ts'
 
 const display = { id: 'release-summary', mode: 'display', name: '说明检查结果', description: '交付复核结果', sections: [
@@ -54,16 +54,30 @@ test('结算使用独立计数，只在有效终态附加卡片，保留正文�
   assert.equal(card.blocks.telemetry.data.counts.复查, 1)
   assert.equal(card.blocks.telemetry.data.warning, false)
   assert.deepEqual(card.blocks.files.files.map(f => f.kind), ['source', 'test', 'config'])
-  const event = { type: 'tool/result', data: { turn: 7, meta: { nexusDelivery: 1, terminal: true, card } } }
-  assert.equal(cardDefinition.match(event).id, '7')
-  const state = cardDefinition.start({}, { event })
+  const message = { isError: false, content: [{ type: 'text', text: '{"status":"delivered"}' }] }
+  const event = { type: 'tool/result', surfaceOp: 'append', data: { turn: 7, message, meta: { nexusDelivery: 1, terminal: true, card } } }
+  const replay = JSON.parse(JSON.stringify(event))
+  assert.equal(cardDefinition.match(replay).id, '7')
+  const state = cardDefinition.start({}, { event: replay })
   assert.equal(cardDefinition.buildLocationData({ state }, 'step'), null)
   const text = plainReply(cardDefinition.buildLocationData({ state }, 'turn').value)
   for (const s of ['待修复', 'src/run.ts:8', 'test/run.ts', '失败 1']) assert(text.includes(s))
-  event.data.meta.terminal = false
-  assert.equal(cardDefinition.match(event), null)
+  for (const data of [
+    { message: { ...message, content: [{ type: 'text', text: '{"status":"waiting"}' }] }, meta: undefined },
+    { message, meta: {} },
+    { message: undefined },
+    { message: { ...message, isError: true } },
+    { error: { code: 'interrupted' } },
+    { meta: { ...event.data.meta, stopped: true } },
+    { meta: { ...event.data.meta, terminal: false } },
+    { meta: { ...event.data.meta, terminal: 'true' } },
+    { meta: { ...event.data.meta, card: {} } },
+  ]) assert.equal(cardDefinition.match({ ...event, data: { ...event.data, ...data } }), null)
+  assert.equal(cardDefinition.match({ ...event, surfaceOp: { op: 'replace' } }), null)
+  assert.equal(cardDefinition.match({ ...event, type: 'tool/ptc-dispatch' }), null)
   card.blocks.telemetry.data.failed = -1
   assert.equal(isCard(card), false)
+  assert.equal(cardDefinition.match(event), null)
 })
 
 test('交付冻结独立界面与已绑定真实字段，不开放界面和阶段统计给模型', () => {
@@ -151,50 +165,40 @@ test('无卡片渲染能力时继续交给模型返回分区文本，不终止�
   assert(text.includes('**检查范围**'))
 })
 
-test('卡片工具视图只显示失败，以纯文本保留宿主原因', () => {
-  const entries = new Map()
+test('卡片投影不覆盖宿主工具或正文，只附加纯展示卡', () => {
+  const entries = new Map(), definitions = []
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {} })
   try {
-    createSurfaces({ createElement: (type, props, ...children) => ({ type, props, children }) }, {
-      inject() {}, effect() {}, on() {},
-      slots: { inject: (_name, callback) => callback(), register: ({ name, key, locale }, view) => entries.set(name, { key, locale, view }) },
-    }, 'dsh.nexus', () => null)
+    const ctx = {
+      inject(keys, callback) { if (keys.includes('uiConversation')) callback(ctx) },
+      effect() {}, on() {},
+      slots: { inject: (_name, callback) => callback(), register: (options, view) => entries.set(options.name, { options, view }) },
+      uiConversation: { events: { register: def => definitions.push(def) } },
+    }
+    createSurfaces({ createElement: (type, props, ...children) => ({ type, props, children }) }, ctx, 'dsh.nexus', () => null)
   } finally {
     if (previous) Object.defineProperty(globalThis, 'window', previous)
     else delete globalThis.window
   }
-  const { key, locale, view } = entries.get('tool.call.toolview')
-  assert.equal(key, 'nexus_card')
-  assert.equal(locale, 'dsh.nexus')
-  const text = text => ({ type: 'text', text })
-  let unknownCard
-  assert.throws(() => getTemplate('review', []), error => { unknownCard = `Error: ${error.message}`; return true })
-  const literal = '<img onerror=alert(1)> **保留为文字**'
-  for (const [dict, content, message] of [
-    [zh, [text(unknownCard)], '未找到卡片模板'],
-    [en, [text(unknownCard)], 'Card template not found'],
-    [zh, [{ type: 'image' }, text('Error: ' + literal), text('实际原因')], literal + '\n实际原因'],
-    [zh, [], '卡片操作失败'],
-  ]) {
-    assert.deepEqual(view({ block: { isError: true, content }, t: key => dict[key] }),
-      { type: 'span', props: { className: 'nexus-field-error', role: 'alert' }, children: [message] })
-  }
-  assert.equal(view({ block: { isError: false, content: [text('[]')] }, t: key => zh[key] }), null)
-  assert.equal(view({ block: {}, t: key => zh[key] }), null)
-})
-
-test('普通对话、中断、多工具与附件不归入交付附言', () => {
-  const text = { type: 'text', text: '另附文字' }, call = { type: 'tool-call', name: 'nexus_card', arguments: '{"action":"deliver"}' }
-  const check = (content, interrupted = false) => noteDefinition.match({ type: 'assistant/message', surfaceOp: 'append',
-    data: { turn: 2, message: { content }, interrupted } })
-  assert.equal(check([text]), null)
-  assert.equal(check([text, { ...call, arguments: { action: 'read' } }]), null)
-  assert.equal(check([text, call]).role, 'start')
-  assert.equal(check([text, call], true), null)
-  assert.equal(check([text, call, call]), null)
-  assert.equal(check([text, { type: 'tool-call', name: 'read' }]), null)
-  assert.equal(check([text, call, { type: 'image' }]), null)
+  assert(!entries.has('tool.call.toolview'))
+  assert.deepEqual(definitions, [cardDefinition])
+  assert.equal(cardDefinition.target, undefined)
+  const text = { type: 'text', text: '**原生正文**' }, call = { type: 'tool-call', name: 'nexus_card', arguments: { action: 'deliver' } }
+  assert.equal(cardDefinition.match({ type: 'assistant/message', surfaceOp: 'append', data: { turn: 7, message: { content: [text, call] } } }), null)
+  const { options, view } = entries.get('conversation.chat.turnTail')
+  assert.equal(options.locale, 'dsh.nexus')
+  const opened = []
+  const args = { t: key => zh[key], openFile: (...values) => opened.push(values), turn: { data: new Map() } }
+  args.turn.data.set('nexus-delivery-note', text.text)
+  assert.equal(view(args), null)
+  const card = assembleCard(display, input(), activity())
+  args.turn.data.set(options.id, card)
+  const result = view(args)
+  assert.equal(result.props.card, card)
+  assert(!Object.hasOwn(result.props, 'extra'))
+  result.props.openFile('src/run.ts', 8)
+  assert.deepEqual(opened, [['src/run.ts', { line: 8 }]])
 })
 
 test('普通长回复和卡片目录变化均不重新开放上下文注入', () => {

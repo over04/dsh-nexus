@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply } from './host-fixture.mjs'
+import { cardTool } from '../src/card-tool.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { projectSession, sessionTime, taskTime } from '../src/client/board-data.ts'
 
@@ -436,7 +437,7 @@ test('清空阶段不改写已有卡片，新任务卡片和交付只保留验�
   }
 })
 
-test('子代理按介绍读取并发布卡片，更新不重复且移交后立即失权', async t => {
+test('子代理可读卡和更新发布，主代理等待其完成通知后才交付', async t => {
   const h = await harness()
   const a = await h.root('a')
   const task = await h.create(a, '本分支')
@@ -445,6 +446,22 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   const child = h.children[0]
   const tool = child.agent.tools.get('nexus_card')
   const call = input => tool.execute(input, { agent: child.agent, signal }).then(JSON.parse)
+  const coordinator = cardTool({ ...h.api, canRender: () => true })
+  const report = { action: 'deliver', cardId: progress.id, data: { summary: '已完成核对' } }
+  let concluded = 0
+  const run = { agent: a, signal, concludeTurn() { concluded++ } }
+  async function stillWaiting() {
+    const published = h.table('cards').get(a.id)
+    const raw = await coordinator.execute(report, run)
+    assert.deepEqual(JSON.parse(raw), { status: 'waiting' })
+    assert.deepEqual(coordinator.output.render(report, raw), [{ type: 'text', text: '尚未交付：仍有子代理结果待处理。' }])
+    assert.deepEqual(coordinator.output.presentationMeta(report, raw), {})
+    assert.equal(concluded, 0)
+    assert.equal(h.table('cards').get(a.id), published)
+  }
+  await stillWaiting()
+  await assert.rejects(coordinator.execute({ ...report, cardId: 'missing' }, run), /Unknown card/)
+  await assert.rejects(coordinator.execute({ ...report, cardId: form.id }, run), /display card/)
   const catalog = await call({ action: 'list' })
   assert.deepEqual(catalog.phases, [{ name: '阅读', description: '核实材料' }])
   assert.deepEqual(catalog.cards.map(({ schemaVersion, ...entry }) => {
@@ -495,7 +512,20 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   await assert.rejects(call(update), /outside/)
   await assert.rejects(call(read), /outside/)
   await assert.rejects(child.task({ action: 'update', phase: '阅读' }), /dispatched task/)
+  const notice = { source: { kind: 'subagent-settled', senderSessionId: child.agent.id, stopReason: 'completed' } }
+  a.inbox = { nextStep: [notice], nextTurn: [] }
   await child.end('completed')
+  await stillWaiting()
+  a.inbox.nextTurn.push(a.inbox.nextStep.pop())
+  await stillWaiting()
+  a.inbox.nextTurn.pop()
+  const result = await coordinator.execute(report, run)
+  const meta = coordinator.output.presentationMeta(report, result)
+  assert.equal(concluded, 1)
+  assert.equal(meta.nexusDelivery, 1)
+  assert.equal(meta.terminal, true)
+  assert.equal(meta.card.work.summary, report.data.summary)
+  assert.deepEqual(h.table('cards').get(a.id), after.cards)
   await h.close()
   const resumed = await harness(h.state)
   t.after(resumed.close)

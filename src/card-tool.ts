@@ -36,9 +36,16 @@ export const cardCommand = cardInput(z.discriminatedUnion('action', [
 ]), 'Use nexus_card read for the selected fields.')
 
 type Tool = Parameters<PresetContext['tools']['register']>[0]
-function delivered(raw: unknown) {
+export const deliveryWaiting = Object.freeze({ status: 'waiting' } as const)
+
+function isDeliveryWaiting(value: unknown): value is typeof deliveryWaiting {
+  return record(value) && value.status === deliveryWaiting.status && Object.keys(value).length === 1
+}
+
+function deliveryOutput(raw: unknown) {
   if (typeof raw === 'string') {
     const result: unknown = JSON.parse(raw)
+    if (isDeliveryWaiting(result)) return result
     if (record(result) && isCard(result.card)) return { card: result.card, terminal: result.terminal === true }
   }
   throw new Error('Invalid delivery')
@@ -66,18 +73,24 @@ export function cardTool(dispatch: Dispatch, worker = false): Tool {
       schema: { type: 'string' },
       render: (args, raw) => {
         if (!record(args) || args.action !== 'deliver') return [{ type: 'text', text: String(raw) }]
-        const { card, terminal } = delivered(raw)
+        const result = deliveryOutput(raw)
+        if (!('card' in result)) return [{ type: 'text', text: '尚未交付：仍有子代理结果待处理。' }]
+        const { card, terminal } = result
         return [{ type: 'text', text: (terminal ? '' : 'Send this answer as plain Markdown without another call:\n') + plainReply(card) }]
       },
-      presentationMeta: (args, raw) => record(args) && args.action === 'deliver'
-        ? { nexusDelivery: 1, ...delivered(raw) } : {},
+      presentationMeta: (args, raw) => {
+        if (!record(args) || args.action !== 'deliver') return {}
+        const result = deliveryOutput(raw)
+        return 'card' in result ? { nexusDelivery: 1, ...result } : {}
+      },
     },
     async execute(input, run) {
       run.signal.throwIfAborted()
       if (!run.agent || !record(input)) throw new Error('A live Nexus agent and a card command are required')
       if (!actions.includes(String(input.action))) throw new Error('Unavailable card action')
       const result = await dispatch.card(run.agent, input, run.signal)
-      if (input.action !== 'deliver') return JSON.stringify(result)
+      if (input.action !== 'deliver' || isDeliveryWaiting(result)) return JSON.stringify(result)
+      if (!isCard(result)) throw new Error('Invalid delivery')
       const terminal = typeof run.concludeTurn === 'function' && dispatch.canRender(run.agent.id)
       if (terminal) run.concludeTurn?.()
       return JSON.stringify({ card: result, terminal })

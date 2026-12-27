@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { maxMessageLength } from '../dashboard.ts'
 import { cardFromMeta, isCard } from '../card-data.ts'
 import type { ReplyCard } from '../reply.ts'
-import { record, unknownCardMessage } from '../templates.ts'
+import { record } from '../templates.ts'
 import { presetId } from '../shared.ts'
 import { createBoard } from './board.ts'
 import { createCard } from './cards.ts'
@@ -15,64 +15,31 @@ import type { Translate } from './models.ts'
 
 const boardKind = 'nexusboard', boardKey = 'dsh-nexus/board', cardKey = 'nexus-delivery'
 interface ChatEvent {
-  type: string; surfaceOp?: string
-  data: { turn: number; meta?: unknown; interrupted?: boolean; message?: { isError?: boolean; content?: unknown[] } }
+  type: string; surfaceOp?: unknown
+  data: { turn: number; meta?: unknown; error?: unknown; message?: unknown }
 }
 interface Match { event: ChatEvent }
 interface TurnCard { turn: number; card?: ReplyCard }
+function settledCard({ type, surfaceOp, data }: ChatEvent) {
+  if (type !== 'tool/result' || surfaceOp !== 'append' || !record(data.message) || data.message.isError || data.error != null
+    || !record(data.meta) || data.meta.terminal !== true || data.meta.stopped === true) return undefined
+  return cardFromMeta(data.meta)
+}
 function readCard(_: unknown, { event }: Match): TurnCard {
-  return { turn: event.data.turn, card: cardFromMeta(event.data.meta) }
+  return { turn: event.data.turn, card: settledCard(event) }
 }
 
 // The Conversation assembler owns paging, forks and replacement windows. Attach only the
 // settled card to its own turn; never reconstruct an old reply from the current template.
 export const cardDefinition = {
   kind: cardKey,
-  match({ type, data }: ChatEvent) {
-    if (type !== 'tool/result' || data.message?.isError || !record(data.meta) || data.meta.nexusDelivery !== 1 || !data.meta.terminal) return null
-    return { id: String(data.turn), role: 'start' }
+  match(event: ChatEvent) {
+    return settledCard(event) ? { id: String(event.data.turn), role: 'start' } : null
   },
   start: readCard, update: readCard,
   buildLocationData({ state }: { state?: TurnCard }, scope: string) {
     return scope === 'turn' && state?.card ? { kind: 'turn', turn: state.turn, key: cardKey, value: state.card } : null
   },
-}
-
-const noteKey = 'nexus-delivery-note'
-interface DeliveryNote { turn: number; text: string }
-function deliveryText({ data }: ChatEvent) {
-  return data.message?.content?.flatMap(b => record(b) && b.type === 'text' && typeof b.text === 'string' ? [b.text] : []).join('\n').trim() ?? ''
-}
-
-// Claim only a settled Nexus delivery containing plain text and one call. Other steps,
-// interrupted output and richer messages stay with the native assistant renderer.
-export const noteDefinition = {
-  kind: noteKey, target: 'chat',
-  match(event: ChatEvent) {
-    if (event.type !== 'assistant/message' || event.surfaceOp !== 'append' || event.data.interrupted) return null
-    const blocks = event.data.message?.content
-    if (!Array.isArray(blocks) || blocks.length < 2) return null
-    let deliver = false
-    for (const b of blocks) {
-      if (!record(b)) return null
-      if (b.type === 'text' && typeof b.text === 'string') continue
-      if (deliver || b.type !== 'tool-call' || b.name !== 'nexus_card') return null
-      try {
-        const input = typeof b.arguments === 'string' ? JSON.parse(b.arguments) : b.arguments
-        if (!record(input) || input.action !== 'deliver') return null
-      } catch { return null }
-      deliver = true
-    }
-    return deliver && deliveryText(event) ? { id: String(event.data.turn), role: 'start', exclusive: true } : null
-  },
-  start(_: unknown, { event }: Match) { return { turn: event.data.turn, text: deliveryText(event) } },
-  update({ state }: { state: DeliveryNote }, { event }: Match) {
-    return { turn: state.turn, text: state.text + '\n\n' + deliveryText(event) }
-  },
-  buildLocationData({ state }: { state?: DeliveryNote }, scope: string) {
-    return scope === 'turn' && state ? { kind: 'turn', turn: state.turn, key: noteKey, value: state.text } : null
-  },
-  buildViewNode: () => null,
 }
 
 interface Pane {
@@ -83,7 +50,7 @@ export interface SurfaceServices {
   sidebarRight: Pane
   sidebarRightTabs: { register(entry: { id: string; kind: string; title(): string }): () => void }
   uiWorkspace: { openSession(address: string | { parentSessionId: string; childSessionId: string; mode: 'continuable' }): void }
-  uiConversation: { events: { register(def: typeof cardDefinition | typeof noteDefinition): () => void } }
+  uiConversation: { events: { register(def: typeof cardDefinition): () => void } }
 }
 interface Tail {
   t: Translate; openFile(path: string, options?: { line: number }): void
@@ -260,28 +227,15 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     const name = 'conversation.chat.turnTail'
     scope.slots.inject(name, () => {
       const release = scope.uiConversation.events.register(cardDefinition)
-      const releaseNote = scope.uiConversation.events.register(noteDefinition)
       const off = scope.slots.register({ name, id: cardKey, locale }, function Delivery({ t, turn, openFile }: Tail) {
         const card = turn.data.get(cardKey)
-        const note = turn.data.get(noteKey)
-        const extra = typeof note === 'string' ? note : undefined
-        if (!isCard(card)) return extra ? h('div', { className: 'nexus-reply-intro' }, extra) : null
-        return h(Card, { card, t, extra, openFile: (file, line) => openFile(file, line ? { line } : undefined) })
+        if (!isCard(card)) return null
+        return h(Card, { card, t, openFile: (file, line) => openFile(file, line ? { line } : undefined) })
       })
       cards = true
       feed.refresh()
-      return () => { cards = false; off(); releaseNote(); release() }
+      return () => { cards = false; off(); release() }
     })
   })
-  const tool = 'tool.call.toolview'
-  ctx.slots.inject(tool, () => ctx.slots.register({ name: tool, key: 'nexus_card', locale },
-    function Tool({ block, t }: { block: { isError?: boolean; content?: readonly unknown[] }; t: Translate }) {
-      if (!block.isError) return null
-      // The Host puts the thrown message in a text block, including for nested program calls.
-      const reason = block.content?.flatMap(row => record(row) && row.type === 'text' && typeof row.text === 'string' ? [row.text] : [])
-        .join('\n').trim().replace(/^Error:\s*/, '')
-      const message = reason === unknownCardMessage ? t('cardToolMissing') : reason || t('cardToolFailed')
-      return h('span', { className: 'nexus-field-error', role: 'alert' }, message)
-    }))
   return function BoardEntry(props: EntryProps) { return h(Live, { ...props, seat: 'trigger' }) }
 }

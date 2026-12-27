@@ -1,7 +1,7 @@
 // dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node scripts/runtime-smoke.mjs --experience
 // dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node --expose-internals scripts/runtime-smoke.mjs --hot-update
 import assert from 'node:assert/strict'
-import { cp, mkdtempDisposable } from 'node:fs/promises'
+import { cp, mkdir, mkdtempDisposable, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -82,7 +82,7 @@ function entries() {
   const standard = rows.find(row => row.id === 'preset-standard').config
   const groupedControls = standard.plugins.find(row => row.id === 'delegation')?.config?.find(row => row.id === 'tool-subagent-control')
   const scopeTools = process.argv.includes('--tool-scope') ? ['tool-todo', 'tool-skill'] : []
-  standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
+  standard.plugins = standard.plugins.filter(row => ['persona', 'agent-instructions', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
     ...scopeTools,
     ...(experienceOnly ? [`tool-${shell}`] : []),
     ...(communicationOnly ? ['progress-updates', 'tool-subagent-control'] : [])].includes(row.id))
@@ -347,11 +347,12 @@ async function verify(ctx, agent, adapter) {
   assert.match(prompt, /nexus_tasks.*task_id/i)
   assert.match(prompt, /reuse|reusing/i)
   assert.match(prompt, /idle agents.*assign.*send_message.*task ID.*do not spawn without slots/i)
-  assert.match(prompt, /matching configured card.*interactive for decisions.*display for delivery.*otherwise use text/i)
+  assert.match(prompt, /before every reply to the user.*description.*available catalog.*plain text only if no card is suitable/is)
+  assert.match(prompt, /nexus_card with ask.*interactive card.*deliver.*display card.*deliver only when the reply can end the turn/is)
   assert.match(prompt, /completion notice.*assignment once.*end your turn.*do not poll/i)
   assert.doesNotMatch(prompt, /without repeating (it )?in prose/i)
   if (process.argv.includes('--prompt-evidence')) {
-    console.log(prompt.split('\n').filter(line => /matching configured card|do not spawn without slots/i.test(line)).join('\n'))
+    console.log(prompt.split('\n').filter(line => /before every reply to the user|nexus_card with ask|do not spawn without slots/i.test(line)).join('\n'))
   }
   const cardCatalog = assembled.contexts.find(c => c.name === 'nexus:catalog')?.text
   assert.deepEqual(JSON.parse(cardCatalog.split('\n').at(-1)), { phases: [], cards: [] })
@@ -405,12 +406,59 @@ async function verify(ctx, agent, adapter) {
   console.log(`DSH ${version}: ${available.length} catalog entries with no model grants; filtered search, multi-select, constrained tools, worker/deep and unchanged coordinator -> OK`)
 }
 
-function createSession(ctx, sessionId, agentPreset) {
+function createSession(ctx, sessionId, agentPreset, cwd = temp.path) {
   return ctx.agents.create({
-    sessionId, meta: { cwd: temp.path, agentPreset },
+    sessionId, meta: { cwd, agentPreset },
     agentOptions: { provider: route.provider, model: 'coordinator' },
     setup: async scope => { await ctx.agentPresets.mount(scope, agentPreset) },
   })
+}
+
+async function verifyWorkspaceInstructions(ctx, adapter) {
+  const parent = join(temp.path, 'workspace-instructions')
+  const fixture = 'Nexus workspace instruction fixture.'
+  const outside = 'Outside the project boundary.'
+  for (const name of ['with-file', 'without-file']) {
+    await mkdir(join(parent, name, '.git'), { recursive: true })
+  }
+  await writeFile(join(parent, 'AGENTS.md'), outside)
+  await writeFile(join(parent, 'with-file', 'AGENTS.md'), fixture)
+  const previous = adapter.respond
+  try {
+    for (const preset of ['standard', 'nexus']) {
+      for (const name of ['without-file', 'with-file']) {
+        const { agent, dispose } = await createSession(ctx, `${preset}-${name}`, preset, join(parent, name))
+        try {
+          const instructions = messages => messages.filter(message => message.source?.kind === 'agent-instructions')
+          const requests = []
+          adapter.respond = request => { requests.push(request.messages); return { type: 'text', text: 'OK' } }
+          for (const input of ['First request', 'Second request']) {
+            agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: input }] }))
+            await agent.whenIdle()
+          }
+          const log = await (agent.session.readEvents?.() ?? agent.session.snapshotEvents())
+          const persisted = instructions(log.filter(event => event.type === 'user/message').map(event => event.data))
+          const expected = name === 'with-file' ? 1 : 0
+          assert.equal(requests.length, 2, `${preset}/${name} model requests`)
+          for (const messages of [persisted, ...requests.map(instructions)]) {
+            assert.equal(messages.length, expected, `${preset}/${name} workspace instruction count`)
+            if (expected) {
+              const [message] = messages
+              assert.equal(message.source.baseline, true)
+              assert.deepEqual(message.source.changes.map(change => change.path), ['AGENTS.md'])
+              const text = message.content.map(block => block.text).join('\n')
+              assert(text.includes(fixture))
+              assert(!text.includes(outside))
+            }
+          }
+        } finally {
+          await dispose()
+        }
+      }
+    }
+  } finally {
+    adapter.respond = previous
+  }
 }
 
 async function withHost(run) {
@@ -605,6 +653,7 @@ async function main() {
     return verifySessions({ withHost, createSession, createUserMessage, route, version })
   }
   await withHost(async (ctx, adapter) => {
+    await verifyWorkspaceInstructions(ctx, adapter)
     const handle = await createSession(ctx, 'nexus-smoke', 'nexus')
     try {
       await verify(ctx, handle.agent, adapter)
