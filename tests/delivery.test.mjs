@@ -197,14 +197,14 @@ test('普通对话、中断、多工具与附件不归入交付附言', () => {
   assert.equal(check([text, call, { type: 'image' }]), null)
 })
 
-test('普通长回复不触发格式纠偏，卡片目录变化才重新提供目录', () => {
+test('普通长回复和卡片目录变化均不重新开放上下文注入', () => {
   const state = contextWindows.init({}, 0)
   const message = { content: [{ type: 'text', text: '说明。'.repeat(100) }] }
   assert.equal(contextWindows.apply(state, { type: 'assistant/message', seq: 1, data: { message } }), state)
   const snapshot = text => ({ type: 'user/message', seq: 2, data: { source: { kind: 'runtime-context', sections: [{ name: 'nexus:catalog', text }] } } })
   const first = contextWindows.apply(state, snapshot('a'))
   assert.equal(contextWindows.apply(first, snapshot('a')), first)
-  assert.notEqual(contextWindows.apply(first, snapshot('b')), first)
+  assert.equal(contextWindows.apply(first, snapshot('b')), first)
 })
 
 test('模板复制保留字段但不共享板块标识；文件地址区分远程主机', () => {

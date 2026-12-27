@@ -56,23 +56,28 @@ test('提案不消耗窗口，同内容的尾部快照压缩后仍补一次，�
   assert.equal(Object.hasOwn(target, 'project'), false)
 })
 
-test('派发上限以提交的上下文去重，更改额度会刷新而普通用量变动不会', () => {
+test('派发额度、阶段和卡片目录变化只在成功压缩后进入下一份快照', () => {
   const history = []
   const target = { project: sections => ({ sections }) }
   const restore = bindContextWindow({ runtimeContext: target, session: {} }, { stateOf: () => fold(history) })
-  const proposal = (limit, used) => [{ name: 'nexus:dispatch-limit', text: String(limit) }, { name: 'nexus:dispatch-balance', text: String(used) }]
+  const proposal = (limit, used, phases = [], cards = []) => [
+    { name: 'nexus:dispatch-limit', text: String(limit) },
+    { name: 'nexus:dispatch-balance', text: String(limit - used) },
+    { name: 'nexus:catalog', text: JSON.stringify({ phases, cards }) },
+  ]
   const commit = sections => history.push({ type: 'user/message', data: { source: { kind: 'runtime-context', sections } } })
   const first = proposal(2, 0)
   assert.deepEqual(target.project(first), { sections: first })
   commit(first)
   assert.equal(target.project(proposal(2, 1)), undefined)
-  const edit = proposal(1, 1)
-  assert.deepEqual(target.project(edit), { sections: edit })
-  assert.deepEqual(target.project(edit), { sections: edit })
-  commit(edit)
+  assert.equal(target.project(proposal(1, 1)), undefined)
+  assert.equal(target.project(proposal(2, 0, ['review'])), undefined)
+  const edit = proposal(2, 0, [], ['summary'])
   assert.equal(target.project(edit), undefined)
   history.push(event('compaction/start'), event('compaction/summary'), event('compaction/end'))
   assert.deepEqual(target.project(edit), { sections: edit })
+  commit(edit)
+  assert.equal(target.project(first), undefined)
   restore()
 })
 

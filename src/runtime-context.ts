@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { record } from './templates.ts'
 import type { Agent } from './host'
 
 // The log, not the current surface or an in-memory turn counter, owns admission.
@@ -7,7 +6,6 @@ import type { Agent } from './host'
 const stateSchema = z.strictObject({
   inherited: z.int().nonnegative(),
   admitted: z.boolean(),
-  dispatchPolicy: z.string().nullable(),
   compaction: z.string().nullable(),
   summarized: z.boolean(),
 })
@@ -15,18 +13,9 @@ type State = z.infer<typeof stateSchema>
 interface SessionEvent {
   seq: number
   type: string
-  data: { source?: { kind?: string; sections?: readonly unknown[] }; compactionId?: string; error?: unknown }
+  data: { source?: { kind?: string }; compactionId?: string; error?: unknown }
 }
 export interface Admission { stateOf(session: object): State }
-
-function dispatchPolicy(sections: readonly unknown[] = []) {
-  const keys: string[] = []
-  for (const row of sections) {
-    if (record(row) && (row.name === 'nexus:dispatch-limit' || row.name === 'nexus:catalog')
-      && typeof row.text === 'string') keys.push(row.text)
-  }
-  return keys.length ? JSON.stringify(keys) : null
-}
 
 // Publication of a final answer must not race a pending completion notice.
 export function hasPendingSettlement(agent: Agent): boolean {
@@ -37,16 +26,14 @@ export function hasPendingSettlement(agent: Agent): boolean {
 
 export const contextWindows = {
   key: 'nexusContextWindows',
-  stateVersion: 4,
+  stateVersion: 5,
   stateSchema,
-  init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, dispatchPolicy: null, compaction: null,
-    summarized: false }),
+  init: (_header: unknown, inherited: number): State => ({ inherited, admitted: false, compaction: null, summarized: false }),
   apply(state: State, event: SessionEvent): State {
     if (event.seq < state.inherited) return state
     const { type, data } = event
     if (type === 'user/message' && data.source?.kind === 'runtime-context') {
-      const policy = dispatchPolicy(data.source.sections)
-      return state.admitted && policy === state.dispatchPolicy ? state : { ...state, admitted: true, dispatchPolicy: policy }
+      return state.admitted ? state : { ...state, admitted: true }
     }
     if (type === 'compaction/start' && data.compactionId) {
       return { ...state, compaction: data.compactionId, summarized: false }
@@ -78,8 +65,8 @@ export function bindContextWindow(agent: Agent, windows: Admission): () => void 
   let active = true
   const project = (sections: readonly unknown[]) => {
     if (!active) return native.call(target, sections)
-    const state = windows.stateOf(agent.session)
-    if (state.admitted && state.dispatchPolicy === dispatchPolicy(sections)) return undefined
+    // Only a committed compaction reopens admission, never a change in provider output.
+    if (windows.stateOf(agent.session).admitted) return undefined
     const candidate = native.call(target, sections)
     if (candidate !== undefined || !sections.length) return candidate
     // A successful partial compaction can retain an identical snapshot. Render

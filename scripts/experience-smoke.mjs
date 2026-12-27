@@ -207,8 +207,26 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(!requests[0].tools.some(t => ['wait_agent', 'get_subagent_result', 'read', 'write'].includes(t.name)))
     const assignment = requests[0].tools.find(t => t.name === 'subagent').parameters.properties
     assert(assignment.task_id && !assignment.mode && !assignment.isolation)
-    for (const card of [custom, form, progress]) await changes({ saveTemplate: card })
-    await changes({ board })
+
+    // Consecutive template saves change the live catalog, not the current runtime snapshot.
+    const { library } = await changes({ board })
+    const templates = [custom, form, progress]
+    let saved = 0
+    adapter.respond = async req => {
+      if (req.purpose === 'compaction') return text('Templates saved.')
+      requests.push(req)
+      if (saved === templates.length) return text('Done.')
+      const revision = saved ? latest(agent.id, 'nexus_template').revision : library.revision
+      return call('nexus_template', { action: 'save', revision, template: templates[saved++] })
+    }
+    follow('Save the templates')
+    await wait(agent.whenIdle())
+    assert.deepEqual((await changes()).library.templates, templates)
+    assert.equal((await status(agent.session)).filter(e => e.type === 'user/message' && e.data.source?.kind === 'runtime-context').length, 1)
+    assert.deepEqual(catalogData(requests.at(-1)), { phases: [], cards: [] })
+    const engine = ctx.agentPresets.serviceFor(agent, 'compaction')
+    assert(await engine.compactNow(agent, new AbortController().signal))
+
     const input = join(cwd, 'scope.ts'), file = join(cwd, 'review.cjs')
     await writeFile(input, 'export const scope = 1')
     let rootStep = 0, workerStep = 0, workerRequest, taskId, goalId, beforeReopen
@@ -349,6 +367,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert.equal(rootStep, 9)
     const log = await status(agent.session)
     assert.equal(log.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
+    assert.equal(log.filter(e => e.type === 'user/message' && e.data.source?.kind === 'runtime-context').length, 2)
     assert.match(JSON.stringify(workerRequest.messages), /Verify only: Only check review\.cjs/)
     assert.match(JSON.stringify(workerRequest.messages), /verify temporarily; do not create persistent test files/i)
     assert.doesNotMatch(JSON.stringify(workerRequest.messages), /do not repeat successful checks/i)
