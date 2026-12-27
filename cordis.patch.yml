@@ -23,6 +23,23 @@
             name: '@deepseek-ai/dsh-time-context'
           - id: tool-subagent-control
             name: '@deepseek-ai/dsh-tool-subagent-control'
+          - id: card-skills
+            name: cordis:group
+            group: true
+            isolate:
+              skills: true
+            config:
+              - id: skill
+                name: '@deepseek-ai/dsh-skill'
+              - id: skill-filesystem
+                name: '@deepseek-ai/dsh-skill-filesystem'
+                inject: [nexusDispatch]
+                config:
+                  includeDefaultRoots: false
+                  bundledSkillDir: !!js ctx.nexusDispatch.skillDirectory
+                  watch: false
+              - id: tool-skill
+                name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction
             name: cordis:group
             group: true

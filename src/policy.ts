@@ -3,7 +3,7 @@ export const templateManagementTool = 'nexus_template'
 // The coordinator handles scheduling and user-facing decisions and deliveries.
 export const coreCoordinatorTools = [
   'subagent', 'send_message', 'interrupt_agent', 'list_agents',
-  'nexus_tasks', 'nexus_card', templateManagementTool,
+  'nexus_tasks', 'nexus_card', templateManagementTool, 'skill',
 ] as const
 
 export const modelDiscoveryTool = 'list_subagent_models'

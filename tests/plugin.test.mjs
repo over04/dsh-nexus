@@ -18,7 +18,8 @@ const catalog = [{ id: 'nexus' }, { id: 'broken', broken: {} }, { id: 'review' }
 const presets = availablePresets(catalog)
 
 test('Nexus 的代码只从可热更新的宿主条目加载，驻留预设仅含内置插件', () => {
-  const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'))
+  const [{ insert }] = parse(readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8'),
+    { customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: value => value }] })
   const provider = row => /tool-(?:executor|registry)-native$|^dsh-nexus\/tools$/.test(row.name)
   assert.equal(insert.some(provider), false)
   const { plugins } = insert.find(row => row.id === 'preset-nexus').config
@@ -41,8 +42,8 @@ test('Nexus 的代码只从可热更新的宿主条目加载，驻留预设仅�
   assert.match(prefix, /group related decisions.*reuse confirmed answers/i)
 })
 
-test('主代理固定开放模板管理，只有选模工具按模型数量提供', () => {
-  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'nexus_tasks', 'nexus_card', 'nexus_template']
+test('主代理固定开放模板管理与技能加载，只有选模工具按模型数量提供', () => {
+  const base = ['subagent', 'send_message', 'interrupt_agent', 'list_agents', 'nexus_tasks', 'nexus_card', 'nexus_template', 'skill']
   assert.deepEqual([...coreCoordinatorTools], base)
   assert.deepEqual(allowedCoordinatorTools(false), base)
   assert.deepEqual(allowedCoordinatorTools(true), [...base, 'list_subagent_models'])

@@ -1,5 +1,6 @@
 // Isolated DSH host only. No CUA application or MCP connection is opened.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { SessionSettings } from '../src/client/store.ts'
 import { allowedCoordinatorTools } from '../src/policy.ts'
 
@@ -49,15 +50,15 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     requests.push(request)
     return { type: 'text', text: 'OK' }
   }
-  const send = async agent => {
+  const send = async (agent, text = 'Inspect tools') => {
     const start = requests.length
-    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect tools' }] }))
+    agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] }))
     await agent.whenIdle()
     const calls = requests.slice(start).filter(r => r.sessionId === agent.id)
     assert.equal(calls.length, 1)
     const request = calls[0]
     assert.deepEqual(names(agent.session.requestHeader().tools), names(request.tools))
-    assert(request.messages.some(m => m.source?.kind === 'user' && m.content[0]?.text === 'Inspect tools'))
+    assert(request.messages.some(m => m.source?.kind === 'user' && m.content[0]?.text === text))
     return names(request.tools)
   }
   const assertScope = async (agent, expected) => {
@@ -110,13 +111,30 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
   }
   const handle = await createSession(ctx, 'nexus-scope', 'nexus')
   const { agent } = handle
+  const designer = 'nexus-card-designer'
+  const skillBody = readFileSync(new URL(`../skills/${designer}/SKILL.md`, import.meta.url), 'utf8').split('---\n').slice(2).join('---\n').trim()
+  const catalog = who => (ctx.agentPresets.serviceFor(who, 'skills') ?? ctx.skills).list({ scope: who })
+  ctx.skills.register({ name: 'ordinary-skill', source: 'runtime', description: 'Ordinary session', content: 'Example' })
   const fetch = ctx.connection.createSharedFetchHandler('/api')
   const transport = (path, init) => fetch.fetch(new Request(new URL(path, 'http://localhost'), init), ctx.connection.browserPeer)
   const store = new SessionSettings(agent.id, transport)
   try {
     await store.load()
     const included = include(agent)
+    assert.deepEqual(names(await catalog(agent)), [designer])
     await assertScope(agent, base)
+    const first = requests.at(-1).messages.find(m => m.source?.kind === 'skill-catalog')
+    assert.deepEqual(names(first.source.entries), [designer])
+    assert(!JSON.stringify(requests.at(-1).messages).includes('https://json-schema.org/draft/2020-12/schema'))
+    const loaded = await execute(agent, 'skill', { name: designer })
+    assert.equal(loaded.isError, false, JSON.stringify(loaded.error))
+    assert.equal(loaded.value.content.trim(), skillBody)
+    assert.equal((await execute(agent, 'skill', { name: 'ordinary-skill' })).isError, true)
+    await send(agent, `/${designer} 设计交互卡片`)
+    const invoked = requests.at(-1).messages.filter(m => m.source?.kind === 'skill-invocation')
+    assert.equal(invoked.length, 1)
+    assert.equal(invoked[0].source.name, designer)
+    assert(invoked[0].content[0].text.includes(skillBody))
     included.register(definition(late))
     agent.ctx.tools.register(definition('late_direct'))
     ctx.tools.register(definition('late_global'))
@@ -166,6 +184,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     assert.equal(workerTodo.isError, true)
     const worker = requests.find(r => r.sessionId === child.id)
     const childTools = names(worker.tools)
+    assert.deepEqual(names(worker.messages.find(m => m.source?.kind === 'skill-catalog').source.entries), ['ordinary-skill'])
     const message = worker.tools.find(t => t.name === 'send_message').parameters.properties
     assert.deepEqual(message.reason.enum, ['blocker', 'decision'])
     assert(!('task_id' in message))
@@ -208,13 +227,16 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     included.register(definition(late))
     const normal = names(read(other))
     assert(!normal.includes('nexus_template'))
+    assert.deepEqual(names(await catalog(other)), ['ordinary-skill'])
     for (const name of [cua, direct, late, 'late_global', 'read', 'write', 'todo_write', ...timeline]) assert(normal.includes(name), name)
     await ctx.agentPresets.select(other, 'nexus')
+    assert.deepEqual(names(await catalog(other)), [designer])
     assert.equal(ctx.tools.get('todo_write', other), undefined)
     assert.notEqual(other.step, nativeStep)
     if (!legacy) assert.deepEqual(names(read(other)), base)
     assert.equal((await execute(other, direct)).error.info?.code, 'UNKNOWN_TOOL')
     await ctx.agentPresets.select(other, 'standard')
+    assert.deepEqual(names(await catalog(other)), ['ordinary-skill'])
     assert.equal(other.step, nativeStep)
     assert.deepEqual(await send(other), [...normal, independent].sort())
     assert(JSON.stringify(requests.at(-1).messages).includes(marker), 'Native planning text must return on preset switch')

@@ -15,6 +15,7 @@
   "files": [
     "lib",
     "src",
+    "skills/nexus-card-designer/SKILL.md",
     "icon.svg",
     "locale",
     "docs/compatibility.md",

@@ -56,6 +56,7 @@ export interface Activation {
 }
 
 export interface Dispatch {
+  readonly skillDirectory: string
   catalog(sessionId: string): string
   card(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>
   template(agent: Agent, input: unknown, signal: AbortSignal): Promise<unknown>

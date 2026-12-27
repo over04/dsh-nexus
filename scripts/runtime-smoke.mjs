@@ -1,7 +1,7 @@
 // dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node scripts/runtime-smoke.mjs --experience
 // dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node --expose-internals scripts/runtime-smoke.mjs --hot-update
 import assert from 'node:assert/strict'
-import { copyFile, mkdtempDisposable } from 'node:fs/promises'
+import { cp, mkdtempDisposable } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -65,7 +65,7 @@ function entries() {
     ...(sessionsOnly ? ['working-directory-context', 'harness-dev-context'] : []),
     ...(communicationOnly || liveBoard ? ['session-query-sqlite'] : []),
     'commands', 'token-meter', 'subagent', 'subagent-spawn-in-process', 'web', 'tools',
-    'tool-registry-native', 'tool-executor-native', 'system-prompt', 'agent-loop',
+    'tool-registry-native', 'tool-executor-native', 'system-prompt', 'agent-loop', 'skill',
     'agent-preset-registry', 'subagent-model-selection-settings', 'preset-standard', `preset-${target}`,
     ...(hasPtc ? ['preset-ptc'] : []),
     'dsh-nexus', 'preset-nexus',
@@ -81,7 +81,7 @@ function entries() {
   rows.find(row => row.id === 'subagent-model-selection-settings').config = { enabled: false, allowedModels: [] }
   const standard = rows.find(row => row.id === 'preset-standard').config
   const groupedControls = standard.plugins.find(row => row.id === 'delegation')?.config?.find(row => row.id === 'tool-subagent-control')
-  const scopeTools = process.argv.includes('--tool-scope') ? ['tool-todo'] : []
+  const scopeTools = process.argv.includes('--tool-scope') ? ['tool-todo', 'tool-skill'] : []
   standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
     ...scopeTools,
     ...(experienceOnly ? [`tool-${shell}`] : []),
@@ -536,8 +536,9 @@ async function verifyHotUpdate(ctx, adapter) {
     await Promise.all(fibers.map(fiber => fiber.await()))
     assert.equal(ctx.tools.getRegistration('nexus_tasks', agent), undefined)
     checkControl()
-    const replacement = join(temp.path, 'nexus-next.mjs')
-    await copyFile(new URL(entry), replacement)
+    const replacement = join(temp.path, 'lib', 'nexus-next.mjs')
+    await cp(new URL(entry), replacement)
+    await cp(new URL('../skills/', entry), join(temp.path, 'skills'), { recursive: true })
     for (const row of entries().filter(row => ids.includes(row.id))) {
       if (row.id === 'dsh-nexus') row.name = pathToFileURL(replacement).href
       await ctx.loader.create(row)
@@ -556,6 +557,9 @@ async function verifyHotUpdate(ctx, adapter) {
     assert.equal(await status(), 'completed')
     fresh = await createSession(ctx, 'hot-new', 'nexus')
     for (const caller of [agent, fresh.agent]) {
+      const skills = ctx.agentPresets.serviceFor(caller, 'skills')
+      const designer = await skills.get('nexus-card-designer', { scope: caller })
+      assert.equal(designer.path, join(temp.path, 'skills', designer.name, 'SKILL.md'))
       assert(ctx.tools.get('subagent', caller))
       assert.equal(ctx.tools.get('read', caller), undefined)
       const { results: [{ result }] } = await ctx.tools.execute({

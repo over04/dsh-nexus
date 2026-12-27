@@ -19,13 +19,17 @@ if (!manifest.engines?.dsh || lock.packages[''].engines?.dsh !== manifest.engine
 }
 const { name } = manifest
 const patch = manifest.dsh?.bundle?.patch
-const required = [patch, manifest.exports['.'], manifest.exports['./client'], manifest.exports['./icon'], './locale/en.json', './locale/zh.json']
+const skill = 'skills/nexus-card-designer/SKILL.md'
+if (!manifest.files.includes(skill)) fail('DSH002', 'package.json', 'missing card design skill in package files')
+const required = [patch, manifest.exports['.'], manifest.exports['./client'], manifest.exports['./icon'], './locale/en.json', './locale/zh.json', './' + skill]
 for (const file of required) {
   if (typeof file !== 'string' || !file.startsWith('./') || relative(root, resolve(root, file)).split(/[\\/]/).includes('..') || !existsSync(resolve(root, file))) {
     fail('DSH002', 'package.json', 'missing or invalid runtime file: ' + String(file))
   }
 }
-const [host, preset] = parse(load(patch))[0].insert
+const [host, preset] = parse(load(patch), {
+  customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }],
+})[0].insert
 if (host.id !== name || host.name !== name || preset.id !== 'preset-nexus' ||
     preset.name !== '@deepseek-ai/dsh-agent-preset' || preset.config.id !== 'nexus' ||
     preset.config.plugins.some((row: { name: string }) => row.name === name || row.name.startsWith(name + '/'))) {

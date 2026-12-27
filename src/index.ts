@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import {
@@ -759,6 +760,7 @@ export async function startNexus(ctx: Host, presets: PresetBindings) {
   }
 
   const dispatch: Dispatch = {
+    skillDirectory: fileURLToPath(new URL('../skills/', import.meta.url)),
     catalog: dashboard.catalog,
     template: manageTemplates,
     canRender: live.canRender,
