@@ -1,6 +1,6 @@
 {
   "name": "dsh-nexus",
-  "version": "0.0.1",
+  "version": "0.0.1-dev.9",
   "description": "Nexus：主代理协调工作，子代理使用新会话指定的预设执行任务。",
   "type": "module",
   "license": "MIT",
