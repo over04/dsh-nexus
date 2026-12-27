@@ -7,11 +7,12 @@ import { readLibrary } from './profiles.ts'
 import { getTemplate } from './templates.ts'
 import { dispatchTask, emptyTaskBook, runTaskCommand, settleTask } from './tasks.ts'
 import { createLiveFeed } from './live.ts'
+import { appendMessage, bindDiscussion, messageTargets } from './discussion.ts'
 import { createMonitor, lastSample } from './monitor.ts'
 import { assembleCard, cardFields } from './delivery.ts'
 import type { Activity } from './activity.ts'
-import type { BoardSession } from './dashboard.ts'
-import type { Agent, Domain, Host, Serial, SubagentRunEvent } from './host.ts'
+import type { BoardMessage, BoardSession } from './dashboard.ts'
+import type { Agent, Domain, Host, Serial, StoredActivity, SubagentRunEvent } from './host.ts'
 import type { ProfileLibrary, WorkerRecord } from './shared.ts'
 import type { TaskBook } from './tasks.ts'
 
@@ -120,11 +121,19 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
 
   // Coalesce activity independently of durable task and decision writes. The last notification can
   // arrive inside monitor.clear(), so capture synchronously, and retain it until the write commits.
-  const pending = new Map<string, Activity>()
+  const pending = new Map<string, StoredActivity>()
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
-  function restore(id: string) {
+  function recorded(id: string) {
     const saved = pending.get(id) ?? activities.get(id)
-    if (saved) monitor.restore(id, saved)
+    return saved?.coordinatorId && saved.coordinatorId !== id ? undefined : saved
+  }
+  function restore(id: string) {
+    const saved = recorded(id)
+    if (!saved) return
+    // Private discussion shares the write and deletion lifecycle, not the public activity payload.
+    const { messages, ...activity } = saved
+    monitor.restore(id, activity)
+    return messages
   }
   function snapshot(id: string) {
     const activity = monitor.snapshot(id, sessions.get(id)?.workers)
@@ -145,8 +154,11 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
       if (pending.get(id) === value) pending.delete(id)
     })
   }
-  function observed(id: string) {
-    pending.set(id, snapshot(id))
+  function observed(id: string, message?: BoardMessage) {
+    const previous = recorded(id)?.messages
+    const messages = message ? appendMessage(previous ?? [], message) : previous
+    if (message && messages === previous) return
+    pending.set(id, { ...snapshot(id), ...(messages && { messages }) })
     if (!timers.has(id)) {
       const timer = setTimeout(() => {
         void flush(id)?.catch(() => { /* Retain the snapshot for the next change or idle flush. */ })
@@ -154,7 +166,7 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
       timer.unref()
       timers.set(id, timer)
     }
-    live.changed(id)
+    live.changed(id, !message)
   }
   const rootTurn = (parent: Agent) => ctx.agents.turnBoundaryOf(parent.session).lastTurn
   const monitor = createMonitor(ctx, agent => {
@@ -164,6 +176,10 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
   }, observed, id => settings(id).board, taskOf, agent => {
     const run = runs.get(agent.id)
     return run?.turn ?? rootTurn(run?.parent ?? agent)
+  })
+  bindDiscussion(ctx, owner, (id, message) => {
+    restore(id)
+    observed(id, message)
   })
 
   function peers(id: string) {
@@ -186,12 +202,13 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
   }
   function project(agent: Agent): BoardSession {
     const { id } = agent
-    restore(id)
+    const messages = restore(id)
     const tasks = bookOf(id)
     const { board: config } = settings(id)
     const activity = snapshot(id)
     const cwd = agent.session.header?.cwd
     return { id, title: titleOf(agent, tasks), activity, tasks, config, cards: cards.get(id) ?? [],
+      messages, messageTargets: messageTargets(ctx, agent, activity.workers, owner),
       ...(cwd && cwd.length <= 4096 && !/[\x00-\x1f\x7f]/.test(cwd) ? { cwd } : {}) }
   }
   const live = createLiveFeed({

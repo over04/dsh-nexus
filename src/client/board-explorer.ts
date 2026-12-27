@@ -1,23 +1,22 @@
 import type { ChangeEvent, ReactNode } from 'react'
 import type { ActivityFile, ActivityFileChange, FileStatus } from '../activity.ts'
 import { fileLocation } from '../file-path.ts'
-import { phaseColor } from '../phases.ts'
 import { elapsed } from './board-data.ts'
 import type { SessionView } from './board-data.ts'
 import type { BoardControls } from './board.ts'
 import type { Translate } from './models.ts'
 export { css } from './board-explorer-style.ts'
 
-export const zh = { explorerAgentEmpty: '暂无代理', explorerFilesEmpty: '暂无变更文件', explorerFilesNoMatches: '没有匹配的文件',
+export const zh = { explorerFilesEmpty: '暂无变更文件', explorerFilesNoMatches: '没有匹配的文件',
   explorerSearch: '搜索文件', explorerFolders: '按目录', explorerList: '平铺', explorerRoot: '项目根目录', explorerOther: '其他位置',
-  explorerOpen: '打开文件：{name}', explorerMore: '更多操作：{name}', explorerChanges: '变更记录 ({n})', explorerTasks: '负责任务',
+  explorerOpen: '打开文件：{name}', explorerChanges: '变更记录 ({n})',
   explorerIdle: '空闲', explorerAdded: '新增', explorerModified: '修改', explorerDeleted: '删除', explorerUnknown: '变更类型未记录' }
-export const en: Record<keyof typeof zh, string> = { explorerAgentEmpty: 'No agents', explorerFilesEmpty: 'No changed files', explorerFilesNoMatches: 'No matching files',
+export const en: Record<keyof typeof zh, string> = { explorerFilesEmpty: 'No changed files', explorerFilesNoMatches: 'No matching files',
   explorerSearch: 'Search files', explorerFolders: 'Folders', explorerList: 'List', explorerRoot: 'Project root', explorerOther: 'Other locations',
-  explorerOpen: 'Open file: {name}', explorerMore: 'More actions: {name}', explorerChanges: 'Changes ({n})', explorerTasks: 'Assigned tasks',
+  explorerOpen: 'Open file: {name}', explorerChanges: 'Changes ({n})',
   explorerIdle: 'Idle', explorerAdded: 'Added', explorerModified: 'Modified', explorerDeleted: 'Deleted', explorerUnknown: 'Change type not recorded' }
 
-const statuses = { running: 'boardRunning', completed: 'boardDelivered', aborted: 'boardAborted', error: 'boardError',
+export const statuses = { running: 'boardRunning', completed: 'boardDelivered', aborted: 'boardAborted', error: 'boardError',
   'max-tokens': 'boardLimit', refusal: 'boardRefusal', blocked: 'boardBlocked', idle: 'explorerIdle' } as const
 const fileStates = { A: 'explorerAdded', M: 'explorerModified', D: 'explorerDeleted' } as const
 interface ExplorerProps {
@@ -116,65 +115,9 @@ export function createBoardExplorer(React: typeof import('react')) {
       strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: path }))
   }
   const openGlyph = () => glyph('M9 3h4v4m0-4L7 9m4 0v4H3V5h4')
-  const moreGlyph = () => glyph('M3 8h.1M8 8h.1M13 8h.1')
-  function stateGlyph(status: keyof typeof statuses) {
-    return glyph(status === 'running' ? 'M8 2.5a5.5 5.5 0 1 0 5.5 5.5M8 5v3l2 1.5'
-      : status === 'completed' ? 'M3 8l3 3 7-7' : status === 'idle' ? 'M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z'
-        : status === 'blocked' ? 'M8 5v3m0 3h.1M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z' : 'M5 5l6 6m0-6-6 6')
-  }
   function section(view: SessionView, multiple: boolean, body: ReactNode) {
     return h('section', { className: 'nx-explorer-session', key: view.session.id, 'aria-label': view.session.title },
       multiple && h('h3', { className: 'nx-explorer-title', title: view.session.title }, view.session.title), body)
-  }
-
-  function Agent({ row, view, t, controls, openTask }: { row: ReturnType<typeof explorerAgents>[number]; view: SessionView; t: Translate;
-    controls?: BoardControls; openTask: ExplorerProps['openTask'] }) {
-    const [stopState, setStopState] = React.useState<'busy' | 'failed'>()
-    const details = React.useRef<HTMLDetailsElement>(null)
-    const trigger = React.useRef<HTMLElement>(null)
-    const status = t(statuses[row.status])
-    const label = row.phase || status
-    const visit = controls && (row.main ? controls.visitSession : () => controls.visit(row.id))
-    const canStop = !!controls && !row.main && row.status === 'running'
-    const time = elapsed(row.time)
-    const contents = [h('span', { key: 'icon', className: 'nx-explorer-state-icon', 'data-status': row.status, title: status }, stateGlyph(row.status)),
-      h('strong', { key: 'name', title: row.name }, row.name),
-      h('span', { key: 'status', className: 'nx-explorer-status', title: row.phase ? `${row.phase} · ${status}` : status },
-        row.phase && h('i', { style: { backgroundColor: phaseColor(row.phase) }, 'aria-hidden': true }), label),
-      h('span', { key: 'time', className: 'nx-explorer-time', title: time }, time)]
-    function closeMenu(focus: boolean) {
-      if (details.current) details.current.open = false
-      if (focus) trigger.current?.focus()
-    }
-    async function stop() {
-      if (!canStop || !controls || stopState === 'busy') return
-      setStopState('busy')
-      try { await controls.stop(row.id); setStopState(undefined); closeMenu(true) } catch { setStopState('failed') }
-    }
-    return h('li', { className: 'nx-explorer-agent-row' },
-      visit ? h('button', { type: 'button', className: 'nx-explorer-agent', onClick: visit }, contents)
-        : h('div', { className: 'nx-explorer-agent' }, contents),
-      (canStop || row.tasks.length > 0 || stopState === 'failed') && h('details', { className: 'nx-explorer-menu', ref: details,
-        onKeyDown(event: React.KeyboardEvent) { if (event.key === 'Escape' && details.current?.open) { event.stopPropagation(); closeMenu(true) } },
-        onBlur(event: React.FocusEvent) { if (!event.currentTarget.contains(event.relatedTarget)) closeMenu(false) },
-      }, h('summary', { ref: trigger, className: 'nx-explorer-menu-trigger', title: t('explorerMore').replace('{name}', () => row.name),
-        'aria-label': t('explorerMore').replace('{name}', () => row.name) }, moreGlyph()),
-      h('div', { className: 'nx-explorer-menu-body' }, canStop && h('button', { type: 'button', disabled: stopState === 'busy',
-        onClick: () => void stop(), className: 'nx-explorer-stop' }, t(stopState === 'busy' ? 'boardStopping' : 'boardStop')),
-      stopState === 'failed' && h('span', { role: 'alert' }, t('boardStopError')),
-      row.tasks.length > 0 && h('span', { className: 'nx-explorer-caption' }, t('explorerTasks')),
-      row.tasks.map(task => h('button', { type: 'button', key: task.id, title: task.title, onClick() { closeMenu(true); openTask(view.session.id, task.id) } }, task.title)))))
-  }
-
-  function Agents({ t, views, now, controls, openTask }: ExplorerProps) {
-    const all = views.map(view => ({ view, rows: explorerAgents(view, now) })).filter(entry => entry.rows.length)
-    const sessions = all.map(({ view, rows }) => {
-      const actorControls = controls?.(view)
-      return section(view, all.length > 1, h('ul', { className: 'nx-explorer-agent-list' }, rows.map(row =>
-        h(Agent, { key: row.id, row, view, t, controls: actorControls, openTask }))))
-    })
-    return h('div', { className: 'nx-explorer nx-explorer-agents' }, sessions.length ? sessions
-      : h('div', { className: 'nx-explorer-empty' }, t('explorerAgentEmpty')))
   }
 
   function mark(status: FileStatus | undefined, t: Translate) {
@@ -242,5 +185,5 @@ export function createBoardExplorer(React: typeof import('react')) {
       }) : h('div', { className: 'nx-explorer-empty', role: 'status' }, t(search && all.length ? 'explorerFilesNoMatches' : 'explorerFilesEmpty')))
   }
 
-  return { Agents, Files, RelatedFiles }
+  return { Files, RelatedFiles }
 }

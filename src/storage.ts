@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { isActivity } from './activity.ts'
-import type { Activity } from './activity.ts'
-import type { Host } from './host.ts'
+import { isBoardMessages } from './dashboard.ts'
+import type { Host, StoredActivity } from './host.ts'
 import { board, dispatchValue, effort, id, route, routes, setting, storedBoard, storedSettings } from './profiles.ts'
 import { stripRetiredBoardSettings } from './phases.ts'
 import { primitives } from './reply.ts'
@@ -51,7 +51,11 @@ function stripRetiredActivity(value: unknown) {
   })
   return { ...rest, events }
 }
-const activity = z.preprocess(stripRetiredActivity, z.custom<Activity>(isActivity))
+const activity = z.preprocess(stripRetiredActivity, z.custom<StoredActivity>(value => {
+  if (!record(value)) return false
+  const { messages, ...snapshot } = value
+  return isActivity(snapshot) && (messages === undefined || (!!snapshot.coordinatorId && isBoardMessages(messages)))
+}))
 
 const settings = z.string().refine(raw => {
   if (!raw.startsWith('{')) return raw.length <= 1024 && !/[\s{}[\]"]/.test(raw)

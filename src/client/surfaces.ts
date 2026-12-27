@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { maxMessageLength } from '../dashboard.ts'
 import { cardFromMeta, isCard } from '../card-data.ts'
 import type { ReplyCard } from '../reply.ts'
 import { record } from '../templates.ts'
@@ -107,6 +108,18 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
   let sidebar: Pane | undefined, workspace: SurfaceServices['uiWorkspace'] | undefined
   let cards = false
   const feed = createLiveStore(settingsTransport(window), () => cards)
+  let coordinator: Client['remote']['session'] | undefined
+  let children: Client['remote']['subagents'] | undefined
+  ctx.inject(['remote:session'], scope => scope.effect(() => {
+    coordinator = scope.remote.session
+    feed.refresh()
+    return () => { coordinator = undefined; feed.refresh() }
+  }))
+  ctx.inject(['remote:subagents'], scope => scope.effect(() => {
+    children = scope.remote.subagents
+    feed.refresh()
+    return () => { children = undefined; feed.refresh() }
+  }))
   const prompts = new Map<string, HTMLDivElement>()
   ctx.effect(() => () => feed.dispose())
   ctx.on('connection/reset', () => feed.refresh())
@@ -138,9 +151,25 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
       if (!live.error && id !== sessionId) return live.update?.activity.workers.find(worker => worker.id === id && worker.startedAt === start)
     }
     const props = {
-      activity, t, sessionId, title: update.title, tasks, config, cwd, cards: publications, sessions, expanded: modal,
-      pendingDecision: !!decision,
-      expand: seat === 'panel' ? () => setModal(true) : undefined,
+      activity, t, sessionId, title: update.title, tasks, config, cwd, cards: publications, sessions,
+      pendingDecision: !!decision, messages: update.messages,
+      messageTargets: error ? [] : update.messageTargets?.filter(id => id === sessionId
+        ? typeof coordinator?.prompt === 'function' : typeof children?.prompt === 'function'),
+      async sendMessage(id: string, text: string) {
+        const live = source.snapshot()
+        if (live.error || !live.update?.messageTargets?.includes(id) || !text.trim() || text.length > maxMessageLength) throw new Error('stale')
+        // A human prompt must go through the Gateway, never an agent's send_message tool.
+        const request = { requestId: 'nexus-' + crypto.randomUUID(), clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+          content: [{ type: 'text' as const, text }] }
+        if (id === sessionId) {
+          const result = await coordinator?.prompt?.({ ...request, sessionId, mode: 'steer' })
+          if (!result?.ok || !result.value.accepted) throw new Error('Not accepted')
+        } else {
+          if (!currentWorker(id)) throw new Error('stale')
+          const result = await children?.prompt?.({ ...request, childSessionId: id, delivery: 'steer' })
+          if (!result?.ok || !result.value.messageId) throw new Error('Not accepted')
+        }
+      },
       open() {
         if (sidebar && window.matchMedia('(min-width: 900px)').matches) {
           try { if (sidebar.openTabIn(sessionId, boardKind)) return } catch { /* No adopted view. */ }
@@ -148,8 +177,8 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
         setModal(true)
       },
       async stop(id: string) {
-        if (currentWorker(id)?.status !== 'running') throw new Error('stale')
-        const result = await ctx.remote.subagents.interruptByUser(id)
+        if (!children || currentWorker(id)?.status !== 'running') throw new Error('stale')
+        const result = await children.interruptByUser(id)
         if (!result.ok || !result.value.accepted) throw new Error('Not accepted')
       },
       visit(id: string) {
@@ -191,7 +220,7 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
       const content = h(React.Fragment, null, (error || notice) && h('div', { role: 'alert', className: 'nexus-field-error' },
         t(notice ?? 'liveError')), body)
       if (!modal) return h('div', { className: 'nexus-board-pane nexus-board-frame' }, content)
-      return h(Portal, null, h(Modal, { wide: true, className: 'nexus-board-dialog', title: `${t('boardTitle')} · ${t('boardPanorama')}`,
+      return h(Portal, null, h(Modal, { wide: true, className: 'nexus-board-dialog', title: t('boardTitle'),
         closeLabel: t('close'), onClose: () => setModal(false) }, h('div', { className: 'nexus-board-frame' }, content)))
     }
     if (seat === 'panel') return h(Board, { ...props, frame })

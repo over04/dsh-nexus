@@ -59,7 +59,7 @@ try {
   for (const entry of ['nexus-board-trigger', 'sidebar.right.pane.tab', 'conversation.input.dock', 'conversation.chat.turnTail',
     'nexus-settings-tabs', 'nexus-board-settings', 'nexus-phase-form', 'nexus-template-settings', 'nexus-template-manager',
     'nxs-studio', 'nxs-palette', 'nxs-schema', 'nxs-identity', 'nexus-card-node', 'nexus-decision-reopen', 'nexus-reply-item',
-    'nx-session', 'nx-task-name', 'nx-task-detail', 'nx-tab-count', 'nx-explorer-agents', 'nx-explorer-files',
+    'nx-session', 'nx-atlas', 'nx-node-intro', 'nx-board-window', 'nx-discussion', 'nx-notes', 'nx-viz-scroll', 'nx-explorer-files',
     'nx-history-task', 'compare=1', 'nexus-delivery-note']) assert(body.includes(entry), entry)
   assert.doesNotMatch(body, /templateBindings|nexus-template-bar|使用时机|卡片模板|识别规则/)
   assert.doesNotMatch(body, /nexus-alert-(?:row|details)|测试提醒|Test reminders|boardSaved/)

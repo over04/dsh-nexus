@@ -50,7 +50,14 @@ export interface TaskRow {
   task: TaskNode; owners: string[]; children: TaskRow[]; rounds: TaskRound[]
   events: ActivityEvent[]; runningPhases: ReturnType<typeof activePhases>; files: ActivityFile[]; done: number; total: number; progress: number
 }
-export interface BoardFilter { query: string; phase: string; status: string; agent?: string }
+export interface BoardFilter {
+  query: string; phase: string; status: string; agent?: string
+  labels?: { worker: string; direct: string }
+}
+
+export function workerLabel(template: string, ordinal: number) {
+  return template.replace('{n}', String(ordinal).padStart(2, '0'))
+}
 
 export function finalTask(task: TaskNode) {
   return task.status === 'completed' || task.status === 'merged' || task.status === 'cancelled'
@@ -153,7 +160,7 @@ function totals(rows: TaskRow[]) {
   return { done, total, progress }
 }
 
-function selectFiles(files: ActivityFile[], include: (file: Pick<ActivityFileChange, 'agentId' | 'taskId'>) => boolean) {
+export function selectFiles(files: ActivityFile[], include: (file: Pick<ActivityFileChange, 'agentId' | 'taskId'>) => boolean) {
   return files.flatMap(file => {
     if (!file.changes) return include(file) ? [file] : []
     const changes = file.changes.filter(include)
@@ -173,9 +180,17 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   for (const worker of activity.workers) names.set(worker.id, worker.name)
   names.set(activity.coordinatorId ?? session.id, coordinator)
   const name = (id: string) => names.get(id) ?? id
-  const query = filter.query.trim().toLowerCase()
-  const bySession = session.title.toLowerCase().includes(query)
-  const byAgent = (id: string) => name(id).toLowerCase().includes(query)
+  const normalize = (text: string) => text.toLowerCase().replace(/\s+/g, '')
+  const query = normalize(filter.query)
+  const bySession = normalize(session.title).includes(query)
+  const found = new Set<string>()
+  if (query) {
+    for (const [id, label] of names) if (normalize(label).includes(query)) found.add(id)
+    activity.workers.forEach((worker, i) => {
+      if (normalize(worker.label).includes(query) || (filter.labels && normalize(workerLabel(filter.labels.worker, i + 1)).includes(query))) found.add(worker.id)
+    })
+  }
+  const byAgent = (id: string) => !query || found.has(id) || (!names.has(id) && normalize(id).includes(query))
   const { phase, status, agent } = filter
   const filtered = Boolean(query || phase || status || agent)
   const byPhase = (e: ActivityEvent) => (!phase || e.phase === phase) && (!agent || e.agentId === agent)
@@ -204,7 +219,9 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
     const events = linked.get(task.id) ?? []
     const ids = new Set(versions.flatMap(v => [...v.task.owners, ...(v.task.runs ?? []).map(r => r.agentId)]))
     for (const event of events) ids.add(event.agentId)
-    const titleMatch = parentMatch || [task.title, task.note].some(text => text?.toLowerCase().includes(query))
+    const direct = task.kind !== 'goal' && !branches.has(task.id) && task.owners.length === 1
+      && (task.owners[0] === session.id || task.owners[0] === activity.coordinatorId)
+    const titleMatch = parentMatch || [task.title, task.note, direct && filter.labels?.direct].some(text => text && normalize(text).includes(query))
     const children = (branches.get(task.id) ?? []).flatMap(child => visit(child, titleMatch))
     const stateMatch = !status || (status === 'unfinished' ? !finalTask(task) : task.status === status)
     const ownMatch = stateMatch && (!phase || events.length > 0)
@@ -235,6 +252,7 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   for (const event of events) if (event.end === undefined && (!followEvent?.phase || event.phase)) followEvent = event
   const active = workers.some(w => w.status === 'running') || !!followEvent
   const match = !filtered || rows.length > 0 || workers.length > 0 || events.length > 0
+    || (!phase && !status && !agent && (bySession || byAgent(session.id)))
   return { session, rows, events, followEvent, workers, files, name, filtered, active, match, ...totals(rows) }
 }
 
@@ -242,10 +260,10 @@ export type SessionView = ReturnType<typeof projectSession>
 
 // Use the current feed (never its comparison copy) for the session with actionable controls.
 export function boardSources(source: Omit<BoardSession, 'id' | 'title'> & { sessionId?: string; sessions?: BoardSession[] }, label: string) {
-  const { activity, tasks, config, cards, cwd, pendingDecision, sessions = [] } = source
+  const { activity, tasks, config, cards, cwd, pendingDecision, messages, messageTargets, sessions = [] } = source
   const id = source.sessionId ?? tasks?.sessionId ?? activity.coordinatorId ?? ''
   const title = sessions.find(session => session.id === id)?.title || label
-  const current: BoardSession = { id, title, activity, tasks, config, cards, cwd, pendingDecision }
+  const current: BoardSession = { id, title, activity, tasks, config, cards, cwd, pendingDecision, messages, messageTargets }
   return [current, ...sessions.filter(session => session.id !== id)]
 }
 

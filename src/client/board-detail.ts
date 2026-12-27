@@ -1,91 +1,116 @@
 import type { ReactNode } from 'react'
-import { phaseColor } from '../phases.ts'
 import type { BoardControls } from './board.ts'
-import { createBoardExplorer } from './board-explorer.ts'
-import { elapsed, taskTime, telemetryAt } from './board-data.ts'
+import { createBoardExplorer, explorerAgents, statuses } from './board-explorer.ts'
+import { createCharts, clock } from './board-charts.ts'
+import { elapsed, selectFiles, taskTime } from './board-data.ts'
 import type { SessionView, TaskRow } from './board-data.ts'
-import { taskStates } from './board-tree.ts'
+import { assignedTasks } from './board-records.ts'
+import type { BoardTarget, createDrafts } from './board-records.ts'
+import { createRecords, zh as recordZh, en as recordEn } from './board-discussion.ts'
+import { findTask, taskStates } from './board-tree.ts'
 import { createWorkCard } from './cards.ts'
 import type { Translate } from './models.ts'
 import { createBoardHistory } from './task-activity-view.ts'
+export { css } from './board-detail-style.ts'
 
-export function taskPhaseProgress(view: SessionView, row: TaskRow, now: number) {
-  const events = row.task.kind === 'goal' ? row.events : row.rounds.flatMap(round => round.events)
-  const telemetry = telemetryAt(view.session.activity, events, now)
-  const active = new Set(events.filter(event => event.end === undefined).map(event => event.phase))
-  return (view.session.config?.phases ?? []).map(({ name }) => ({ name, active: active.has(name),
-    recorded: (telemetry.counts[name] ?? 0) > 0, duration: telemetry.durations[name] ?? 0 }))
-}
-
-function startedAt(row: TaskRow) {
-  let earliest: number | undefined
-  const include = (time: number) => { earliest = earliest === undefined ? time : Math.min(earliest, time) }
-  function collect(branch: TaskRow) {
-    for (const round of branch.rounds) {
-      for (const run of round.runs) include(run.startedAt)
-      for (const event of round.events) include(event.start)
-    }
-    if (row.task.kind === 'goal') for (const child of branch.children) collect(child)
-  }
-  collect(row)
-  return earliest
-}
+export const zh = { ...recordZh, nodeTask: '任务', nodeGroup: '任务组', nodeChildren: '下级任务', nodeDirect: '直属任务',
+  nodeWorkers: '子代理', nodeAssigned: '分配任务', nodeDelegator: '派发方', nodeParent: '上级', boardSession: '会话' }
+export const en: Record<keyof typeof zh, string> = { ...recordEn, nodeTask: 'Task', nodeGroup: 'Task group', nodeChildren: 'Subtasks', nodeDirect: 'Direct tasks',
+  nodeWorkers: 'Subagents', nodeAssigned: 'Assigned tasks', nodeDelegator: 'Delegated by', nodeParent: 'Parent', boardSession: 'Session' }
 
 interface DetailProps {
-  t: Translate; view: SessionView; row: TaskRow; now: number; controls?: BoardControls;
-  openTask(id: string): void; visitDecision?(): void
+  t: Translate; view: SessionView; target: BoardTarget; row?: TaskRow; now: number; controls?: BoardControls
+  drill(next: BoardTarget): void; visitDecision?(): void; drafts: ReturnType<typeof createDrafts>
 }
 
-export function createTaskDetail(React: typeof import('react')) {
+export function createNodeDetail(React: typeof import('react')) {
   const h = React.createElement
   const Card = createWorkCard(React)
-  const { RelatedFiles } = createBoardExplorer(React)
-  const { TaskHistory } = createBoardHistory(React)
-  function RelatedTasks({ label, ids, view, openTask }: { label: string; ids: string[]; view: SessionView; openTask(id: string): void }) {
-    return ids.length > 0 && h('div', { className: 'nx-detail-references' }, h('strong', null, label), ids.map(id => {
-      const task = view.session.tasks?.tasks.find(item => item.id === id)
-      return task ? h('button', { className: 'nx-plain nx-detail-link', type: 'button', key: id, onClick: () => openTask(id) }, task.title)
-        : h('span', { key: id }, id)
-    }))
+  const { RelatedFiles, Files } = createBoardExplorer(React)
+  const { TaskHistory, SessionHistory } = createBoardHistory(React)
+  const { Donut, FilePie } = createCharts(React)
+  const { Notes, Discussion } = createRecords(React)
+
+  function Stop({ id, controls, t }: { id: string; controls: BoardControls; t: Translate }) {
+    const [state, setState] = React.useState<'busy' | 'failed'>()
+    async function stop() {
+      if (state === 'busy') return
+      setState('busy')
+      try { await controls.stop(id); setState(undefined) } catch { setState('failed') }
+    }
+    return h(React.Fragment, null, h('button', { type: 'button', className: 'nx-node-link nx-node-stop', disabled: state === 'busy', onClick: stop },
+      t(state === 'busy' ? 'boardStopping' : 'boardStop')), state === 'failed' && h('span', { role: 'alert' }, t('boardStopError')))
   }
-  return function TaskDetail({ t, view, row, now, controls, openTask, visitDecision }: DetailProps) {
-    const { task } = row
-    const owners = task.owners.map(view.name).join(' · ')
-    const start = startedAt(row)
-    const started = start === undefined ? undefined : new Date(start)
-    const steps = taskPhaseProgress(view, row, now)
-    const publications = view.session.cards?.filter(item => item.taskId === task.id) ?? []
-    const labeled = (label: string, value: ReactNode) => h('div', null, h('dt', null, label), h('dd', null, value))
-    const workers = view.workers.filter(worker => task.owners.includes(worker.id))
-    return h('article', { className: 'nx-task-detail nx-detail', 'aria-label': task.title, 'data-task-id': task.id },
-      h('header', { className: 'nx-detail-header' },
-        h('p', { className: 'nx-detail-session' }, view.session.title),
-        h('h2', { className: 'nx-detail-title' }, task.title),
-        h('dl', { className: 'nx-detail-facts' },
-          labeled(t('boardStatus'), h('span', { className: 'nx-detail-status', 'data-status': task.status }, t(taskStates[task.status]))),
-          owners && labeled(t('boardOwners'), owners),
-          labeled(t('boardTaskElapsed'), h('span', { className: 'nx-task-time' }, elapsed(taskTime(row, now)))),
-          started && Number.isFinite(started.getTime()) && labeled(t('boardStarted'), h('time', { dateTime: started.toISOString() }, started.toLocaleString())))),
-      steps.length > 0 && h('section', { className: 'nx-detail-section' }, h('h3', null, t('boardPhaseProgress')),
-        h('ol', { className: 'nx-phase-steps' }, steps.map(step => h('li', { key: step.name, 'data-active': step.active },
-          h('span', { className: 'nx-phase-step-name' }, h('i', { className: 'nx-dot', style: { color: phaseColor(step.name) }, 'aria-hidden': true }), step.name),
-          h('span', { className: 'nx-phase-step-state' }, t(step.active ? 'boardOngoing' : step.recorded ? 'boardPhaseRecorded' : 'boardPhaseEmpty')),
-          step.recorded && h('span', { className: 'nx-task-time' }, elapsed(step.duration)))))),
-      (task.note || publications.length > 0) && h('section', { className: 'nx-detail-section' },
-        h('h3', null, t(task.status === 'completed' || publications.length ? 'boardTaskResult' : 'boardTaskNote')),
-        task.note && h('p', { className: 'nx-detail-note' }, task.note),
-        publications.map(({ id, card }) => h(Card, { key: id, t, template: card.template, data: { ...card.work, blocks: card.blocks } }))),
-      h(TaskHistory, { t, view, row, now, openTask }),
-      row.files.length > 0 && h('section', { className: 'nx-detail-section' }, h('h3', null, t('boardFiles')),
-        h(RelatedFiles, { t, view, files: row.files, openFile: controls?.openFile })),
-      h('section', { className: 'nx-detail-section' }, h('h3', null, t('boardRelated')),
-        visitDecision && h('button', { type: 'button', className: 'nx-plain nx-detail-link', onClick: visitDecision }, t('boardPendingDecision'), ' · ', t('boardMainChat')),
-        controls ? h('button', { type: 'button', className: 'nx-plain nx-detail-link', onClick: controls.visitSession }, view.session.title, ' ↗')
-          : h('span', null, view.session.title),
-        workers.map(worker => controls
-          ? h('button', { type: 'button', key: worker.id, className: 'nx-plain nx-detail-link', onClick: () => controls.visit(worker.id) }, worker.name, ' ↗')
-          : h('span', { key: worker.id }, worker.name)),
-        h(RelatedTasks, { label: t('boardDepends'), ids: task.dependsOn, view, openTask }),
-        task.mergedInto && h(RelatedTasks, { label: t('boardMergedInto'), ids: [task.mergedInto], view, openTask })))
+
+  function section(title: string, body: ReactNode, meta?: ReactNode) {
+    return h('section', { className: 'nx-node-part' }, h('h3', { className: 'nx-node-heading' }, title, meta), body)
+  }
+  function dot(status: string) {
+    return h('span', { className: 'nx-node-mark', 'data-state': status, 'aria-hidden': true }, status === 'completed' ? '✓' : '')
+  }
+  return function Detail({ t, view, target, row, now, controls, drill, visitDecision, drafts }: DetailProps) {
+    const { session } = view
+    const { id, kind } = target
+    const main = kind === 'agent' && id === session.id
+    const worker = kind === 'agent' && !main ? view.workers.find(w => w.id === id) : undefined
+    const agents = React.useMemo(() => explorerAgents(view, now), [view, now])
+    const agent = kind === 'agent' ? agents.find(a => a.id === id) : undefined
+    const items = React.useMemo(() => row ? row.children : assignedTasks(view.rows, id), [view.rows, row, id])
+    const events = React.useMemo(() => row?.events ?? view.events.filter(e => e.agentId === id), [row, view.events, id])
+    const files = React.useMemo(() => row?.files ?? (main ? view.files : selectFiles(view.files, f => f.agentId === id)), [main, row, view.files, id])
+    if (kind === 'task' && !row) return h('p', { className: 'nx-empty', role: 'status' }, t('boardTaskMissing'))
+    const title = row?.task.title || worker?.label || (main ? session.title : view.name(id))
+    const status = row?.task.status ?? agent?.status ?? 'idle'
+    const from = row?.task.createdAt ?? worker?.startedAt ?? (main ? session.activity.startedAt : undefined)
+    const to = status === 'running' ? now : row?.task.updatedAt ?? worker?.endedAt
+    const openTask = (taskId: string) => drill({ kind: 'task', id: taskId })
+    function link(kind: BoardTarget['kind'], id: string) {
+      const text = kind === 'agent' ? view.name(id) : findTask(view.rows, id)?.task.title
+      return text && h('button', { key: id, type: 'button', className: 'nx-node-link', onClick: () => drill({ kind, id }) }, text, ' ↗')
+    }
+    function links(label: string, kind: BoardTarget['kind'], ids: string[]) {
+      return ids.length > 0 && h('span', { className: 'nx-node-links' }, label, ids.map(id => link(kind, id)))
+    }
+    const parents = new Set(items.flatMap(item => item.task.parentId ? [item.task.parentId] : []))
+    const publications = session.cards?.filter(card => row ? card.taskId === id : card.authorId === id) ?? []
+    const done = items.reduce((sum, item) => sum + item.done, 0)
+    const total = items.reduce((sum, item) => sum + item.total, 0)
+    const progress = total ? Math.round(items.reduce((sum, item) => sum + item.total * item.progress, 0) / total) : 0
+    const children = agents.filter(a => !a.main)
+    return h('article', { className: `nx-detail nx-${kind}-detail`, 'aria-label': title,
+      'data-task-id': row?.task.id, 'data-agent-id': kind === 'agent' ? id : undefined },
+      h('div', { className: 'nx-node-intro' },
+        h('div', { className: 'nx-subject' }, h('h2', null, title),
+          h('span', { className: 'nx-status-chip', 'data-state': status }, t(row ? taskStates[row.task.status] : statuses[agent?.status ?? 'idle'])),
+          from !== undefined && h('time', { title: new Date(from).toLocaleString() }, clock(from), to !== undefined && to >= from && ' – ' + clock(to))),
+        h('div', { className: 'nx-node-meta' },
+          row && links(t('boardOwners'), 'agent', row.task.owners),
+          row?.task.parentId && links(t('nodeParent'), 'task', [row.task.parentId]),
+          row && links(t('boardDepends'), 'task', row.task.dependsOn),
+          row?.task.mergedInto && links(t('boardMergedInto'), 'task', [row.task.mergedInto]),
+          !row && !main && links(t('nodeDelegator'), 'agent', [session.id]),
+          !row && !main && links(t('nodeParent'), 'task', [...parents]),
+          controls && (main || worker) && h('button', { type: 'button', className: 'nx-node-link',
+            onClick: main ? controls.visitSession : () => controls.visit(id) }, t('boardVisit'), ' ↗'),
+          controls && worker?.status === 'running' && h(Stop, { key: id, t, id, controls }),
+          visitDecision && main && h('button', { type: 'button', className: 'nx-node-link', onClick: visitDecision }, t('boardPendingDecision')))),
+      items.length > 0 && section(t(row ? 'nodeChildren' : main ? 'nodeDirect' : 'nodeAssigned'), items.map(item =>
+        h('button', { key: item.task.id, className: 'nx-node-row', type: 'button', 'data-state': item.task.status, onClick: () => openTask(item.task.id) },
+          dot(item.task.status), h('span', null, item.task.title), h('time', null, elapsed(taskTime(item, now))), '›')),
+        total > 0 && h('span', { className: 'nx-node-progress' }, `${done} / ${total}`, h('progress', { max: 100, value: progress, 'aria-label': t('boardProgress') }), `${progress}%`)),
+      main && children.length > 0 && section(t('nodeWorkers'), children.map(a => h('button', { key: a.id, type: 'button', className: 'nx-node-row',
+        'data-state': a.status, onClick: () => drill({ kind: 'agent', id: a.id }) }, dot(a.status), h('span', null, a.name), h('time', null, elapsed(a.time)), '›')), h('small', null, children.length)),
+      h(Notes, { t, view, target, drill }),
+      h(Donut, { key: `${kind}:${id}`, t, view, events, now }),
+      kind === 'agent' && h(Discussion, { key: id, t, view, target, controls, drafts, drill }),
+      publications.map(({ id, card }) => h('div', { className: 'nx-node-part', key: id },
+        h(Card, { t, template: card.template, data: { ...card.work, blocks: card.blocks } }))),
+      files.length > 0 && h(React.Fragment, null, h(FilePie, { t, files }),
+        h('details', { className: 'nx-node-part nx-node-files', key: id }, h('summary', null, t('boardFiles')),
+          main ? h(Files, { t, views: [view], controls: () => controls, now, openTask: (_, task) => openTask(task) })
+            : h(RelatedFiles, { t, view, files, openFile: controls?.openFile, openTask: (_, task) => openTask(task) }))),
+      row && h('details', { className: 'nx-node-part nx-node-history', key: 'history:' + id }, h('summary', null, t('historyTask')),
+        h(TaskHistory, { t, view, row, now, openTask })),
+      main && h(SessionHistory, { t, view, now, openTask }))
   }
 }

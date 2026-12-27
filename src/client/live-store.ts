@@ -1,5 +1,6 @@
 import { isActivity } from '../activity.ts'
 import type { BoardSession } from '../dashboard.ts'
+import { isBoardMessages, isMessageId } from '../dashboard.ts'
 import { isDecision, isDecisionAnswer } from '../decision-types.ts'
 import type { Decision } from '../decision-types.ts'
 import { isBoardConfig } from '../phases.ts'
@@ -15,12 +16,14 @@ interface Update extends Omit<BoardSession, 'id' | 'title'> {
 interface View { update?: Update; error?: boolean }
 const initial: View = {}
 
-function validData({ activity, tasks, config, cards, cwd, pendingDecision }: Record<string, unknown>, id: string) {
+function validData({ activity, tasks, config, cards, cwd, pendingDecision, messages, messageTargets }: Record<string, unknown>, id: string) {
   return isActivity(activity) && (activity.coordinatorId === undefined || activity.coordinatorId === id)
     && (cwd === undefined || (typeof cwd === 'string' && cwd.length > 0 && cwd.length <= 4096 && !/[\x00-\x1f\x7f]/.test(cwd)))
     && (pendingDecision === undefined || typeof pendingDecision === 'boolean')
     && (tasks === undefined || (isTaskBook(tasks) && tasks.sessionId === id))
     && (config === undefined || isBoardConfig(config))
+    && (messages === undefined || isBoardMessages(messages))
+    && (messageTargets === undefined || (Array.isArray(messageTargets) && messageTargets.every(isMessageId)))
     && (cards === undefined || isPublishedCards(cards))
 }
 
@@ -32,7 +35,7 @@ function valid(value: unknown, id: string, compare: boolean): value is Update {
   const { sessions } = value
   return sessions === undefined || (compare && Array.isArray(sessions)
     && sessions.every(s => record(s) && typeof s.id === 'string' && s.id && s.id !== id && typeof s.title === 'string'
-      && s.decision === undefined && validData(s, s.id))
+      && s.decision === undefined && s.messages === undefined && s.messageTargets === undefined && validData(s, s.id))
     && new Set(sessions.map(s => s.id)).size === sessions.length)
 }
 

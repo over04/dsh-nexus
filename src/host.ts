@@ -1,7 +1,7 @@
 import type { ZodType } from 'zod'
 import type { Choice, Preset, Route } from './shared'
 import type { Admission, contextWindows } from './runtime-context'
-import type { PublishedCard } from './dashboard'
+import type { BoardMessage, PublishedCard } from './dashboard'
 import type { MonitorHost } from './monitor'
 import type { Activity } from './activity'
 import type { TaskBook } from './tasks'
@@ -73,10 +73,12 @@ export interface ToolRun {
   arguments?: unknown
 }
 
+export type StoredActivity = Activity & { messages?: BoardMessage[] }
+
 interface Tables {
   sessions: Choice
   boards: TaskBook
-  activities: Activity
+  activities: StoredActivity
   decisions: string
   cards: PublishedCard[]
 }
@@ -116,6 +118,7 @@ interface NexusHost {
     setRoot?: unknown
   }
   subagents: {
+    prompt?: unknown
     rootOf(agent: Agent): Agent
     namesOf(agent: Agent): { self: string; parent?: string }
     resolveMaxDepth(): number | undefined
@@ -125,7 +128,7 @@ interface NexusHost {
       delivery: 'parent'; maxDepth?: number; agentOptions?: Partial<Route> & { reasoningEffort?: string }; prompt: { type: 'text'; text: string }[]
     }): Promise<{ childId: string; name: string }>
   }
-  get(key: 'sessionController'): { resolveAgent(id: string): Promise<{ agent?: Agent }> } | undefined
+  get(key: 'sessionController'): { prompt?: unknown; resolveAgent(id: string): Promise<{ agent?: Agent }> } | undefined
   get(key: 'workspaceRegistry'): {
     resolveBySession(sessionId: string): { id: string; sessionIds: readonly string[] } | undefined
     readonly archivedSessionIds: readonly string[]
@@ -139,7 +142,10 @@ interface NexusHost {
     isModelInCatalog?(provider: string, model: string): Promise<boolean>
     resolveCallConfig(config: { provider: string; model: string; reasoningEffort?: string }, signal?: AbortSignal): Promise<unknown>
   } | undefined
-  sessionProjections: { register(definition: typeof contextWindows): Promise<Admission> }
+  sessionProjections: {
+    register(definition: typeof contextWindows): Promise<Admission>
+    getProjections?(session: object, keys: ['subagentCatalog']): unknown
+  }
   storageDomain: { open(spec: {
     name: string; version: number; compatibleVersions?: number[]; tables: { [K in keyof Tables]: { valueSchema: ZodType<Tables[K]> } }
     global: { schema: ZodType<string>; initial: string }
@@ -150,6 +156,7 @@ interface NexusHost {
   provide(key: 'nexusDispatch', service: Dispatch): () => void
   effect(setup: () => () => void | Promise<void>): void
   on(key: 'agent/created' | 'agent/disposed', fn: (event: { agent: Agent }) => void): void
+  on(key: 'agent/inbox/inserted', fn: (event: { agent: Agent; message: unknown }) => void): void
   on(key: 'agent/status', fn: (event: { agent: Agent; status: 'running' | 'idle' }) => void): void
   on(key: 'agent-preset/selected', fn: (id: string, preset: string) => void): void
   on(key: 'domain/changed', fn: (change: { domain: string }) => void): void

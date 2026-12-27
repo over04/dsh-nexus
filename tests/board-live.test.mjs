@@ -96,6 +96,8 @@ test('rejects mismatched scopes, decisions on comparison rows and invalid publis
   for (const changes of [
     { id: 'wrong' }, { tasks: foreign.tasks }, { activity: foreign.activity },
     { pendingDecision: 1 }, { sessions: [{ ...foreign, pendingDecision: 'yes' }] },
+    { messages: [{ from: 'peer', text: 'malformed' }] }, { messageTargets: [42] },
+    { sessions: [{ ...foreign, messages: [] }] }, { sessions: [{ ...foreign, messageTargets: ['other'] }] },
     { sessions: [{ ...foreign, cards: [{}] }] }, { sessions: [{ ...valid, cards: [] }] },
     { sessions: [{ ...foreign, decision: { id: 'private' } }] }, { sessions: [foreign, foreign] },
     { cards: [{ card: form }] }, { config: { ...defaultBoard, phases: [{ id: 'test', name: '无效', description: '测试' }] } },

@@ -37,6 +37,9 @@ export interface SlotProps {
   useDocumentPortal?(): ComponentType<PortalProps>
 }
 
+interface BoardPrompt { requestId: string; content: { type: 'text'; text: string }[]; clientTimeZone?: string }
+type BoardReceipt<T> = Promise<{ ok: true; value: T } | { ok: false }>
+
 export interface Client extends SurfaceServices {
   locale: {
     register(key: string, dict: { zh: typeof zh; en: typeof en }): Dispose
@@ -50,11 +53,17 @@ export interface Client extends SurfaceServices {
   effect(body: () => Dispose): void
   inject(keys: string[], run: (ctx: Client) => void): void
   remote: {
-    subagents: { interruptByUser(id: string): Promise<{ ok: true; value: { accepted: boolean } } | { ok: false }> }
+    subagents: {
+      interruptByUser(id: string): BoardReceipt<{ accepted: boolean }>
+      prompt?(input: BoardPrompt & { childSessionId: string; delivery: 'steer' }): BoardReceipt<{ messageId: string }>
+    }
     $on(event: 'settings/document-updated', fn: (namespace: string) => void): Dispose
     $on(event: CatalogEvent, fn: () => void): Dispose
     models: { catalog(): Promise<CatalogReply> }
-    session: { modelCatalog(): Promise<CatalogReply> }
+    session: {
+      modelCatalog(): Promise<CatalogReply>
+      prompt?(input: BoardPrompt & { sessionId: string; mode: 'steer' }): BoardReceipt<{ accepted: true }>
+    }
   }
   on(event: 'connection/reset', fn: () => void): Dispose
   pluginNavigation: { openBundle(name: string): void }

@@ -147,6 +147,14 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     assert.match(JSON.stringify(last.messages), /completion notice.*assignment once.*end your turn.*do not poll/i)
     assert(contains(workerRequests.findLast(r => r.sessionId === starts[1]).messages, 'Check field A'))
     assert(contains(workerRequests.at(-1).messages, 'Choose A'))
+    const handler = ctx.connection.createSharedFetchHandler('/api')
+    const response = await handler.fetch(new Request('http://localhost/api/nexus/dispatch?view=live&sessionId=' + encodeURIComponent(agent.id)), ctx.connection.browserPeer)
+    assert.equal(response.status, 200)
+    const { messages } = await response.json()
+    assert.deepEqual(messages.map(m => [m.from, m.to, m.text]), [
+      [starts[2], starts[1], 'Check field A'], [agent.id, starts[2], 'Choose A'],
+    ])
+    assert.equal(new Set(messages.map(m => m.id)).size, 2)
     for (const req of workerRequests) {
       const messages = JSON.stringify(req.messages)
       assert.doesNotMatch(messages, /When you finish, use send_message|Send the user a 1–2 sentence update/)
