@@ -14,11 +14,13 @@ export const zh = {
   vizGlobal: '全局阶段耗时', vizPhases: '阶段耗时', vizTotal: '累计耗时', vizFiles: '文档与文件占比', vizAllFiles: '全部文件',
   vizDocuments: '文档', vizSource: '源码', vizTests: '测试', vizOther: '其他', vizFile: '1 份', vizFileCount: '{n} 份',
   vizAgents: '代理时间轴', vizElapsed: '历时', vizPeak: '峰值并行', vizScroll: '代理时间轴，左右滚动查看',
+  vizUnphased: '运行（未标阶段）', vizIdle: '空闲',
 }
 export const en: Record<keyof typeof zh, string> = {
   vizGlobal: 'Overall phase time', vizPhases: 'Phase time', vizTotal: 'Total time', vizFiles: 'File breakdown', vizAllFiles: 'All files',
   vizDocuments: 'Docs', vizSource: 'Source', vizTests: 'Tests', vizOther: 'Other', vizFile: '1 file', vizFileCount: '{n} files',
   vizAgents: 'Agent timeline', vizElapsed: 'Elapsed', vizPeak: 'Peak', vizScroll: 'Agent timeline, scroll horizontally',
+  vizUnphased: 'Run (no phase)', vizIdle: 'Idle',
 }
 
 export const tones = {
@@ -168,7 +170,7 @@ export function createCharts(React: typeof import('react')) {
   }
 
   function Timeline({ t, view, now, phase, openAgent, openTask }: TimelineProps) {
-    const timeline = React.useMemo(() => agentTimeline(view.session, now), [view.session, now])
+    const timeline = React.useMemo(() => agentTimeline(view.session, now, view.runs), [view.session, view.runs, now])
     const drag = React.useRef<{ id: number; start: number; offset: number } | null>(null)
     const moved = React.useRef(false)
     const [dragging, setDragging] = React.useState(false)
@@ -223,8 +225,11 @@ export function createCharts(React: typeof import('react')) {
       moved.current = false
     }
     const title = t('vizAgents')
+    const unphased = t('vizUnphased')
     return h('section', { className: 'nx-viz-time', 'aria-label': title },
       heading(lanes, title, h('small', null, t('vizElapsed'), h('b', null, elapsed(span))), h('small', null, t('vizPeak'), h('b', null, peak))),
+      rows.some(row => row.bars.some(bar => !bar.phase)) && h('div', { className: 'nx-viz-legend' },
+        h('i', { 'aria-hidden': true }), unphased, h('i', { 'aria-hidden': true }), t('vizIdle')),
       h('div', { className: 'nx-viz-tracks' },
         h('div', { className: 'nx-viz-names' }, rows.map(({ id, live }) =>
           h('button', { type: 'button', key: id, 'data-agent-id': id, 'data-main': id === root, 'data-live': live,
@@ -238,14 +243,14 @@ export function createCharts(React: typeof import('react')) {
           h('div', { className: 'nx-viz-grid' }, rows.map(({ id, bars }) =>
             h('div', { key: id, className: 'nx-viz-lane', 'data-agent-id': id }, bars.map((bar, i) => {
               const { taskId, phase: name, start: from, end: to } = bar
-              const label = [view.name(id), bar.label, name, `${clock(from)}–${clock(to)}`, elapsed(to - from)].filter(Boolean).join(' · ')
+              const label = [view.name(id), bar.label, name ?? unphased, `${clock(from)}–${clock(to)}`, elapsed(to - from)].filter(Boolean).join(' · ')
               return h('button', { type: 'button', className: 'nx-viz-bar', key: `${from}:${i}`, 'data-task-id': taskId,
                 'data-phase': name, 'data-dim': !!phase && phase !== name, 'aria-label': label, title: label, 'aria-haspopup': 'dialog',
                 'data-before': bars[i - 1]?.end === from && bars[i - 1]?.taskId === taskId,
                 'data-after': bars[i + 1]?.start === to && bars[i + 1]?.taskId === taskId,
                 style: { left: percent(from - start), width: percent(to - from) },
                 onClick: () => taskId ? openTask(taskId) : openAgent(address(id)) },
-              h('i', { style: { backgroundColor: name ? colors.get(name) : tones.muted } }))
+              h('i', { style: name ? { backgroundColor: colors.get(name) ?? tones.active } : undefined }))
             })))),
           h('div', { className: 'nx-viz-axis', 'aria-hidden': true }, ticks.map(at =>
             h('span', { key: at, style: { left: percent(at - start) } }, tick(at))))))))

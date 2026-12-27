@@ -130,7 +130,8 @@ async function harness(state = storage()) {
   h.ask = (agent, decision, signal) => h.api.card(agent, { action: 'ask', cardId: form.id, decision }, signal)
   h.create = async (agent, title, extra = {}) => (await h.task(agent, { action: 'create', title,
     revision: h.table('boards').get(agent.id)?.revision ?? 0, ...extra })).changes.at(-1)
-  h.start = (parent, name, taskId) => h.api.start(parent, { name, description: name, prompt: '核查', taskId }, signal)
+  h.start = async (parent, name, taskId) => h.api.start(parent, { name, description: name, prompt: '核查',
+    taskId: taskId ?? (await h.create(parent, name)).id }, signal)
   h.begin = async (agent, name, args) => {
     const run = { agent, name, arguments: args, token: Symbol(), signal }
     await h.emit('tools/execute', run, async () => {})
@@ -184,6 +185,7 @@ test('早到结果、复用、迟到事件和失败启动只影响对应运行�
   const task = (await h.live('a')).tasks.tasks[0]
   assert.equal(task.status, 'completed')
   a.session.turn = 2
+  await h.task(a, { action: 'reopen', id: task.id, version: task.version, note: '复核本轮结果' })
   const next = await h.activate(first.agent.id, a, 'fast')
   await first.end('error')
   await h.emit('subagent/end', { ...next.run, parentSessionId: 'foreign', stopReason: 'error' })
@@ -197,7 +199,9 @@ test('早到结果、复用、迟到事件和失败启动只影响对应运行�
   h.beforeReceipt = async child => { await child.dispose(); await child.end('error'); throw new Error('not admitted') }
   await assert.rejects(h.start(a, 'failed'), /not admitted/)
   assert.equal(h.api.budget('a').used, 1)
-  assert.equal((await h.live('a')).tasks.tasks.length, 1)
+  const pending = (await h.live('a')).tasks.tasks[1]
+  assert.equal(pending.status, 'pending')
+  assert.equal(pending.runs?.length ?? 0, 0)
   const interrupted = structuredClone(h.state)
   await h.close()
   const restarted = await harness(interrupted)

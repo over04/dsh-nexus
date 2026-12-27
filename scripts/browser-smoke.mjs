@@ -62,26 +62,32 @@ async function scenario(request, step, fixture, waitForRelease) {
   const tasks = args => call('nexus_tasks', args)
   const goalId = request.sessionId + ':1'
   if (fixture.boardOnly && !tools.has('subagent')) {
+    // Finish the earlier assignment without a report. The same child later resumes under a new goal.
+    if (!fixture.rebound) return
     const [draft, final] = fixture.files
     switch (step) {
-      case 0: return tasks({ action: 'update', id: fixture.taskId, version: 2, phase: fixture.boardPhases[0], note: 'Use fixtures' })
+      case 0: return tasks({ action: 'update', phase: fixture.boardPhases[0], progress: 35, note: 'Use fixtures' })
       case 1:
         await waitForRelease()
-        return tasks({ action: 'update', id: fixture.taskId, version: 3, phase: fixture.boardPhases[1], note: 'Preserve both files' })
+        return tasks({ action: 'update', phase: fixture.boardPhases[1], progress: 80, note: 'Preserve both files' })
       case 2: return call('write', { file_path: draft, content: 'Browser fixture draft' })
       case 3: return call('write', { file_path: final, content: 'Browser fixture final' })
       case 4: return call('write', { file_path: draft, content: 'Browser fixture draft updated' })
       default: return
     }
   }
-  if (step === 0) return tasks({ action: 'create', kind: 'goal', title: fixture.goalTitle, revision: 0 })
+  if (step === 0) return tasks({ action: 'create', kind: 'goal', title: fixture.boardOnly ? 'Earlier goal' : fixture.goalTitle, revision: 0 })
   if (fixture.boardOnly) {
-    const id = request.sessionId + ':2'
-    fixture.taskId = id
     switch (step) {
-      case 1: return tasks({ action: 'create', parentId: goalId, title: fixture.taskTitle, revision: 1 })
-      case 2: return call('subagent', { name: 'fixture-review', task_id: id, description: 'Review browser fixtures', prompt: 'Update the two disposable review files.' })
-      case 3: return call('send_message', { agent: 'fixture-review', message: 'Use the review directory' })
+      case 1: return tasks({ action: 'create', parentId: goalId, title: 'Earlier review', revision: 1 })
+      case 2: return call('subagent', { name: 'fixture-review', task_id: request.sessionId + ':2', description: 'Earlier review', prompt: 'Check the review scope.' })
+      case 3:
+        if (!request.messages.some(message => message.source?.kind === 'subagent-settled')) return
+        return tasks({ action: 'create', kind: 'goal', title: fixture.goalTitle, revision: 4 })
+      case 4: return tasks({ action: 'create', parentId: request.sessionId + ':3', title: fixture.taskTitle, owners: ['fixture-review'], revision: 5 })
+      case 5:
+        fixture.rebound = true
+        return call('send_message', { agent: 'fixture-review', task_id: request.sessionId + ':4', message: 'Use the review directory' })
       default: return
     }
   }
@@ -99,9 +105,9 @@ async function verifyBoard({ page, board, click, viewport, viewportRun }) {
   const session = board.locator('.nx-session[data-current=true]')
   const tree = session.locator('.nx-atlas')
   const worker = tree.locator('button[data-kind=worker]')
-  const task = tree.locator('button[data-kind=task]')
-  const group = tree.locator('button[data-kind=group]')
-  const branch = tree.locator('.nx-atlas-hub').filter({ has: page.locator('button[data-kind=group]') }).locator('.nx-atlas-toggle').last()
+  const task = tree.locator('button[data-kind=task]').filter({ hasText: '耗时是否' })
+  const group = tree.locator('button[data-kind=group]').filter({ hasText: goalTitle })
+  const branch = tree.locator('.nx-atlas-hub').filter({ has: page.locator('button[data-kind=group]').filter({ hasText: goalTitle }) }).locator('.nx-atlas-toggle')
   const win = board.locator('.nx-board-window')
   const detail = win.locator('.nx-task-detail')
   const close = win.locator('.nx-window-close')
@@ -110,8 +116,16 @@ async function verifyBoard({ page, board, click, viewport, viewportRun }) {
   await worker.waitFor()
   await global.locator('[data-phase=调研]').waitFor()
   assert.equal(await board.getByRole('tab').count(), 0)
-  assert.equal(await tree.locator('button[data-task-id], button[data-agent-id]').count(), 4)
-  assert.equal(await tree.locator('g[data-edge]').count(), 3)
+  assert.equal(await tree.locator('button[data-task-id], button[data-agent-id]').count(), 6)
+  assert.equal(await tree.locator('g[data-edge]').count(), 5)
+  // The earlier run had no phase at all, so it must still be visible, labeled and distinct from idle time.
+  assert(await session.locator('.nx-viz-bar:not([data-phase]) i').evaluateAll(marks => marks.length > 0 && marks.every(mark => {
+    const style = getComputedStyle(mark)
+    const [r, g, b] = style.backgroundColor.match(/[0-9.]+/g).map(Number)
+    return Math.max(r, g, b) - Math.min(r, g, b) > 0.05 && style.opacity === '1'
+      && style.backgroundImage.includes('repeating-linear-gradient') && mark.parentElement.getAttribute('aria-label').includes('Run (no phase)')
+  })))
+  assert.match(await session.locator('.nx-viz-legend').textContent(), /Run \(no phase\).*Idle/)
   assert(await tree.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
   await click(branch)
   await task.waitFor({ state: 'hidden' })
@@ -124,7 +138,34 @@ async function verifyBoard({ page, board, click, viewport, viewportRun }) {
   await click(close)
   await click(worker)
   await win.locator('.nx-agent-detail').waitFor()
-  await win.getByRole('button', { name: 'Stop', exact: true }).waitFor()
+  const current = win.locator('.nx-node-current')
+  const history = win.locator('.nx-agent-history')
+  await current.waitFor()
+  assert.equal(await win.locator('.nx-window-bar h2').textContent(), 'fixture-review')
+  assert.equal(await current.locator('.nx-title-text').textContent(), taskTitle)
+  assert.equal(await current.getAttribute('data-task-id'), await task.getAttribute('data-task-id'))
+  assert.deepEqual(await win.locator('.nx-node-path button').allTextContents(), ['Coordinator', goalTitle])
+  assert.equal(await win.locator('.nx-node-phase').textContent(), '调研')
+  assert.equal(await current.locator('progress').getAttribute('value'), '35')
+  assert.equal(await current.locator('.nx-node-update span').textContent(), 'Use fixtures')
+  await win.locator('.nx-node-actions').getByRole('button', { name: 'Stop', exact: true }).waitFor()
+  assert.equal(await history.getAttribute('open'), null)
+  assert.doesNotMatch(await win.innerText(), /Earlier goal|Earlier review/)
+  const toggle = current.locator('.nx-title-toggle')
+  await toggle.waitFor()
+  if (previewDir) await win.screenshot({ path: join(previewDir, `${viewport.width}-agent.png`) })
+  assert(await current.locator('.nx-title-text').evaluate(el => el.scrollHeight > el.clientHeight))
+  await click(toggle)
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  assert(await current.locator('.nx-title-text').evaluate(el => el.scrollHeight <= el.clientHeight + 1))
+  await click(toggle)
+  await click(history.locator('summary'))
+  assert.equal(await history.locator('.nx-node-run').count(), 1)
+  await click(history.locator('.nx-node-run'))
+  await detail.waitFor()
+  assert.equal(await detail.locator('.nx-title-text').textContent(), 'Earlier review')
+  await click(win.locator('.nx-window-back'))
+  await current.waitFor()
   const input = win.locator('.nx-compose textarea')
   await input.fill('Keep both fixtures')
   await click(win.locator('.nx-compose button'))
@@ -137,10 +178,10 @@ async function verifyBoard({ page, board, click, viewport, viewportRun }) {
     const right = el.querySelector('.nx-bubble[data-user=true] p').getBoundingClientRect()
     return Math.abs(left.left - bounds.left) < 4 && Math.abs(right.right - bounds.right) < 5 && left.left < right.left
   }))
-  await click(win.locator('.nx-node-row').first())
+  await click(current.locator('h2 button'))
   await detail.waitFor()
   assert.equal(await win.locator('.nx-discussion').count(), 0)
-  assert.equal(await detail.locator('.nx-subject h2').innerText(), taskTitle)
+  assert.equal(await detail.locator('.nx-subject h2').textContent(), taskTitle)
   await click(win.locator('.nx-window-back'))
   await win.locator('.nx-agent-detail').waitFor()
   assert(await win.evaluate(el => el.matches(':popover-open') && el.querySelector('.nx-window-body').scrollWidth <= el.clientWidth + 1))
@@ -209,6 +250,12 @@ async function verifyBoard({ page, board, click, viewport, viewportRun }) {
   if (!await board.isVisible()) await click(page.locator('.nexus-board-trigger'))
   if (await win.isVisible()) await click(close)
   await click(worker)
+  await history.waitFor()
+  assert.equal(await current.count(), 0)
+  assert.equal(await win.locator('.nx-node-path button').count(), 1)
+  assert.equal(await history.getAttribute('open'), null)
+  await click(history.locator('summary'))
+  assert.equal(await history.locator('.nx-node-run').count(), 2)
   await click(win.getByRole('button', { name: 'View session' }))
   await page.getByRole('paragraph').filter({ hasText: /^Fixture worker finished$/ }).waitFor()
 }
@@ -247,8 +294,8 @@ await writeFile(join(fixture, 'index.js'), [
   '      yield { type: "finish", reason: { kind: "tool-calls" } }',
   '      return',
   '    }',
-  '    const text = input.boardOnly && request.tools?.some(t => t.name === "nexus_tasks") && !request.tools.some(t => t.name === "subagent")',
-  '      ? "Fixture worker finished" : "Nexus browser fixture OK"',
+  '    const worker = input.boardOnly && request.tools?.some(t => t.name === "nexus_tasks") && !request.tools.some(t => t.name === "subagent")',
+  '    const text = input.boardOnly && !input.rebound ? "Earlier review" : worker ? "Fixture worker finished" : "Nexus browser fixture OK"',
   '    yield { type: "block-start", index: 0, blockType: "text" }',
   '    yield { type: "text-delta", index: 0, text }',
   '    yield { type: "block-end", index: 0, block: { type: "text", text } }',

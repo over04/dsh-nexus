@@ -7,9 +7,11 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { SessionSettings } from '../src/client/store.ts'
 import { effortOptions, modelGroups, targetFor } from '../src/client/models.ts'
+import { createTask } from './session-smoke.mjs'
 
 const sessionsOnly = process.argv.includes('--sessions')
 const communicationOnly = process.argv.includes('--communication')
+const liveBoard = process.argv.includes('--board-live')
 const capacityOnly = process.argv.includes('--capacity')
 const experienceOnly = process.argv.includes('--experience')
 let standardProgress = false
@@ -59,7 +61,7 @@ function entries() {
     'subprocess', 'sandbox', 'sandbox-policy', 'ptc-runtime',
     ...(experienceOnly ? ['shell-env', `${shell}-sandbox`] : []),
     ...(sessionsOnly ? ['working-directory-context', 'harness-dev-context'] : []),
-    ...(communicationOnly ? ['session-query-sqlite'] : []),
+    ...(communicationOnly || liveBoard ? ['session-query-sqlite'] : []),
     'commands', 'token-meter', 'subagent', 'subagent-spawn-in-process', 'web', 'tools',
     'tool-registry-native', 'tool-executor-native', 'system-prompt', 'agent-loop',
     'agent-preset-registry', 'subagent-model-selection-settings', 'preset-standard', `preset-${target}`,
@@ -77,7 +79,9 @@ function entries() {
   rows.find(row => row.id === 'subagent-model-selection-settings').config = { enabled: false, allowedModels: [] }
   const standard = rows.find(row => row.id === 'preset-standard').config
   const groupedControls = standard.plugins.find(row => row.id === 'delegation')?.config?.find(row => row.id === 'tool-subagent-control')
+  const scopeTools = process.argv.includes('--tool-scope') ? ['tool-todo'] : []
   standard.plugins = standard.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-subagent',
+    ...scopeTools,
     ...(experienceOnly ? [`tool-${shell}`] : []),
     ...(communicationOnly ? ['progress-updates', 'tool-subagent-control'] : [])].includes(row.id))
   if (communicationOnly && groupedControls && !standard.plugins.some(row => row.id === groupedControls.id)) {
@@ -87,7 +91,11 @@ function entries() {
   if (sessionsOnly) standard.plugins.push({ id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' })
   if (hasPtc) {
     const ptc = rows.find(row => row.id === 'preset-ptc').config
-    ptc.plugins = ptc.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-registry-ptc', 'tool-executor-ptc'].includes(row.id))
+    ptc.plugins = ptc.plugins.filter(row => ['persona', 'time-context', 'tool-fs', 'tool-ask-user', 'tool-registry-ptc', 'tool-executor-ptc',
+      ...scopeTools].includes(row.id))
+  }
+  if (scopeTools.length) for (const row of rows.filter(r => r.id === 'preset-standard' || r.id === 'preset-ptc')) {
+    row.config.plugins.find(p => p.id === 'tool-todo').config.reminder = { enabled: true, intervalSteps: 1 }
   }
   if (target === 'minimal') {
     const minimal = rows.find(row => row.id === 'preset-minimal').config
@@ -134,7 +142,7 @@ class Offline extends LlmAdapter {
       this.step = 1
       block = {
         type: 'tool-call', id: 'smoke-dispatch', name: 'subagent',
-        arguments: JSON.stringify({ description: 'Offline inspect', prompt: 'Reply OK', name: 'reader' }),
+        arguments: JSON.stringify({ description: 'Offline inspect', prompt: 'Reply OK', name: 'reader', task_id: this.taskId }),
       }
     } else if (model === 'worker-ptc' && !this.ptcAttempted) {
       this.ptcAttempted = true
@@ -142,7 +150,11 @@ class Offline extends LlmAdapter {
         type: 'tool-call', id: 'ptc-tools', name: 'run_code',
         arguments: JSON.stringify({
           description: 'Inspect the worker tool bindings',
-          code: "const names = new Set(Object.keys(tools)); inspect(['write', 'edit', 'nexus_tasks', 'ask_user_question', 'nexus_card', 'subagent'].map(n => n + ':' + names.has(n)).join(';'))",
+          code: [
+            "const names = new Set(Object.keys(tools))",
+            "inspect(['write', 'edit', 'nexus_tasks', 'ask_user_question', 'nexus_card', 'subagent'].map(n => n + ':' + names.has(n)).join(';'))",
+            "inspect(await tools.nexus_tasks({ action: 'update', progress: 50, note: 'PTC milestone' }))",
+          ].join('\n'),
         }),
       }
     } else {
@@ -308,6 +320,7 @@ async function verify(ctx, agent, adapter) {
   })
   ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) end.resolve(info) })
   ctx.on('tools/result', (exec, outcome) => { if (exec.name === 'subagent') result = outcome })
+  adapter.taskId = await createTask(ctx, agent, 'Offline inspect')
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect workspace' }] }))
   await agent.whenIdle()
   assert.deepEqual(result?.value, { kind: 'activation', name: 'reader' }, JSON.stringify(result?.error))
@@ -368,7 +381,7 @@ async function verify(ctx, agent, adapter) {
       ctx.on('subagent/end', ev => { if (ev.parentSessionId === ptcSession.agent.id) ptcEnd.resolve(ev) })
       const act = await ctx.nexusDispatch.start(
         ptcSession.agent,
-        { description: 'PTC tools', prompt: 'Inspect available tools', name: 'ptc-reader' },
+        { description: 'PTC tools', prompt: 'Inspect available tools', name: 'ptc-reader', taskId: await createTask(ctx, ptcSession.agent, 'PTC tools') },
         new AbortController().signal,
       )
       assert.deepEqual(act, { kind: 'activation', name: 'ptc-reader' })
@@ -376,6 +389,9 @@ async function verify(ctx, agent, adapter) {
       assert.equal(ptcInfo.stopReason, 'completed')
       await ptcSession.agent.whenIdle()
       assert.match(ptcRunOutput, /write:true;edit:true;nexus_tasks:true;ask_user_question:false;nexus_card:true;subagent:false/)
+      const { tasks } = await ctx.nexusDispatch.tasks(ptcSession.agent, { action: 'list' }, new AbortController().signal)
+      assert.equal(tasks[0].note, 'PTC milestone', ptcRunOutput)
+      assert.equal(tasks[0].status, 'completed')
       ptcStore.dispose()
     } finally {
       await ptcSession.dispose()
@@ -445,10 +461,12 @@ async function verifyCapacity(ctx, adapter) {
     await store.load({ models: [route], dispatchLimit: 2 })
     assert.equal(store.snapshot().error, undefined)
     const control = await native(standard.agent, 'control')
+    const names = ['first', 'second']
+    const ids = await Promise.all(names.map(name => createTask(ctx, agent, name)))
     const { results } = await ctx.tools.execute({
       agent, signal,
-      calls: ['first', 'second'].map(name => ({
-        type: 'tool-call', id: name, name: 'subagent', arguments: JSON.stringify({ name, description: name, prompt: 'Wait' }),
+      calls: names.map((name, i) => ({
+        type: 'tool-call', id: name, name: 'subagent', arguments: JSON.stringify({ name, description: name, prompt: 'Wait', task_id: ids[i] }),
       })),
     })
     for (const { result } of results) assert(!result.isError, JSON.stringify(result.error))
@@ -479,6 +497,10 @@ async function verifyCapacity(ctx, adapter) {
 }
 
 async function main() {
+  if (liveBoard) {
+    const { verifyLiveBoard } = await import('./experience-smoke.mjs')
+    return verifyLiveBoard({ withHost, createSession, route, cwd: temp.path, version })
+  }
   if (experienceOnly) {
     const { verifyExperience } = await import('./experience-smoke.mjs')
     return withHost((ctx, adapter) => verifyExperience({ ctx, adapter, createSession, createUserMessage, route, version, cwd: temp.path, shell }))

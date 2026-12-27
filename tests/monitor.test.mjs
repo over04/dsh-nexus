@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fileKind, isActivity, telemetryAt } from '../src/activity.ts'
+import { activityLimits, fileKind, isActivity, telemetryAt } from '../src/activity.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { parseGlobalDefaults } from '../src/shared.ts'
 import { dispatchTask, emptyTaskBook, runTaskCommand, settleTask } from '../src/tasks.ts'
@@ -444,6 +444,60 @@ test('a worker can change active subtasks without billing the original assignmen
   assert.equal(host.view().durations.测试, 50)
   assert.equal(host.view().counts.测试, 2)
   assert.deepEqual(host.view().events.filter(e => e.phase).map(e => e.end), [125, 150])
+})
+
+test('工作准入只认可当前根会话及当前代理仍开启的阶段', () => {
+  const { update, hasPhase, endPhase } = coOwners('准备')
+  assert.equal(hasPhase('r', 'a'), false)
+  update('a', { phase: '准备' })
+  assert.equal(hasPhase('r', 'a'), true)
+  assert.equal(hasPhase('r', 'b'), false)
+  assert.equal(hasPhase('other', 'a'), false)
+  endPhase('r', 'a')
+  assert.equal(hasPhase('r', 'a'), false)
+})
+
+test('阶段明细不占工具配额，淘汰、重启后全局耗时与阶段明细一致', t => {
+  let now = 100
+  t.mock.method(Date, 'now', () => now)
+  const { update, call, view } = coOwners('调研', '执行')
+  update('a', { phase: '调研' })
+  now += 10
+  update('a', { phase: '执行' })
+  const observe = () => {
+    now++
+    call('read', { file_path: 'a.ts' }, ok({}), { id: 'a', root: 'r' })
+  }
+  for (let i = 0; i < activityLimits.events; i++) observe()
+  const full = view()
+  assert.equal(full.truncated, undefined)
+  assert.equal(full.events.length, activityLimits.events + 2)
+  assert.equal(isActivity(full), true)
+  assert.equal(isActivity({ ...full, events: [...full.events, full.events.at(-1)] }), false)
+  assert.equal(isActivity({ ...full, events: [...full.events, full.events[0]] }), false)
+  for (let i = 0; i < 50; i++) observe()
+  update('a', { phase: '调研' })
+  observe()
+  const saved = JSON.parse(JSON.stringify(view()))
+  assert.equal(saved.truncated, true)
+  assert.equal(saved.events.length, activityLimits.events + 3)
+  assert.deepEqual(saved.events.map(e => e.start), saved.events.map(e => e.start).sort((a, b) => a - b))
+  const phases = saved.events.filter(e => e.phase)
+  assert.deepEqual(phases.map(e => [e.phase, e.start, e.end]), [
+    ['调研', 100, 110], ['执行', 110, now - 1], ['调研', now - 1, undefined],
+  ])
+  assert.deepEqual(saved.durations, { 调研: 11, 执行: activityLimits.events + 50 })
+  assert.deepEqual(telemetryAt(saved, saved.events, now + 20), telemetryAt(saved, phases, now + 20))
+  const resumed = fixture()
+  now += 10000
+  resumed.restore('r', saved)
+  resumed.call('read', {}, ok({}))
+  const restored = resumed.view()
+  assert.equal(restored.events.length, saved.events.length)
+  assert.deepEqual(restored.events.filter(e => e.phase).map(e => e.end), [110, saved.sampledAt - 1, saved.sampledAt])
+  assert.deepEqual(restored.counts, saved.counts)
+  assert.deepEqual(restored.durations, saved.durations)
+  assert.deepEqual(telemetryAt(restored, restored.events.filter(e => e.phase), now).durations, saved.durations)
 })
 
 test('retention bounds keep live calls and lifetime totals while removing old details', () => {

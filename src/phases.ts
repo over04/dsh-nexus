@@ -1,3 +1,5 @@
+import type { TaskNode } from './tasks.ts'
+
 /** A phase is identified by its exact configured name everywhere, including historical reports. */
 export interface PhaseDefinition {
   name: string; description: string
@@ -16,6 +18,14 @@ export interface BoardConfig {
 }
 
 export const defaultBoard: BoardConfig = { phases: [] }
+
+// A team can be blocked while one of its other owners is still working.
+export function canReportPhase(task: TaskNode, agentId: string, rootId: string) {
+  if (task.doneBy?.includes(agentId)) return false
+  if (task.status === 'running') return true
+  return task.status === 'blocked' && !!task.blockedBy?.length
+    && !task.blockedBy.includes(agentId) && !task.blockedBy.includes(rootId)
+}
 
 // Phase names are also the keys of the public counts and durations records.
 export function isPhaseName(name: unknown): name is string {

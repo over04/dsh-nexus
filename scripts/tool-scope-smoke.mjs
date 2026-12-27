@@ -11,13 +11,14 @@ const direct = 'mcp__fixture__search'
 const late = 'mcp__fixture__late'
 const independent = 'fixture_schema_only'
 const timeline = ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply']
+const todo = { todos: [{ content: 'Inspect the tool scope', status: 'in_progress' }] }
 const marker = 'ordinary timeline fixture'
 const schema = name => ({ name, description: 'offline fixture', parameters: { type: 'object', properties: {}, additionalProperties: false } })
 
 export async function verifyToolScope({ ctx, adapter, load, createSession, createUserMessage, route, route2, version }) {
   const { createScope } = await load('dsh-scope')
   const legacy = typeof ctx.tools.setExecutor === 'function'
-  const { PtcToolRegistry } = legacy ? {} : await load('dsh-tool-registry-ptc')
+  const { PtcToolRegistry, jsonSchemaToTs } = legacy ? {} : await load('dsh-tool-registry-ptc')
   const { NativeToolRegistry } = await load('dsh-tools/pipeline')
   const read = agent => legacy ? ctx.tools.definitions(agent) : ctx.tools.getAll(agent)
   const policyCalls = []
@@ -67,18 +68,35 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     const request = requests.at(-1)
     assert(request.messages.some(m => m.role === 'system' && m.content.some(b => /nexus_tasks.*task_id/.test(b.text ?? ''))))
     assert(!JSON.stringify(request.messages).includes(marker), 'Native planning text leaked to coordinator')
+    assert(!request.messages.some(m => m.source?.kind === 'todo-reminder'))
     for (const tool of request.tools) {
+      if (!legacy && (tool.name.startsWith('nexus_') || tool.name === 'send_message')) {
+        assert.notEqual(jsonSchemaToTs(tool.parameters), 'unknown', tool.name)
+      }
       const native = ctx.tools.get(tool.name, agent)
       assert.equal(tool.description, native.description)
       assert.deepEqual(tool.parameters, structuredClone(native.parameters))
     }
   }
-  const execute = async (agent, name) => {
+  const execute = async (agent, name, args = {}) => {
     const { results } = await ctx.tools.execute({
       agent, signal: new AbortController().signal,
-      calls: [{ type: 'tool-call', id: `verify-${name}`, name, arguments: '{}' }],
+      calls: [{ type: 'tool-call', id: `verify-${name}`, name, arguments: JSON.stringify(args) }],
     })
     return results[0].result
+  }
+  const spawn = async (agent, name) => {
+    const signal = new AbortController().signal
+    const { changes: [task] } = await ctx.nexusDispatch.tasks(agent, { action: 'create', revision: 0, title: 'Inspect scoped tools' }, signal)
+    const end = Promise.withResolvers()
+    const off = ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) end.resolve(info) })
+    try {
+      await ctx.nexusDispatch.start(agent, { name, description: task.title, taskId: task.id, prompt: 'Reply OK' }, signal)
+      const child = await end.promise
+      await agent.whenIdle()
+      assert.equal(child.stopReason, 'completed')
+      return child
+    } finally { off() }
   }
 
   // Synthetic declarations bypass the native registry. A global one must remain
@@ -93,7 +111,8 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
   const handle = await createSession(ctx, 'nexus-scope', 'nexus')
   const { agent } = handle
   const fetch = ctx.connection.createSharedFetchHandler('/api')
-  const store = new SessionSettings(agent.id, (path, init) => fetch.fetch(new Request(new URL(path, 'http://localhost'), init), ctx.connection.browserPeer))
+  const transport = (path, init) => fetch.fetch(new Request(new URL(path, 'http://localhost'), init), ctx.connection.browserPeer)
+  const store = new SessionSettings(agent.id, transport)
   try {
     await store.load()
     const included = include(agent)
@@ -126,22 +145,33 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     assert.equal((await execute(agent, 'list_subagent_models')).isError, true)
     assert(ctx.tools.get('nexus_tasks', agent))
     assert.equal((await execute(agent, 'timeline_tree')).isError, true)
+    assert.equal(ctx.tools.get('todo_write', agent), undefined)
+    assert.equal((await execute(agent, 'todo_write', todo)).isError, true)
     assert.deepEqual(executed, [])
 
     // The worker has its own preset root; the parent can still receive its native notice.
-    const end = Promise.withResolvers()
     ctx.on('subagent/start', info => { if (info.parentSessionId === agent.id) include(ctx.agents.get(info.id)) })
-    ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) end.resolve(info) })
-    await ctx.nexusDispatch.start(agent, {
-      name: 'scope-worker', description: 'Inspect scoped tools', prompt: 'Reply OK',
-    }, new AbortController().signal)
-    const child = await end.promise
-    await agent.whenIdle()
-    assert.equal(child.stopReason, 'completed')
+    const respond = adapter.respond
+    let workerTodo
+    adapter.respond = async request => {
+      if (request.sessionId !== agent.id) {
+        const worker = ctx.agents.get(request.sessionId)
+        assert.equal(ctx.tools.get('todo_write', worker), undefined)
+        workerTodo = await execute(worker, 'todo_write', todo)
+      }
+      return respond(request)
+    }
+    const child = await spawn(agent, 'scope-worker')
+    adapter.respond = respond
+    assert.equal(workerTodo.isError, true)
     const worker = requests.find(r => r.sessionId === child.id)
     const childTools = names(worker.tools)
+    const message = worker.tools.find(t => t.name === 'send_message').parameters.properties
+    assert.deepEqual(message.reason.enum, ['blocker', 'decision'])
+    assert(!('task_id' in message))
     assert(!JSON.stringify(worker.messages).includes(marker), 'Native planning text leaked to worker')
-    for (const name of timeline) assert(!childTools.includes(name), name)
+    for (const name of [...timeline, 'todo_write']) assert(!childTools.includes(name), name)
+    assert(!worker.messages.some(m => m.source?.kind === 'todo-reminder'))
     for (const name of [cua, direct, 'read', 'write', 'edit', 'nexus_tasks', 'nexus_card', independent]) assert(childTools.includes(name), name)
     for (const name of ['ask_user_question', 'subagent', 'subagent_fork']) assert(!childTools.includes(name), name)
     assert.equal(requests.at(-1).sessionId, agent.id)
@@ -164,8 +194,9 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     const included = include(other)
     included.register(definition(late))
     const normal = names(read(other))
-    for (const name of [cua, direct, late, 'late_global', 'read', 'write', ...timeline]) assert(normal.includes(name), name)
+    for (const name of [cua, direct, late, 'late_global', 'read', 'write', 'todo_write', ...timeline]) assert(normal.includes(name), name)
     await ctx.agentPresets.select(other, 'nexus')
+    assert.equal(ctx.tools.get('todo_write', other), undefined)
     assert.notEqual(other.step, nativeStep)
     if (!legacy) assert.deepEqual(names(read(other)), base)
     assert.equal((await execute(other, direct)).error.info?.code, 'UNKNOWN_TOOL')
@@ -175,7 +206,30 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     assert(JSON.stringify(requests.at(-1).messages).includes(marker), 'Native planning text must return on preset switch')
     assert.equal((await execute(other, direct)).isError, false)
     assert.equal((await execute(other, 'timeline_tree')).isError, false)
+    assert.equal((await execute(other, 'todo_write', todo)).isError, false)
+    // The first completed assistant step ages the open list; the next should receive the reminder.
+    await send(other)
+    await send(other)
+    assert(requests.at(-1).messages.some(m => m.source?.kind === 'todo-reminder'), 'Normal Todo reminders must survive preset changes')
     assert.deepEqual(executed, [direct, 'timeline_tree'])
   } finally { await control.dispose() }
-  console.log(`DSH ${version}: actual Nexus requests and headers ${base.length} -> ${base.length} -> ${multi.length} -> ${base.length}. PTC, late tools and duplicate schemas excluded. Timeline registration isolation, worker, wake and control OK.`)
+
+  if (!legacy && (await ctx.agentPresets.list()).some(p => p.id === 'ptc')) {
+    const ptc = await createSession(ctx, 'nexus-scope-ptc', 'nexus')
+    const settings = new SessionSettings(ptc.agent.id, transport)
+    try {
+      await settings.load()
+      await settings.load({ preset: 'ptc', models: [route] })
+      const child = await spawn(ptc.agent, 'ptc-worker')
+      const worker = requests.find(r => r.sessionId === child.id)
+      assert(names(worker.tools).includes('run_code'))
+      const sdk = worker.messages.filter(m => m.role === 'system').flatMap(m => m.content.map(b => b.text)).join('\n')
+      for (const name of ['nexus_tasks', 'nexus_card', 'send_message']) {
+        assert(sdk.includes(`tools.${name}: (args:`), name)
+        assert(!sdk.includes(`tools.${name}: (args: unknown)`), name)
+      }
+      for (const name of [...timeline, 'todo_write']) assert(!sdk.includes(`tools.${name}:`), name)
+    } finally { settings.dispose(); await ptc.dispose() }
+  }
+  console.log(`DSH ${version}: actual Nexus requests and headers ${base.length} -> ${base.length} -> ${multi.length} -> ${base.length}. PTC, late tools and duplicate schemas excluded. Timeline and Todo isolation, worker, wake and control OK.`)
 }

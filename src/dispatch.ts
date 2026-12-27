@@ -19,7 +19,7 @@ const fields = {
     type: 'string',
     description: 'Assignment, constraints and acceptance criteria.',
   },
-  task_id: { type: 'string', description: 'Existing nexus_tasks branch to assign to this agent.' },
+  task_id: { type: 'string', description: 'Open branch ID from nexus_tasks. Create it before dispatch.' },
   verification: { type: 'string', description: 'Minimum verification for affected behavior or paths.' },
   persistent_tests: { type: 'string', enum: ['update', 'none'],
     description: 'update: add or update focused tests; none: verify temporarily without creating test files.' },
@@ -49,6 +49,7 @@ function assignment(value: unknown): Assignment {
     args[key] = v.trim()
   }
   if (!args.description || !args.prompt) throw new Error('Provide description and prompt')
+  if (!args.task_id) throw new Error('Create an open task with nexus_tasks and pass its task_id')
   if (args.description.length > maxDescriptionLength) {
     throw new Error(`description must be at most ${maxDescriptionLength} characters`)
   }
@@ -70,7 +71,7 @@ function assignment(value: unknown): Assignment {
     ...(args.verification ? { verification: args.verification } : {}),
     ...(strategy ? { persistentTests: strategy } : {}),
     ...(args.name ? { name: args.name } : {}),
-    ...(args.task_id ? { taskId: args.task_id } : {}),
+    taskId: args.task_id,
     ...(args.provider ? { provider: args.provider, model: args.model } : {}),
     ...(args.reasoning_effort ? { reasoningEffort: args.reasoning_effort } : {}),
   }
@@ -122,8 +123,8 @@ export function apply(ctx: PresetContext) {
   })
   ctx.tools.register({
     name: 'subagent', host: 'independent',
-    description: 'Start a new worker.',
-    parameters: { type: 'object', properties: fields, required: ['description', 'prompt'], additionalProperties: false },
+    description: 'Start a new worker on a task. The worker tracks its own progress; the host settles its run.',
+    parameters: { type: 'object', properties: fields, required: ['task_id', 'description', 'prompt'], additionalProperties: false },
     isConcurrencySafe: () => true,
     output: {
       schema: {

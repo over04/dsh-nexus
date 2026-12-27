@@ -9,6 +9,13 @@ test('消息只发给本树正在工作的同伴，不能按旧实例或截短�
   }
   assert.equal(guard('review/reader'), undefined)
   assert.equal(guard(peer.id), undefined)
+  assert.match(guard(peer.id, {}, 'decision'), /only for escalations/)
+  assert.equal(guard('lead', {}, 'blocker'), undefined)
+  assert.equal(guard('root', {}, 'decision'), undefined)
+  assert.match(guard('root', {}, 'progress'), /final reply/)
+  live.delete(sender.id)
+  assert.match(guard('lead', {}, 'blocker'), /unavailable/)
+  live.add(sender.id)
   workers.set(peer, { rootId: 'foreign' })
   assert.match(guard('review/reader'), /active peer/)
   assert.match(guard(peer.id), /active peer/)
@@ -70,8 +77,9 @@ test('子代理仅覆盖汇报指令，卸载时释放所有提示注册', () =>
   assert.equal(entries.get('behavior:progress-updates').text, '')
   assert.match(entries.get('subagent:identity').text(), /"a\/b".*"a"/)
   const scope = entries.get('nexus:collaboration').text()
-  assert.match(scope, /only on your assigned branch.*supplied task ID/i)
-  assert.match(scope, /active peers.*coordinator.*final reply/is)
+  assert.match(scope, /only on your assigned branch.*nexus_tasks only/i)
+  assert.match(scope, /update without id or version.*mark blockers/i)
+  assert.match(scope, /active peers.*lead only for blockers or decisions.*final reply/is)
   assert.match(scope, /never ask or decide for the user/i)
   assert.match(scope, /verify affected paths only/i)
   assert.match(scope, /nexus_card read: evidence/)
@@ -83,16 +91,17 @@ test('子代理仅覆盖汇报指令，卸载时释放所有提示注册', () =>
 function peers() {
   const sender = { id: 'one', name: 'writer', status: 'running' }
   const peer = { id: 'two', name: 'review/reader', status: 'running' }
-  const agents = new Map([[sender.id, sender], [peer.id, peer]])
+  const root = { id: 'root' }
+  const agents = new Map([[sender.id, sender], [peer.id, peer], [root.id, root]])
   const live = new Set(agents.keys())
   const workers = new Map([[sender, { rootId: 'root' }], [peer, { rootId: 'root' }]])
   const events = new Map()
   const { check, close } = bindPeerMessages({
-    agents, subagents: { namesOf: agent => ({ self: agent.name }) },
+    agents, subagents: { namesOf: agent => ({ self: agent.name }), rootOf: () => root },
     on: (event, listener) => events.set(event, listener),
   }, workers, live)
-  const guard = (agent, run = {}) => {
-    run.arguments = { agent }
+  const guard = (agent, run = {}, reason) => {
+    run.arguments = { agent, reason }
     return check(sender, 'root', run)
   }
   return { sender, peer, agents, live, workers, guard, events, close }

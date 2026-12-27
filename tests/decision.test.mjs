@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
 import { test } from 'node:test'
 import { createDecisions } from '../src/decision.ts'
-import { cardTool } from '../src/card-tool.ts'
+import { cardCommand, cardTool } from '../src/card-tool.ts'
+import { templateCommand, templateTool } from '../src/template-tool.ts'
 import { isDecision, isDecisionAnswer, maxDecisionNote, maxRelated } from '../src/decision-types.ts'
 import { getTemplate } from '../src/templates.ts'
 import { emptyTaskBook, runTaskCommand, taskScopeVersion } from '../src/tasks.ts'
@@ -30,7 +31,8 @@ test('工具只发起决策，不接受预填答案，也不会替用户选择�
   assert.equal(tool.isConcurrencySafe(), false)
   assert.equal(tool.parameters.additionalProperties, false)
   const schema = tool.parameters.properties.questions
-  assert.equal(schema.maxItems, maxRelated + 1)
+  assert.deepEqual(Object.keys(schema).sort(), ['description', 'items', 'type'])
+  assert(schema.description.includes(`1–${maxRelated + 1}`))
   assert.deepEqual(schema.items, { type: 'object' })
   assert(!('decision' in tool.parameters.properties))
   assert(!('related' in tool.parameters.properties))
@@ -57,6 +59,18 @@ test('工具只发起决策，不接受预填答案，也不会替用户选择�
   const result = await pending
   assert.deepEqual(JSON.parse(result), { index: 1, label: '保留双读', note: '下个版本移除' })
   assert.deepEqual(tool.output.render(input, result), [{ type: 'text', text: result }])
+})
+
+test('工具声明不使用宿主不支持的范围关键字，运行时保留约束并提示修正方式', () => {
+  const ask = { action: 'ask', cardId: scopeForm.id }
+  assert.equal(cardCommand.parse({ ...ask, questions: Array(maxRelated + 1).fill(question()) }).questions.length, maxRelated + 1)
+  for (const questions of [[], Array(maxRelated + 2).fill(question())]) {
+    assert.throws(() => cardCommand.parse({ ...ask, questions }), /^Error: questions: .*nexus_card read/)
+  }
+  assert.throws(() => cardCommand.parse({ action: 'list', note: 'unexpected' }), /Unexpected field: note/)
+  assert.deepEqual(Object.keys(templateTool().parameters.properties.revision).sort(), ['description', 'type'])
+  assert.throws(() => templateCommand.parse({ action: 'remove', id: 'a', revision: -1 }), /^Error: revision: .*nexus_template list/)
+  assert.throws(() => templateCommand.parse({ action: 'save', revision: 0, template: {} }), /Invalid card template/)
 })
 
 test('主机和客户端共同拒绝空内容、无效选项、冲突标记和不可确认的问题', async () => {

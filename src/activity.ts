@@ -31,7 +31,9 @@ export interface Telemetry {
   passed: number; failed: number; pending: number; warning: boolean
 }
 export interface Activity extends Omit<Telemetry, 'warning'> {
-  events: ActivityEvent[]; files: ActivityFile[]; workers: ActivityWorker[]
+  /** One chronological projection: all phase intervals and the retained tool observations. */
+  events: ActivityEvent[]
+  files: ActivityFile[]; workers: ActivityWorker[]
   coordinatorId?: string
   startedAt?: number
   turns?: ActivityTurn[]
@@ -100,6 +102,24 @@ function validEvent(event: unknown): event is ActivityEvent {
     && (event.outcome === undefined || ['passed', 'failed', 'unknown'].some(k => k === event.outcome))
     && (event.verification === undefined || typeof event.verification === 'boolean')
 }
+function validEvents(events: unknown, counts: Record<string, unknown>): boolean {
+  if (!Array.isArray(events)) return false
+  let tools = 0
+  const intervals = new Map<string, number>()
+  for (const event of events) {
+    if (!validEvent(event)) return false
+    if (event.phase === undefined) {
+      if (++tools > activityLimits.events) return false
+      continue
+    }
+    // Lifetime counts can include previously discarded intervals, never fewer than persisted.
+    const count = counts[event.phase]
+    const seen = (intervals.get(event.phase) ?? 0) + 1
+    if (!Object.hasOwn(counts, event.phase) || !natural(count) || seen > count) return false
+    intervals.set(event.phase, seen)
+  }
+  return true
+}
 function validWorker(worker: unknown): worker is ActivityWorker {
   return record(worker) && id(worker.id) && plain(worker.name) && plain(worker.label)
     && natural(worker.startedAt) && (worker.endedAt === undefined || natural(worker.endedAt))
@@ -131,8 +151,7 @@ export function isActivity(value: unknown): value is Activity {
     && (value.coordinatorId === undefined || id(value.coordinatorId))
     && (value.startedAt === undefined || natural(value.startedAt)) && (value.sampledAt === undefined || natural(value.sampledAt))
     && (value.truncated === undefined || typeof value.truncated === 'boolean')
-    && Array.isArray(events) && events.length <= activityLimits.events
-    && events.every(e => validEvent(e) && (e.phase === undefined || Object.hasOwn(counts, e.phase)))
+    && validEvents(events, counts)
     && Array.isArray(workers) && workers.length <= activityLimits.workers && workers.every(validWorker)
     && Array.isArray(files) && files.length <= activityLimits.files && files.every(validFile)
     && files.reduce((sum, file) => sum + file.path.length, 0) <= activityLimits.pathChars

@@ -113,13 +113,19 @@ function newSession(saved?: Activity) {
   // and jobs do not survive restart, so never resume an old call against the new clock.
   const until = lastSample(saved)
   const cutoff = (start: number) => Math.max(start, until)
-  const events = (saved?.events ?? []).map(event => event.end === undefined
-    ? { ...event, ...(!event.phase && { outcome: 'unknown' as const }), end: cutoff(event.start) } : { ...event })
+  const phases: ActivityEvent[] = [], tools: ActivityEvent[] = []
+  for (const event of saved?.events ?? []) {
+    if (event.phase) {
+      phases.push({ ...event, end: event.end ?? Math.max(event.start, saved?.sampledAt ?? until) })
+    } else {
+      tools.push(event.end === undefined ? { ...event, outcome: 'unknown', end: cutoff(event.start) } : { ...event })
+    }
+  }
   const workers = (saved?.workers ?? []).map(worker => worker.status === 'running'
     ? { ...worker, status: 'aborted' as const, endedAt: cutoff(worker.startedAt) } : { ...worker })
   return {
-    startedAt: saved?.startedAt ?? events[0]?.start ?? Date.now(), truncated: !!saved?.truncated,
-    turns: (saved?.turns ?? []).map(turn => ({ ...turn })), events, workers,
+    startedAt: saved?.startedAt ?? saved?.events[0]?.start ?? Date.now(), truncated: !!saved?.truncated,
+    turns: (saved?.turns ?? []).map(turn => ({ ...turn })), phases, tools, workers,
     files: new Map<string, ActivityFile>(files.map(file => [file.path, structuredClone(file)])),
     fileChanges: files.reduce((sum, file) => sum + (file.changes?.length ?? 0), 0),
     pathChars: files.reduce((sum, file) => sum + file.path.length, 0),
@@ -131,13 +137,13 @@ function newSession(saved?: Activity) {
 }
 type Session = ReturnType<typeof newSession>
 
-function appendEvent(session: Session, event: ActivityEvent) {
-  if (session.events.length >= maxEvents) {
-    // Pending calls and reported phases are both bounded below the retention limit.
-    session.events.splice(session.events.findIndex(row => row.end !== undefined), 1)
+function appendTool(session: Session, event: ActivityEvent) {
+  if (session.tools.length >= maxEvents) {
+    // At most maxOpen calls are live, so a settled call is always available.
+    session.tools.splice(session.tools.findIndex(row => row.end !== undefined), 1)
     session.truncated = true
   }
-  session.events.push(event)
+  session.tools.push(event)
 }
 
 function closePhase(session: Session, agentId: string, at: number) {
@@ -262,7 +268,8 @@ function project(coordinatorId: string, session: Session, workers: ActivityWorke
   return {
     coordinatorId, sampledAt, startedAt: session.startedAt, counts, durations,
     passed: session.passed, failed: session.failed, pending: session.pending,
-    turns: session.turns.map(turn => ({ ...turn })), events: session.events.map(event => ({ ...event })),
+    turns: session.turns.map(turn => ({ ...turn })),
+    events: [...session.phases, ...session.tools].sort((a, b) => a.start - b.start).map(event => ({ ...event })),
     files: Array.from(session.files.values(), file => structuredClone(file)),
     workers: [...roster.values()].slice(-maxWorkers).map(({ id, name, label: title, status, startedAt, endedAt }) => ({
       id, name: label(name), label: label(title), status, startedAt, ...(endedAt === undefined ? {} : { endedAt }),
@@ -331,13 +338,13 @@ export function createMonitor(
         updated = true
       }
     }
-    if (phase && !session.active.has(actorId) && session.active.size < maxOpen) {
+    if (phase && !session.active.has(actorId)) {
       const event = { agentId: actorId, taskId: task.id, turn, phase, tool: 'nexus_tasks', label: label(task.title), start: at }
       session.startedAt = Math.min(session.startedAt, at)
       session.counts[phase] = (session.counts[phase] ?? 0) + 1
       session.durations[phase] ??= 0
       session.active.set(actorId, event)
-      appendEvent(session, event)
+      session.phases.push(event)
       sessions.set(id, session)
       owners.set(actorId, id)
       updated = true
@@ -394,7 +401,7 @@ export function createMonitor(
       if (task) event.taskId = task
     } catch { /* No attribution is better than an ambiguous task. */ }
     session.open.set(token, { event, masked })
-    appendEvent(session, event)
+    appendTool(session, event)
     if (event.verification) session.pending++
     notify(id)
     return next()
@@ -456,6 +463,7 @@ export function createMonitor(
 
   return {
     clear, recordTasks, endPhase, closeMissingPhases,
+    hasPhase(rootId: string, agentId: string) { return !!sessions.get(rootId)?.active.has(agentId) },
     restore(rootId: string, saved: Activity) {
       if (sessions.has(rootId) || !isActivity(saved) || (saved.coordinatorId && saved.coordinatorId !== rootId)) return
       sessions.set(rootId, newSession(saved))

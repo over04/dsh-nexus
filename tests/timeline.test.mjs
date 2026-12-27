@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { bindTimelineIsolation } from '../src/timeline.ts'
 import { createTimelinePanel } from '../src/client/timeline.ts'
 
-const names = ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply']
+const names = ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply', 'todo_write']
 
 function fixture(id) {
   const bindings = new Map()
@@ -20,7 +20,7 @@ function fixture(id) {
   return { agent, bindings }
 }
 
-test('仅按实例接管 Timeline，根会话和已核验的子代理可独立释放', () => {
+test('仅按实例接管 Timeline 和 Todo，根会话和已核验的子代理可独立释放', () => {
   const root = fixture('nexus'), worker = fixture('worker'), other = fixture('worker')
   const off = bindTimelineIsolation(root.agent)
   const detach = bindTimelineIsolation(worker.agent)
@@ -34,8 +34,8 @@ test('仅按实例接管 Timeline，根会话和已核验的子代理可独立�
     assert.notEqual(installations[1].scope, other.agent)
     assert.deepEqual(bindings.get('mask'), { deny: names })
     const guard = bindings.get('guard')
-    for (const name of names) assert.ok(guard({ name }))
-    for (const name of ['read', 'timeline_custom', 'nexus_decide', 'todo_write']) assert.equal(guard({ name }), undefined)
+    for (const name of names) assert.match(guard({ name }), /nexus_tasks/)
+    for (const name of ['read', 'timeline_custom', 'todo_custom', 'nexus_tasks']) assert.equal(guard({ name }), undefined)
     for (const key of ['timeline:planning', 'timeline:state', 'timeline:maintenance']) assert.equal(bindings.get(key).text, '')
   }
   assert.equal(other.bindings.size, 0)

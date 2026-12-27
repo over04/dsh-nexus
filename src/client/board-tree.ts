@@ -5,6 +5,7 @@ import type { AtlasSource } from './board-atlas.ts'
 import { atlasPath, layoutAtlas } from './board-atlas-layout.ts'
 import type { AtlasBox } from './board-atlas-layout.ts'
 import { elapsed, workerLabel } from './board-data.ts'
+import { statuses } from './board-explorer.ts'
 import type { SessionView, TaskRow } from './board-data.ts'
 import type { BoardTarget } from './board-records.ts'
 import type { Translate } from './models.ts'
@@ -46,8 +47,6 @@ interface TreeProps extends AtlasSource {
   openTask(id: string, trigger?: HTMLElement): void; openAgent(id: string, trigger?: HTMLElement): void
 }
 
-const workerStates = { running: 'boardRunning', completed: 'boardCompleted', aborted: 'boardAborted', error: 'boardError',
-  'max-tokens': 'boardLimit', refusal: 'boardRefusal' } as const
 const icons = {
   agent: 'M5.4 5a2.6 2.6 0 1 0 5.2 0 2.6 2.6 0 1 0-5.2 0M2.7 14a5.3 4.5 0 0 1 10.6 0',
   group: 'M1.5 4V3a1 1 0 0 1 1-1h4l2 2h5a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1zM2 6.5h12',
@@ -107,9 +106,9 @@ export function createTaskTree(React: typeof import('react')) {
         label = [t('coordinator'), title, count].join(' · ')
         body = h(React.Fragment, null, heading(icon('agent'), t('coordinator'), count), line(name))
       } else if (node.kind === 'worker') {
-        status = node.worker.status
+        status = node.status
         const role = workerLabel(t('atlasWorker'), node.ordinal)
-        const state = t(workerStates[node.worker.status]), time = elapsed(node.time)
+        const state = t(statuses[node.status]), time = elapsed(node.time)
         label = [role, title, state, phase, time].filter(Boolean).join(' · ')
         body = h(React.Fragment, null, heading(icon('agent'), role, state), line(name, h('time', null, time)))
       } else {

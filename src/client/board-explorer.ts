@@ -1,7 +1,7 @@
 import type { ChangeEvent, ReactNode } from 'react'
 import type { ActivityFile, ActivityFileChange, FileStatus } from '../activity.ts'
 import { fileLocation } from '../file-path.ts'
-import { elapsed } from './board-data.ts'
+import { agentTime, elapsed } from './board-data.ts'
 import type { SessionView } from './board-data.ts'
 import type { BoardControls } from './board.ts'
 import type { Translate } from './models.ts'
@@ -25,16 +25,6 @@ interface ExplorerProps {
 }
 interface RelatedProps { t: Translate; view: SessionView; files: ActivityFile[]; openFile?: BoardControls['openFile']; openTask?: ExplorerProps['openTask'] }
 
-function activeTime(events: SessionView['events'], now: number) {
-  let until = 0, total = 0
-  for (const event of [...events].sort((a, b) => a.start - b.start)) {
-    const from = Math.max(until, event.start)
-    const to = Math.max(from, event.end ?? now)
-    total += to - from; until = to
-  }
-  return total
-}
-
 export function explorerAgents(view: SessionView, now: number) {
   const { session } = view
   const root = session.activity.coordinatorId ?? session.id
@@ -53,14 +43,12 @@ export function explorerAgents(view: SessionView, now: number) {
   }
   const rootEvents = view.events.filter(event => event.agentId === root)
   const leader = root && (!view.filtered || rootEvents.length || assigned.has(root)) ? [{ id: root, name: view.name(root), main: true,
-    status: live.has(root) ? 'running' as const : 'idle' as const, time: activeTime(rootEvents, now) }] : []
+    status: live.has(root) ? 'running' as const : 'idle' as const }] : []
   return [...leader, ...view.workers.filter(worker => worker.id !== root).map(worker => ({ id: worker.id, name: worker.name, main: false,
-    status: worker.status, time: Math.max(0, (worker.endedAt ?? (worker.status === 'running' ? now : worker.startedAt)) - worker.startedAt) }))].map(row => {
+    status: worker.status }))].map(row => {
     const tasks = assigned.get(row.id) ?? []
-    const waiting = (row.status === 'idle' || row.status === 'completed') && tasks.some(task => task.status === 'blocked'
-      && (!task.blockedBy?.length || task.blockedBy.includes(row.id)))
-    const status = waiting ? 'blocked' as const : row.status
-    return { ...row, status, tasks, phase: status === 'running' ? live.get(row.id)?.phase : undefined }
+    const status = view.agentStatus(row.id, row.status)
+    return { ...row, status, tasks, time: agentTime(view, row.id, now), phase: status === 'running' ? live.get(row.id)?.phase : undefined }
   })
 }
 

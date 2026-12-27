@@ -1,4 +1,4 @@
-import type { Activity, ActivityEvent, ActivityFile, ActivityFileChange, Telemetry } from '../activity.ts'
+import type { Activity, ActivityEvent, ActivityFile, ActivityFileChange, ActivityWorker, Telemetry } from '../activity.ts'
 import type { BoardSession } from '../dashboard.ts'
 import type { TaskNode, TaskRun } from '../tasks.ts'
 
@@ -42,6 +42,8 @@ export interface TaskVersion {
   task: TaskNode; previous?: TaskNode; revision: number; at: number; actorId?: string
   action?: string; reportedPhase?: string; related?: readonly TaskNode[]
 }
+export type BoardRun = Omit<TaskRun, 'status'> & { status: TaskRun['status'] | ActivityWorker['status']; taskId?: string; title: string }
+type Assignment = TaskRun & { taskId: string; title: string; turn: number }
 export interface TaskRound {
   turn: number; versions: TaskVersion[]; events: ActivityEvent[]; runs: TaskRun[]
   outsideRuns: ActivityEvent[]
@@ -80,6 +82,46 @@ function versionsByTask({ tasks: book }: BoardSession) {
   return index
 }
 
+// Each snapshot holds only the latest activation per owner. Keep the original turn
+// and the final settlement of each activation, even after reassignment or a merge.
+export function runHistory({ activity, tasks }: BoardSession) {
+  const records = new Map<string, Map<string | number, Assignment>>()
+  function record(task: TaskNode) {
+    for (const run of task.runs ?? []) {
+      const agent = records.get(run.agentId) ?? new Map<string | number, Assignment>()
+      const key = run.runId ?? run.startedAt
+      const previous = agent.get(key)
+      if (previous?.endedAt !== undefined) continue
+      agent.set(key, { ...run, taskId: task.id, title: task.title, turn: previous?.turn ?? task.turn })
+      records.set(run.agentId, agent)
+    }
+  }
+  for (const entry of tasks?.history ?? []) for (const task of entry.changes) record(task)
+  for (const task of tasks?.tasks ?? []) record(task)
+
+  const runs = new Map<string, BoardRun[]>()
+  const byTask = new Map<string, Assignment[]>()
+  for (const worker of activity.workers) runs.set(worker.id, [])
+  for (const [id, agent] of records) {
+    const list = [...agent.values()].sort((a, b) => a.startedAt - b.startedAt)
+    runs.set(id, list)
+    for (const run of list) {
+      const assigned = byTask.get(run.taskId) ?? []
+      assigned.push(run)
+      byTask.set(run.taskId, assigned)
+    }
+  }
+  // A roster snapshot is evidence of a run, not a second dispatch of the same agent.
+  for (const { id, label, startedAt, endedAt, status } of activity.workers) {
+    const list = runs.get(id)!
+    if (status !== 'running' && endedAt === undefined) continue
+    if (list.some(run => run.startedAt === startedAt)) continue
+    list.push({ agentId: id, title: label, startedAt, endedAt: status === 'running' ? undefined : endedAt, status })
+    list.sort((a, b) => a.startedAt - b.startedAt)
+  }
+  return { runs, byTask }
+}
+
 function taskAt(versions: TaskVersion[], time: number) {
   for (let i = versions.length - 1; i >= 0; i--) if (versions[i].at <= time) return versions[i].task
 }
@@ -101,33 +143,17 @@ function eventTask(event: ActivityEvent, index: Map<string, TaskVersion[]>) {
   return match
 }
 
-function groupRounds(versions: TaskVersion[], events: ActivityEvent[], owners: Set<string>, phase: string) {
+function groupRounds(task: TaskNode, versions: TaskVersion[], events: ActivityEvent[], windows: Assignment[]) {
   const rounds = new Map<number, TaskRound>()
   function get(turn: number) {
     const round: TaskRound = rounds.get(turn) ?? { turn, versions: [], events: [], runs: [], outsideRuns: [] }
     rounds.set(turn, round)
     return round
   }
-  // A later revision can settle an earlier run. Attribute it once, to its original turn.
-  const runs = new Map<string, TaskRun>()
-  for (const version of versions) {
-    const round = get(version.task.turn)
-    round.versions.push(version)
-    for (const run of version.task.runs ?? []) {
-      if (phase || !owners.has(run.agentId)) continue
-      const key = `${run.agentId}:${run.runId ?? ''}:${run.startedAt}`
-      const known = runs.get(key)
-      if (known) Object.assign(known, run)
-      else {
-        const copy = { ...run }
-        runs.set(key, copy)
-        round.runs.push(copy)
-      }
-    }
-  }
-  const windows = [...runs.values()]
+  for (const version of versions) get(version.task.turn).versions.push(version)
+  for (const run of windows) get(run.turn).runs.push(run)
   for (const event of events) {
-    const round = get(event.turn ?? taskAt(versions, event.start)?.turn ?? versions[0].task.turn)
+    const round = get(event.turn ?? taskAt(versions, event.start)?.turn ?? versions[0]?.task.turn ?? task.turn)
     round.events.push(event)
     // A coordinator wakeup can advance the event turn before a running worker settles.
     if (!windows.some(run => run.agentId === event.agentId && run.startedAt <= event.start
@@ -136,21 +162,36 @@ function groupRounds(versions: TaskVersion[], events: ActivityEvent[], owners: S
   return [...rounds.values()].sort((a, b) => a.turn - b.turn)
 }
 
-export function roundTime(round: TaskRound, now: number) {
-  const time = round.runs.reduce((sum, run) => sum + Math.max(0, (run.endedAt ?? now) - run.startedAt), 0)
-  // A reported interval may include many observed tool calls. Count each agent’s time only once.
+// Work is the union of runs and reported phases per agent. Parallel agents add up;
+// tool observations, repeated snapshots and nested tasks never add a second clock.
+function workingTime(runs: BoardRun[] | TaskRun[], events: ActivityEvent[], now: number) {
+  const intervals = runs.map(({ agentId, startedAt, endedAt }) => ({ agentId, start: startedAt, end: endedAt }))
+  for (const { agentId, phase, start, end } of events) if (phase) intervals.push({ agentId, start, end })
   const until = new Map<string, number>()
-  return [...round.outsideRuns].sort((a, b) => a.start - b.start).reduce((sum, event) => {
+  return intervals.sort((a, b) => a.start - b.start).reduce((sum, event) => {
     const from = Math.max(event.start, until.get(event.agentId) ?? 0)
     const to = Math.max(from, event.end ?? now)
     until.set(event.agentId, to)
     return sum + to - from
-  }, time)
+  }, 0)
+}
+
+export function agentTime(view: SessionView, id: string, now: number) {
+  return workingTime(view.runs.get(id) ?? [], view.phasesByAgent.get(id) ?? [], now)
+}
+
+export function roundTime(round: TaskRound, now: number) {
+  return workingTime(round.runs, round.outsideRuns, now)
 }
 
 export function taskTime(row: TaskRow, now: number): number {
-  const own = row.rounds.reduce((sum, round) => sum + roundTime(round, now), 0)
-  return row.children.reduce((sum, child) => sum + taskTime(child, now), own)
+  const runs: TaskRun[] = []
+  function collect(node: TaskRow) {
+    for (const round of node.rounds) runs.push(...round.runs)
+    node.children.forEach(collect)
+  }
+  collect(row)
+  return workingTime(runs, row.events, now)
 }
 
 function totals(rows: TaskRow[]) {
@@ -176,6 +217,14 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   const { activity, tasks: book } = session
   const nodes = book?.tasks ?? []
   const versionMap = versionsByTask(session)
+  const { runs, byTask } = runHistory(session)
+  // The worker ledger is recency-ordered. Its position changes on every settlement.
+  const order = [...runs].sort(([a, left], [b, right]) =>
+    (left[0]?.startedAt ?? Infinity) - (right[0]?.startedAt ?? Infinity) || a.localeCompare(b))
+  const ordinals = new Map(order.map(([id], i) => [id, i + 1]))
+  const blocked = new Set(nodes.flatMap(task => task.status === 'blocked' ? task.blockedBy ?? task.owners : []))
+  const agentStatus = (id: string, status: ActivityWorker['status'] | 'idle'): ActivityWorker['status'] | 'idle' | 'blocked' =>
+    (status === 'idle' || status === 'completed') && blocked.has(id) ? 'blocked' : status
   const names = new Map(Object.entries(book?.agentNames ?? {}))
   for (const worker of activity.workers) names.set(worker.id, worker.name)
   names.set(activity.coordinatorId ?? session.id, coordinator)
@@ -186,8 +235,9 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   const found = new Set<string>()
   if (query) {
     for (const [id, label] of names) if (normalize(label).includes(query)) found.add(id)
-    activity.workers.forEach((worker, i) => {
-      if (normalize(worker.label).includes(query) || (filter.labels && normalize(workerLabel(filter.labels.worker, i + 1)).includes(query))) found.add(worker.id)
+    activity.workers.forEach(worker => {
+      const alias = filter.labels && workerLabel(filter.labels.worker, ordinals.get(worker.id)!)
+      if (normalize(worker.label).includes(query) || (alias && normalize(alias).includes(query))) found.add(worker.id)
     })
   }
   const byAgent = (id: string) => !query || found.has(id) || (!names.has(id) && normalize(id).includes(query))
@@ -195,8 +245,15 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   const filtered = Boolean(query || phase || status || agent)
   const byPhase = (e: ActivityEvent) => (!phase || e.phase === phase) && (!agent || e.agentId === agent)
   const linked = new Map<string, ActivityEvent[]>()
+  const phasesByAgent = new Map<string, ActivityEvent[]>()
   const unassigned: ActivityEvent[] = []
   for (const event of activity.events) {
+    if (event.phase) {
+      if (session.config?.phases.length === 0) continue
+      const phases = phasesByAgent.get(event.agentId) ?? []
+      phases.push(event)
+      phasesByAgent.set(event.agentId, phases)
+    }
     if (!byPhase(event)) continue
     const id = eventTask(event, versionMap)
     if (id && versionMap.has(id)) {
@@ -217,7 +274,10 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   function visit(task: TaskNode, parentMatch: boolean): TaskRow[] {
     const versions = versionMap.get(task.id)!
     const events = linked.get(task.id) ?? []
-    const ids = new Set(versions.flatMap(v => [...v.task.owners, ...(v.task.runs ?? []).map(r => r.agentId)]))
+    const assignments = byTask.get(task.id) ?? []
+    const ids = new Set(versions.flatMap(v => v.task.owners))
+    for (const id of task.owners) ids.add(id)
+    for (const run of assignments) ids.add(run.agentId)
     for (const event of events) ids.add(event.agentId)
     const direct = task.kind !== 'goal' && !branches.has(task.id) && task.owners.length === 1
       && (task.owners[0] === session.id || task.owners[0] === activity.coordinatorId)
@@ -238,7 +298,8 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
     const total = Number(task.status !== 'cancelled' && task.status !== 'merged' && !branches.has(task.id))
     const stats = children.length ? totals(children) : { done: done * total, total, progress: done ? 100 : task.progress ?? 0 }
     const files = ownMatch ? selectFiles(activity.files, f => f.taskId === task.id && owners.has(f.agentId)) : []
-    return [{ task, ...stats, owners: [...owners], children, rounds: groupRounds(versions, ownEvents, owners, phase),
+    const windows = !phase && ownMatch ? assignments.filter(run => owners.has(run.agentId)) : []
+    return [{ task, ...stats, owners: [...owners], children, rounds: groupRounds(task, versions, ownEvents, windows),
       runningPhases: activePhases(ownEvents),
       events: [...ownEvents, ...children.flatMap(c => c.events)], files: [...files, ...children.flatMap(c => c.files)] }]
   }
@@ -253,7 +314,7 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   const active = workers.some(w => w.status === 'running') || !!followEvent
   const match = !filtered || rows.length > 0 || workers.length > 0 || events.length > 0
     || (!phase && !status && !agent && (bySession || byAgent(session.id)))
-  return { session, rows, events, followEvent, workers, files, name, filtered, active, match, ...totals(rows) }
+  return { session, rows, events, followEvent, workers, runs, phasesByAgent, files, name, ordinals, agentStatus, filtered, active, match, ...totals(rows) }
 }
 
 export type SessionView = ReturnType<typeof projectSession>
@@ -267,13 +328,20 @@ export function boardSources(source: Omit<BoardSession, 'id' | 'title'> & { sess
   return [current, ...sessions.filter(session => session.id !== id)]
 }
 
-export function sessionTime({ activity, tasks }: BoardSession, now: number) {
+// Elapsed wall time also includes idle gaps. Observed tool calls are not run boundaries.
+export function sessionRange(session: BoardSession, now: number, runs = runHistory(session).runs) {
+  const { activity, tasks, config } = session
   let start = Infinity, end = -Infinity
   function include(from: number, to: number) { start = Math.min(start, from); end = Math.max(end, to) }
   if (activity.startedAt !== undefined) include(activity.startedAt, activity.startedAt)
   for (const turn of activity.turns ?? []) include(turn.startedAt, turn.startedAt)
-  for (const e of activity.events) include(e.start, e.end ?? now)
-  for (const w of activity.workers) include(w.startedAt, w.status === 'running' ? now : w.endedAt ?? w.startedAt)
-  for (const node of tasks?.tasks ?? []) include(node.createdAt, node.updatedAt)
-  return Math.max(0, end - start)
+  if (config?.phases.length !== 0) for (const e of activity.events) if (e.phase) include(e.start, e.end ?? now)
+  for (const agent of runs.values()) for (const run of agent) include(run.startedAt, run.endedAt ?? now)
+  for (const node of tasks?.tasks ?? []) if (node.createdAt !== undefined) include(node.createdAt, node.updatedAt)
+  return start === Infinity ? { start: now, end: now } : { start, end: Math.max(start, end) }
+}
+
+export function sessionTime(session: BoardSession, now: number) {
+  const { start, end } = sessionRange(session, now)
+  return end - start
 }

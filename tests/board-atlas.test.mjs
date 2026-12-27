@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { projectSession } from '../src/client/board-data.ts'
 import { atlasTree } from '../src/client/board-atlas.ts'
+import { explorerAgents } from '../src/client/board-explorer.ts'
 import { atlasPath, layoutAtlas } from '../src/client/board-atlas-layout.ts'
 
 function task(id, owners, parentId, status = 'completed') {
@@ -29,6 +30,22 @@ test('search finds localized worker aliases, original ordinals and direct task l
     assert.equal(children[0].children[0].id, 'audit')
   }
   assert.deepEqual(tree(session, { query: '直属任务', labels }).children.map(node => node.id), ['scope'])
+})
+
+test('settlement keeps worker numbers stable and blocked tasks agree with the detail view', () => {
+  const taskA = { ...task('unfinished', ['a'], undefined, 'blocked'), blockedBy: ['a'] }
+  const session = fixture([taskA, task('review', ['b'])])
+  const [a, b] = session.activity.workers
+  a.startedAt = 10
+  assert.equal(tree(session).children.find(n => n.id === 'a').ordinal, 1)
+  a.status = 'completed'
+  a.endedAt = 40
+  session.activity.workers = [b, a]
+  const alias = { query: '子代理 01', labels: { worker: '子代理 {n}', direct: '直属任务' } }
+  const [node] = tree(session, alias).children
+  assert.deepEqual([node.id, node.status, node.ordinal], ['a', 'blocked', 1])
+  const view = projectSession(session, alias, 'Lead')
+  assert.equal(explorerAgents(view, 50).find(agent => agent.id === 'a').status, node.status)
 })
 
 test('one coordinator, worker and group hub per identity; direct and untracked tasks remain visible', () => {
@@ -60,11 +77,22 @@ test('shared and reassigned tasks keep one identity and phase selection changes 
   const root = tree(session), filtered = tree(session, {}, 'Review')
   assert.deepEqual(root.children.map(node => node.key), ['task:other', 'agent:b', 'agent:a'])
   const worker = root.children[1], timed = filtered.children[1]
-  assert.deepEqual([worker.time, timed.time], [70, 25])
+  assert.deepEqual([worker.time, timed.time], [80, 25])
   assert.deepEqual([worker.children[0].time, timed.children[0].time], [50, 30])
   assert.equal(worker.children[1].showOwners, true)
   assert.deepEqual(tree(session, { query: 'Agent a' }).children[0].children.map(node => node.id), ['job', 'pair'])
   assert.equal(tree(session, {}, '', 'time').children[0].key, 'agent:b')
+})
+
+test('agent and task durations include earlier activations of the same worker, not the intervening gap', () => {
+  const job = task('job', ['a'], undefined, 'running')
+  const previous = { ...job, runs: [{ agentId: 'a', startedAt: 10, endedAt: 20, status: 'completed' }] }
+  job.runs = [{ agentId: 'a', startedAt: 30, status: 'running' }]
+  const session = fixture([job], ['a'])
+  session.tasks.history.unshift({ at: 5, revision: 0, changes: [previous] })
+  session.activity.events.push({ taskId: 'job', agentId: 'a', phase: 'Review', start: 11, end: 19 })
+  const [worker] = tree(session).children
+  assert.deepEqual([worker.time, worker.children[0].time], [80, 80])
 })
 
 test('status filtering does not reassign work returned to the coordinator to its previous owner', () => {

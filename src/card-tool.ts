@@ -11,7 +11,20 @@ const data = z.strictObject({ ...workFields, sections: z.record(z.string(), z.un
 const content = { data: data.optional(), ...workFields, sections: z.array(z.unknown()).max(12).optional() }
 const oneContent = (cmd: { data?: unknown; title?: unknown; summary?: unknown; reason?: unknown; sections?: unknown }) =>
   cmd.data === undefined || [cmd.title, cmd.summary, cmd.reason, cmd.sections].every(value => value === undefined)
-export const cardCommand = z.discriminatedUnion('action', [
+
+// Keep the strict checks on the host; return one actionable issue rather than a JSON error array.
+export function cardInput<T>(schema: z.ZodType<T>, hint: string) {
+  return { parse(input: unknown) {
+    const result = schema.safeParse(input)
+    if (result.success) return result.data
+    const issue = result.error.issues[0]
+    const field = issue.path.join('.')
+    const reason = issue.code === 'unrecognized_keys' ? `Unexpected field: ${issue.keys[0].slice(0, 80)}` : issue.message
+    throw new Error(`${field ? field + ': ' : ''}${reason}. ${hint}`)
+  } }
+}
+
+export const cardCommand = cardInput(z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list'), taskId: id.optional() }),
   z.strictObject({ action: z.literal('read'), cardId: id.optional(), publicationId: id.optional() })
     .refine(cmd => Boolean(cmd.cardId) !== Boolean(cmd.publicationId), 'Specify one card or publication ID'),
@@ -20,7 +33,7 @@ export const cardCommand = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('ask'), cardId: id, questions: z.array(z.unknown()).min(1).max(maxRelated + 1).optional(),
     decision: z.unknown().optional() }).refine(cmd => (cmd.questions === undefined) !== (cmd.decision === undefined), 'Provide questions only'),
   z.strictObject({ action: z.literal('deliver'), cardId: id, ...content }).refine(oneContent, 'Do not mix data and legacy fields'),
-])
+]), 'Use nexus_card read for the selected fields.')
 
 type Tool = Parameters<PresetContext['tools']['register']>[0]
 function delivered(raw: unknown) {
@@ -45,8 +58,8 @@ export function cardTool(dispatch: Dispatch, worker = false): Tool {
       taskId: { ...string, description: 'Publish target, or list your publications for this task.' },
       publicationId: { ...string, description: 'Read or update your published snapshot.' },
       data: { type: 'object', description: 'Display fields from read; update replaces all content.' },
-      ...(!worker && { questions: { type: 'array', items: { type: 'object' }, minItems: 1, maxItems: maxRelated + 1,
-        description: 'Ask using the spec from read: primary question first, then related questions.' } }),
+      ...(!worker && { questions: { type: 'array', items: { type: 'object' },
+        description: `Ask: 1–${maxRelated + 1} questions per read spec, primary first.` } }),
     } },
     isConcurrencySafe: () => false,
     output: {

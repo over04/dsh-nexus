@@ -250,26 +250,36 @@ const commandSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('assign'), id, revision: integer, owners }),
   z.strictObject({ action: z.literal('split'), id, revision: integer, parts: z.array(title).check(z.minLength(2), z.maxLength(16)) }),
   z.strictObject({ action: z.literal('merge'), id, revision: integer, ids: ids.check(z.minLength(1), z.maxLength(16)) }),
-  z.strictObject({ action: z.literal('reopen'), ...edit }),
+  z.strictObject({ action: z.literal('reopen'), ...edit, note: z.optional(note) }),
 ])
 type Command = z.infer<typeof commandSchema>
 
 function parseTaskCommand(input: unknown): Command {
   if (input !== null && typeof input === 'object' && 'action' in input && input.action === 'history') {
-    if ('from' in input || 'to' in input) return commandSchema.parse({ ...input, action: 'diff' })
-    if ('revision' in input || 'turn' in input) return commandSchema.parse({ ...input, action: 'snapshot' })
+    if ('from' in input || 'to' in input) input = { ...input, action: 'diff' }
+    else if ('revision' in input || 'turn' in input) input = { ...input, action: 'snapshot' }
   }
-  return commandSchema.parse(input)
+  const parsed = commandSchema.safeParse(input)
+  if (parsed.success) return parsed.data
+  const issue = parsed.error.issues[0]
+  if (issue.code === 'unrecognized_keys') throw new Error(`Remove unsupported field: ${issue.keys[0].slice(0, 64)}`)
+  const field = issue.path[0] ?? 'action'
+  if (field === 'action') throw new Error(`Use list, history or ${taskWrites.join(', ')}`)
+  if (field === 'status') throw new Error(`Use status: ${taskStatuses.join(', ')}`)
+  if (field === 'progress') throw new Error('Use integer progress 0–99, or status: completed for 100%.')
+  throw new Error(`Invalid ${issue.path.join('.')}: ${issue.message}`)
 }
 
-// The short form is only for a phase report from the currently dispatched worker.
-// Resolve it under the session write lock, never from a guessed task or a caller-supplied identity.
+// Only a live activation can omit the target. Never infer it from ownership or a prior run.
 function reportTarget(tasks: TaskNode[], actor: TaskActor, command: Command) {
-  if (command.action !== 'update' || command.phase === undefined || Object.keys(command).length !== 2
-      || actor.agentId === actor.sessionId) throw new Error('A task ID is required for this update')
+  if (command.action !== 'update' || actor.agentId === actor.sessionId || command.title !== undefined
+    || command.dependsOn !== undefined || command.revision !== undefined || command.version !== undefined
+    || command.status === 'pending' || command.status === 'cancelled') {
+    throw new Error('Provide the task ID and version for this update.')
+  }
   const bound = tasks.filter(task => task.owners.includes(actor.agentId)
     && task.runs?.some(run => run.agentId === actor.agentId && run.status === 'running' && run.runId === actor.runId))
-  if (bound.length !== 1) throw new Error('No unique dispatched task for this run. Read list and specify the task ID and version.')
+  if (!actor.runId || bound.length !== 1) throw new Error('No unique dispatched task. Read list and specify id and version.')
   return bound[0]
 }
 
@@ -280,13 +290,14 @@ function updateTask(tasks: TaskNode[], task: TaskNode, input: Extract<Command, {
   const next = { ...task, ...patch }
   if (phase !== undefined) {
     if (!actor.phases?.some(item => item.name === phase)) throw new Error(`Unknown phase name: ${phase}`)
-    if (!task.owners.includes(actor.agentId)) throw new Error('Report phases only on your own tasks')
+    if (!task.owners.includes(actor.agentId)) throw new Error('Report phases only on your own tasks. Let the assigned worker report this phase.')
     if (!ready(tasks, next)) throw new Error('Unfinished dependencies')
     if (actor.agentId !== actor.sessionId && task.blockedBy?.includes(actor.sessionId)) {
       throw new Error('The coordinator has blocked this task')
     }
-    if ((patch.status && patch.status !== 'running') || (!patch.status && (task.blockedBy?.includes(actor.agentId) || task.doneBy?.includes(actor.agentId)))) {
-      throw new Error('Report a phase only while working')
+    if (patch.status && patch.status !== 'running') throw new Error(`Omit phase when setting status: ${patch.status}.`)
+    if (!patch.status && (task.blockedBy?.includes(actor.agentId) || task.doneBy?.includes(actor.agentId))) {
+      throw new Error('Resume with status: running before reporting a phase.')
     }
     if (next.status === 'pending') next.status = 'running'
     next.phase = phase
@@ -303,7 +314,7 @@ function updateTask(tasks: TaskNode[], task: TaskNode, input: Extract<Command, {
     throw new Error('Close subtasks before cancellation')
   }
   if (next.status === 'completed') {
-    if (!canFinish(tasks, next)) throw new Error('Unfinished dependencies or subtasks')
+    if (!canFinish(tasks, next)) throw new Error('Unfinished dependencies or subtasks. Finish them before completing this task.')
     const done = lead ? task.owners : unique([...(next.doneBy ?? []), actor.agentId])
     next.doneBy = done
     if (!blockers?.length && same(done, task.owners)) next.progress = 100
@@ -347,6 +358,17 @@ function mergeTasks(tasks: TaskNode[], target: TaskNode, sources: string[], auth
       put({ ...task, dependsOn, ...(reparent && { parentId: target.id }) }, true)
     }
   }
+}
+
+// Check the actual write set after planning the edit, before it can be published. Transfers and
+// merges may also change descendants and dependents not explicitly named by the caller.
+function checkRevision(book: TaskBook, base: number | undefined, changes: TaskNode[]) {
+  if (base === undefined || base === book.revision) return
+  const affected = new Set(changes.flatMap(node => [node.id, ...node.dependsOn]))
+  const root = changes.find(node => node.version === 1 && !node.parentId)
+  const conflict = base > book.revision || book.history.slice(base).some(entry => entry.changes.some(node =>
+    affected.has(node.id) || (root && !node.parentId && node.version === 1 && node.title === root.title)))
+  if (conflict) throw new Error(`Task revision conflict on this branch. Read list before retrying (latest ${book.revision}).`)
 }
 
 // The caller serializes the read/compute/write of a book under its root-session lock.
@@ -429,7 +451,6 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
       return read('changes', changes, command, { from: command.from, to: command.to ?? revision })
     }
   }
-  if (command.revision !== undefined && command.revision !== revision) throw new Error(`Task revision conflict; latest is ${revision}. Read list before retrying.`)
   function resolveOwners(values: string[]) {
     if (!lead) throw new Error('Only the coordinator may assign owners')
     const resolved = values.map(value => {
@@ -438,7 +459,8 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
       if (!workerId || !workers.has(workerId)) throw new Error(`Unknown worker in this session: ${value}`)
       return workerId
     })
-    return owners.parse(resolved)
+    if (new Set(resolved).size !== resolved.length) throw new Error('Specify each owner once, by name or ID.')
+    return resolved
   }
   const { put, add, transfer, finish, at } = editBook(book, actor, command.action)
   if (command.action === 'create') {
@@ -471,7 +493,8 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
         const blockers = lead ? undefined : task.blockedBy?.filter(key => key !== agentId)
         const doneBy = task.blockedBy ? task.doneBy ?? [] : []
         const status = task.blockedBy && task.runs?.some(run => run.status === 'running') ? 'running' : 'pending'
-        put(withBlocks({ ...task, status, doneBy, progress: Math.min(99, Math.floor(100 * doneBy.length / task.owners.length)) }, blockers))
+        const progress = Math.min(99, Math.floor(100 * doneBy.length / task.owners.length))
+        put(withBlocks({ ...task, status, doneBy, progress, ...(command.note !== undefined && { note: command.note }) }, blockers))
         break
       }
       case 'assign': {
@@ -488,23 +511,25 @@ export function runTaskCommand(book: TaskBook, actor: TaskActor, input: unknown)
     }
   }
   const next = finish(command.action === 'update' ? command.phase : undefined)
-  return response(next, { changes: next.history.at(-1)!.changes.filter(assigned).map(project) })
+  const changes = next.history.at(-1)!.changes
+  checkRevision(book, command.revision, changes)
+  return response(next, { changes: changes.filter(assigned).map(project) })
 }
 
-export function validateDispatch(book: TaskBook, taskId?: string): void {
-  if (taskId === undefined) return
+export function validateDispatch(book: TaskBook, taskId: string) {
   const task = required(book.tasks, taskId)
   if (task.kind === 'goal' || task.status === 'merged' || task.status === 'cancelled') throw new Error('Select a dispatchable task, not a goal or retired task')
+  if (task.status === 'completed') throw new Error('Select an unfinished task or reopen it first.')
+  if (task.blockedBy?.includes(book.sessionId)) throw new Error('The coordinator has blocked this task')
   ensureOpen(book.tasks, task, false)
   if (!ready(book.tasks, task)) throw new Error('Unfinished dependencies')
+  return task
 }
 
 export function validateContinuation(book: TaskBook, taskId: string, workerId: string) {
-  validateDispatch(book, taskId)
-  const task = required(book.tasks, taskId)
-  if (closed(task) || task.doneBy?.includes(workerId)) throw new Error('Select an unfinished task')
+  const task = validateDispatch(book, taskId)
+  if (task.doneBy?.includes(workerId)) throw new Error('Select an unfinished task')
   if (!task.owners.includes(workerId)) throw new Error('Assign the task to the target worker first')
-  if (task.blockedBy?.includes(book.sessionId)) throw new Error('The coordinator has blocked this task')
   if (book.tasks.some(node => node.runs?.some(run => run.agentId === workerId && run.status === 'running'))) {
     throw new Error('Target worker still has an active task run')
   }
@@ -517,48 +542,60 @@ interface DispatchWorker { id: string; name?: string; label: string; runId?: str
 export function dispatchTask(book: TaskBook, worker: DispatchWorker, turn: number, taskId?: string, now = Date.now()): TaskBook {
   const workerId = id.parse(worker.id)
   if (workerId === book.sessionId) throw new Error('Expected a worker')
-  validateDispatch(book, taskId)
+  const target = taskId === undefined ? undefined : validateDispatch(book, taskId)
   const bound = book.tasks.flatMap(node => {
     const run = node.runs?.find(item => item.agentId === workerId)
-    return run && node.owners.includes(workerId) && node.status !== 'merged' && node.status !== 'cancelled' ? [{ node, run }] : []
+    return run ? [{ node, run }] : []
   }).sort((a, b) => b.run.startedAt - a.run.startedAt)
   const active = bound.find(item => item.run.status === 'running')
   if (active) {
     if (taskId && active.node.id !== taskId) throw new Error('Worker already bound to a different active task')
+    if (worker.runId && worker.runId !== active.run.runId) throw new Error('Worker already has an active task run')
     return book
   }
-  const existing = taskId ? required(book.tasks, taskId) : bound[0]?.node
-  if (existing && !taskId) validateDispatch(book, existing.id)
+  const existing = target ?? bound[0]?.node
+  // A native message without an assignment must never revive completed work or fall through
+  // to an older task after a transfer, cancellation or merge.
+  if (!existing && (Object.hasOwn(book.agentNames ?? {}, workerId) || book.tasks.some(node => node.owners.includes(workerId)))) return book
+  if (!taskId && existing) {
+    if (closed(existing) || !existing.owners.includes(workerId) || existing.doneBy?.includes(workerId)
+      || existing.blockedBy?.includes(book.sessionId) || !ready(book.tasks, existing)
+      || bound[1]?.run.startedAt === bound[0].run.startedAt) return book
+    validateDispatch(book, existing.id)
+  }
   const actor = { sessionId: book.sessionId, agentId: book.sessionId, turn: integer.parse(turn), now,
     ...(worker.name && { workerNames: { [worker.name]: workerId } }) }
   const { put, add, transfer, finish, at } = editBook(book, actor, 'dispatch')
   const goal = book.tasks.filter(task => task.kind === 'goal' && !closed(task)).at(-1)
-  const owners = taskId && existing?.owners.includes(workerId) ? existing.owners
+  const owners = existing?.owners.includes(workerId) ? existing.owners
     : unique([...(existing?.owners ?? []).filter(key => key !== book.sessionId), workerId])
   const node = existing ? transfer(existing, owners) : add(title.parse(worker.label.replace(/\s+/g, ' ')), goal, owners)
   const runs = (node.runs ?? []).filter(run => run.agentId !== workerId)
   runs.push({ agentId: workerId, status: 'running', startedAt: at, ...(worker.runId && { runId: worker.runId }) })
   const doneBy = (node.doneBy ?? []).filter(key => key !== workerId && owners.includes(key))
   const blockers = node.blockedBy?.filter(key => key !== workerId)
-  put(withBlocks({ ...node, owners, runs, doneBy, status: 'running', ...(closed(node) && { progress: 0 }) }, blockers))
+  put(withBlocks({ ...node, owners, runs, doneBy, status: 'running' }, blockers))
   return finish()
 }
 
 export function settleTask(book: TaskBook, worker: { id: string; status: string; summary?: string; runId?: string }, turn: number, now = Date.now()): TaskBook {
   const task = book.tasks.find(node => node.owners.includes(worker.id) && node.status !== 'merged'
-    && node.runs?.some(run => run.agentId === worker.id && run.status === 'running' && (!worker.runId || run.runId === worker.runId)))
+    && node.runs?.some(run => run.agentId === worker.id && run.status === 'running' && run.runId === worker.runId))
   if (!task || worker.status === 'running') return book
   const { put, finish, at } = editBook(book, { sessionId: book.sessionId, agentId: worker.id, turn: integer.parse(turn), now }, 'settle')
-  const succeeded = worker.status === 'completed' && !task.blockedBy?.includes(worker.id)
+  const done = (task.doneBy ?? []).filter(key => key !== worker.id)
+  // A normal return with unfinished children must leave the last owner eligible to retry.
+  const pendingWork = done.length + 1 === task.owners.length && !canFinish(book.tasks, task)
+  const succeeded = worker.status === 'completed' && !pendingWork && !task.blockedBy?.includes(worker.id)
+    && !task.blockedBy?.includes(book.sessionId)
   const runs = task.runs?.map((run): TaskRun => run.agentId === worker.id
     ? { ...run, endedAt: at, status: succeeded ? 'completed' : 'blocked' } : run)
   const next = { ...task, runs }
   // An explicit block/cancellation or completion is authoritative, even if the turn ended normally.
   if (task.status === 'running' || task.status === 'blocked') {
-    const done = (task.doneBy ?? []).filter(key => key !== worker.id)
     next.doneBy = succeeded ? [...done, worker.id] : done
     if (!succeeded) next.blockedBy = unique([...(task.blockedBy ?? []), worker.id])
-    if (next.blockedBy || (same(next.doneBy, task.owners) && !canFinish(book.tasks, task))) next.status = 'blocked'
+    if (next.blockedBy) next.status = 'blocked'
     else if (same(next.doneBy, task.owners)) { next.status = 'completed'; next.progress = 100 }
     if (!task.note && worker.summary?.trim()) next.note = worker.summary.trim().slice(0, 2048).replace(/[\uD800-\uDBFF]$/, '')
   }

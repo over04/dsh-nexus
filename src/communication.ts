@@ -1,14 +1,18 @@
 import type { Agent, Host, ToolRun } from './host'
 
-export function sendMessageTool(send: (agent: Agent, target: string, message: string, signal: AbortSignal, taskId?: string) => Promise<string>) {
+type Send = (agent: Agent, target: string, message: string, signal: AbortSignal, taskId?: string) => Promise<string>
+
+export function sendMessageTool(send: Send, worker = false) {
   return {
     name: 'send_message', host: 'independent' as const,
-    description: 'Send a message to another agent. A working agent receives it at its next step; an idle agent starts a new turn. Returns delivery confirmation.',
+    description: worker
+      ? 'Coordinate with an active peer, or escalate a blocker or decision to lead. Results are delivered automatically.'
+      : 'Message an active worker or resume an idle worker on an assigned task.',
     parameters: { type: 'object', additionalProperties: false, required: ['agent', 'message'], properties: {
-      agent: { type: 'string', description: 'The name or session ID of another agent, as shown by list_agents.' },
+      agent: { type: 'string', description: 'Exact agent name or session ID from list_agents.' },
       message: { type: 'string', description: 'The message to deliver.' },
-      task_id: { type: 'string', minLength: 1, maxLength: 2048,
-        description: 'Bind an idle worker to this open task. Assign the task to the worker with nexus_tasks first.' },
+      ...(worker ? { reason: { type: 'string', enum: ['blocker', 'decision'], description: 'Required only when contacting lead.' } }
+        : { task_id: { type: 'string', description: 'Required for idle workers: assign the open task first. Omit for active workers.' } }),
     } },
     isConcurrencySafe: () => false,
     output: {
@@ -19,6 +23,8 @@ export function sendMessageTool(send: (agent: Agent, target: string, message: st
       if (!run.agent) throw new Error('send_message requires a calling agent')
       if (!input || typeof input !== 'object' || !('agent' in input) || typeof input.agent !== 'string'
         || !('message' in input) || typeof input.message !== 'string') throw new Error('Expected an agent and message')
+      if (!input.message.trim()) throw new Error('Provide a message')
+      if (worker && 'task_id' in input) throw new Error('Only the coordinator can bind a task')
       const taskId = 'task_id' in input ? input.task_id : undefined
       if (taskId !== undefined && (typeof taskId !== 'string' || !taskId.trim() || taskId.length > 2048)) throw new Error('Invalid task_id')
       return { messageId: await send(run.agent, input.agent, input.message, run.signal, taskId) }
@@ -41,8 +47,9 @@ export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], cat
     name: 'nexus:collaboration', order: 122, required: true, interpolate: false,
     text: () => {
       const lines = [
-        'Work only on your assigned branch; use the supplied task ID for updates. Coordinate with active peers.',
-        'Return results, changes, evidence, blockers and decisions to your coordinator in your final reply. Never ask or decide for the user.',
+        'Work only on your assigned branch. Plan and track it yourself using nexus_tasks only. Split it if needed and finish its subtasks.',
+        'Use update without id or version for this run: report progress at milestones, note decisions and mark blockers promptly. Never combine phase with completion.',
+        'Coordinate with active peers by exact name. Alert lead only for blockers or decisions requiring action. Your final reply delivers results and evidence automatically; do not send a duplicate. Never ask or decide for the user.',
         'Verify affected paths only.',
       ]
       if (catalog) lines.push(catalog())
@@ -65,6 +72,14 @@ export function bindPeerMessages(
     inboxes.get(agent)?.abort()
     inboxes.delete(agent)
   }
+  function untilIdle(agent: Agent) {
+    let inbox = inboxes.get(agent)
+    if (!inbox) {
+      inbox = new AbortController()
+      inboxes.set(agent, inbox)
+    }
+    return inbox.signal
+  }
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle') close(agent)
   })
@@ -80,21 +95,23 @@ export function bindPeerMessages(
     const args = run.arguments
     if (args && typeof args === 'object' && 'task_id' in args) return 'Only the coordinator can bind a task.'
     const to = args && typeof args === 'object' && 'agent' in args ? args.agent : undefined
-    if (to === 'lead' || to === rootId) return 'Return results or critical decisions in your final reply.'
+    const reason = args && typeof args === 'object' && 'reason' in args ? args.reason : undefined
+    if (to === 'lead' || to === rootId) {
+      if (reason !== 'blocker' && reason !== 'decision') return 'Specify reason: blocker or decision for lead. Return routine results in your final reply.'
+      if (!live.has(sender.id) || ctx.agents.get(sender.id) !== sender || workers.get(sender)?.rootId !== rootId
+        || ctx.agents.get(rootId) !== ctx.subagents.rootOf(sender)) return 'Coordinator is unavailable.'
+      return undefined
+    }
+    if (reason !== undefined) return 'Use reason only for escalations to lead.'
     if (typeof to !== 'string' || !to || to === sender.id) return 'Message an active peer only.'
     for (const [peer, binding] of workers) {
       if (binding.rootId !== rootId || peer === sender || !live.has(peer.id)) continue
       if (peer.status !== 'running' || ctx.agents.get(peer.id) !== peer) continue
       if (to !== peer.id && to !== ctx.subagents.namesOf(peer).self) continue
-      let inbox = inboxes.get(peer)
-      if (!inbox) {
-        inbox = new AbortController()
-        inboxes.set(peer, inbox)
-      }
-      deliveries.set(run, inbox.signal)
+      deliveries.set(run, untilIdle(peer))
       return undefined
     }
-    return 'Message an active peer only.'
+    return 'Message an active peer only. Use the exact name from list_agents.'
   }
-  return { check, close }
+  return { check, close, untilIdle }
 }

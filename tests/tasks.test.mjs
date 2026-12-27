@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dispatchTask, emptyTaskBook, isTaskBook, runTaskCommand, settleTask, taskDiff, taskScopeVersion, taskSnapshot, validateDispatch } from '../src/tasks.ts'
+import { dispatchTask, emptyTaskBook, isTaskBook, runTaskCommand, settleTask, taskDiff, taskScopeVersion, taskSnapshot, validateContinuation, validateDispatch } from '../src/tasks.ts'
 import { taskBookSchema, taskTool } from '../src/task-tool.ts'
 const phases = ['调研需求', '执行改动', '验证结果'].map(name => ({ name, description: name + '的介绍' }))
 
@@ -34,11 +34,21 @@ test('工具复用宿主身份和取消信号，不接受会话、轮次或身�
   assert.equal(tool.name, 'nexus_tasks')
   assert.equal(tool.host, 'independent')
   assert.equal(tool.isConcurrencySafe(), false)
-  assert.equal(tool.parameters.additionalProperties, false)
-  assert.match(tool.parameters.properties.action.description, /list, history, create/)
-  assert.equal(tool.parameters.properties.action.enum, undefined)
-  assert.equal(tool.parameters.properties.phase.type, 'string')
-  assert.equal(tool.parameters.properties.phase.anyOf, undefined)
+  const worker = taskTool(() => {}, true)
+  const branches = (definition, action) => definition.parameters.oneOf.filter(row => row.properties.action.const === action)
+  for (const definition of [tool, worker]) {
+    assert.doesNotMatch(JSON.stringify(definition.parameters), /minimum|maximum|anyOf/)
+    assert(definition.parameters.oneOf.every(row => !row.additionalProperties && row.required.includes('action')))
+    assert(branches(definition, 'update').filter(row => row.properties.phase)
+      .every(row => row.required.includes('phase') && row.properties.status.const === 'running'))
+    assert.equal(branches(definition, 'reopen')[0].properties.note.type, 'string')
+    assert(!branches(definition, 'split')[0].properties.note)
+  }
+  assert(branches(tool, 'update').every(row => row.required.includes('id') && row.required.includes('version')))
+  assert(branches(worker, 'update').some(row => row.properties.phase && !row.properties.id && !row.properties.version))
+  assert(branches(worker, 'create').every(row => row.required.includes('parentId') && !row.properties.owners && !row.properties.kind))
+  assert.equal(branches(worker, 'assign').length, 0)
+  assert.equal(branches(tool, 'assign').length, 1)
   await assert.rejects(tool.execute({ action: 'list' }, { signal: run.signal }), /live Nexus/)
   await assert.rejects(tool.execute({ action: 'list' }, { agent, signal: AbortSignal.abort() }), { name: 'AbortError' })
   const input = { action: 'create', revision: 0, title: '内容' }
@@ -52,6 +62,9 @@ test('工具复用宿主身份和取消信号，不接受会话、轮次或身�
   assert.equal(view.revision, 1)
   assert.equal(view.agentNames[a.id], a.name)
   const [{ id, version }] = view.tasks
+  await assert.rejects(call({ action: 'update', id, version, status: 'done' }), /^Error: Use status: .*completed/)
+  await assert.rejects(call({ action: 'split', id, revision: 1, parts: ['甲', '乙'], note: '不支持' }), /unsupported field: note/)
+  await assert.rejects(call({ action: 'list', limit: 21 }), /^Error: Invalid limit:/)
   assert.deepEqual(JSON.parse(value), { revision: 1, changes: [{ id, version }] })
   assert.deepEqual(await call({ action: 'split', id, revision: 1, parts: ['左', '右'] }), { revision: 2, changes: [
     { id, version: 2 }, { id: 'alpha:2', version: 1 }, { id: 'alpha:3', version: 1 },
@@ -201,7 +214,7 @@ test('共同负责人不能通过合并绕过他人仍未解除的阻塞', () =>
   assert.equal(write(book, merge, bob).tasks[0].mergedInto, target.id)
 })
 
-test('并行分支按节点版本乐观更新，同一节点或整本过期版本不得覆盖', () => {
+test('并行分支按受影响节点检查版本，同一节点的过期写入不能覆盖', () => {
   let book = create(empty(), '左', { owners: [a.id] })
   book = create(book, '右', { owners: [b.id] })
   const [left, right] = book.tasks
@@ -209,7 +222,10 @@ test('并行分支按节点版本乐观更新，同一节点或整本过期版�
   const previous = book
   book = runTaskCommand(book, alice, start).book
   assert.throws(() => runTaskCommand(book, alice, start), /version conflict/)
-  assert.throws(() => write(book, { action: 'update', id: right.id, note: '旧值', revision: previous.revision }, bob), /revision conflict/)
+  const stale = { action: 'update', note: '并行', revision: previous.revision }
+  assert.equal(write(book, { ...stale, id: right.id }, bob).tasks[1].note, '并行')
+  assert.throws(() => write(book, { ...stale, id: left.id }, alice), /revision conflict/)
+  assert.throws(() => write(book, { ...stale, id: right.id, revision: book.revision + 1 }, bob), /revision conflict/)
   assert.throws(() => runTaskCommand(book, alice, { action: 'update', id: left.id, note: '缺少版本' }), /revision/)
   for (const patch of [{ progress: 110 }, { progress: 100 }, { title: ' ' }, { note: 'a'.repeat(2049) }, { owners: [b.id] }]) {
     assert.throws(() => write(book, { action: 'update', id: left.id, ...patch }, alice))
@@ -224,13 +240,40 @@ test('并行分支按节点版本乐观更新，同一节点或整本过期版�
   assert.equal(taskScopeVersion(book, left.id), taskScopeVersion(previous, left.id))
 })
 
+test('结构操作忽略无关更新，仍保护父项、依赖、递归移交和合并的间接写入', () => {
+  const different = write(goal(), { action: 'create', title: '另一目标', kind: 'goal', revision: 0 })
+  assert.equal(different.tasks.length, 2)
+  assert.throws(() => write(different, { action: 'create', title: '另一目标', kind: 'goal', revision: 0 }), /revision conflict/)
+  const parentId = different.tasks[0].id
+  let before = create(different, '前置', { parentId })
+  before = create(before, '接收', { parentId })
+  before = create(before, '来源', { parentId })
+  const dependency = node(before, '前置').id, id = node(before, '接收').id, source = node(before, '来源').id
+  before = create(before, '继承', { parentId: id })
+  before = create(before, '关联', { parentId, dependsOn: [source] })
+  const revision = before.revision
+  const settled = write(before, { action: 'update', id: dependency, status: 'completed' })
+  const add = { action: 'create', title: '新任务', parentId, revision }
+  const assign = { action: 'assign', id, owners: [a.id], revision }
+  const split = { action: 'split', id, parts: ['一', '二'], revision }
+  const merge = { action: 'merge', id, ids: [source], revision }
+  for (const action of [add, assign, split, merge]) assert.doesNotThrow(() => write(settled, action))
+  assert.throws(() => write(settled, { ...add, dependsOn: [dependency] }), /revision conflict/)
+  const mutate = id => write(before, { action: 'update', id, progress: 10 })
+  assert.throws(() => write(mutate(parentId), add), /revision conflict/)
+  assert.throws(() => write(mutate(id), split), /revision conflict/)
+  assert.throws(() => write(mutate(node(before, '继承').id), assign), /revision conflict/)
+  assert.throws(() => write(mutate(node(before, '关联').id), merge), /revision conflict/)
+})
+
 test('历史快照与差异按主会话轮次回读，支持分页与跨轮重开', () => {
   let book = create(empty(), '校对')
   const { id } = book.tasks[0]
   book = write(book, { action: 'update', id, status: 'completed' })
   const first = book
   const next = { ...root, turn: 2 }
-  book = write(book, { action: 'reopen', id }, next)
+  book = write(book, { action: 'reopen', id, note: '新增校对要求' }, next)
+  assert.equal(book.tasks[0].note, '新增校对要求')
   assert.equal(book.tasks[0].progress, 0)
   assert.throws(() => write(book, { action: 'update', id, status: 'completed' }), /Stale turn/)
   book = write(book, { action: 'update', id, phase: '验证结果', progress: 75, status: 'running' }, next)
@@ -274,10 +317,15 @@ test('自动派遣关联稳定 ID、活跃窗口和历史姓名，续派不重�
   assert.equal(node(book, a.label).runs[0].endedAt, 6)
   assert.equal(settleTask(book, { id: a.id, status: 'error' }, 1), book)
   const completed = book
+  assert.equal(dispatchTask(book, { ...a, runId: 'two' }, 2, undefined, 8), book)
+  assert.throws(() => validateContinuation(book, task.id, a.id), /unfinished/)
+  assert.throws(() => dispatchTask(book, { ...a, runId: 'late' }, 2, task.id, 8), /reopen/)
+  book = write(book, { action: 'reopen', id: task.id }, { ...root, turn: 2 })
   book = dispatchTask(book, { ...a, label: '继续', runId: 'two' }, 2, undefined, 8)
   assert.equal(book.tasks.length, 2)
   assert.equal(node(book, a.label).id, task.id)
   assert.equal(node(book, a.label).runs[0].startedAt, 8)
+  assert.equal(settleTask(book, { id: a.id, status: 'completed' }, 2), book)
   assert.equal(settleTask(book, { id: a.id, runId: 'one', status: 'completed' }, 2), book)
   book = settleTask(book, { id: a.id, runId: 'two', status: 'aborted' }, 2, 10)
   assert.equal(node(book, a.label).status, 'blocked')
@@ -311,7 +359,14 @@ test('共同负责人逐一结清；单人完成、未结束子任务或明确�
   const waiting = write(auto, { action: 'update', id, status: 'blocked', note: '等待确认' }, alice)
   assert.equal(settleTask(waiting, { id: a.id, status: 'completed' }, 1, 3).tasks[0].status, 'blocked')
   const split = write(auto, { action: 'split', id, parts: ['子任务一', '子任务二'] }, alice)
-  assert.equal(settleTask(split, { id: a.id, status: 'completed' }, 1, 3).tasks[0].status, 'blocked')
+  book = settleTask(split, { id: a.id, status: 'completed' }, 1, 3)
+  assert.equal(book.tasks[0].status, 'blocked')
+  assert.deepEqual(book.tasks[0].blockedBy, [a.id])
+  assert.deepEqual(book.tasks[0].doneBy, [])
+  assert.equal(validateContinuation(book, id, a.id).id, id)
+  book = dispatchTask(book, a, 1, id, 4)
+  for (const child of book.tasks.slice(1)) book = write(book, { action: 'update', id: child.id, status: 'completed' }, alice)
+  assert.equal(settleTask(book, { id: a.id, status: 'completed' }, 1, 7).tasks[0].status, 'completed')
 })
 
 test('显式阻塞者正常结束不计完成，其他负责人可以独立结清但不能代为解除阻塞', () => {
@@ -413,31 +468,74 @@ test('只有被分配的代理可以上报已配置的阶段，其他任务更�
   assert.equal(book.tasks[0].phaseBy, undefined)
 })
 
-test('两参数阶段上报只定位当前派遣，其他修改仍要求任务和版本', () => {
+test('唯一运行可直接上报阶段、进度、备注、阻塞和完成，其他修改仍要求任务和版本', () => {
   const report = { action: 'update', phase: '执行改动' }
   const worker = { ...alice, runId: 'active' }
   let book = create(empty(), '未绑定', { owners: [a.id] })
   assert.throws(() => runTaskCommand(book, worker, report), /dispatched task/)
-  book = dispatchTask(book, { ...a, runId: 'active' }, 1, undefined, 2)
+  assert.equal(dispatchTask(book, { ...a, runId: 'active' }, 1), book)
+  book = create(book, a.label, { owners: [a.id] })
   const id = node(book, a.label).id
+  book = dispatchTask(book, { ...a, runId: 'active' }, 1, id, 2)
+  assert.throws(() => dispatchTask(book, { ...a, runId: 'other' }, 1, id, 3), /active task/)
+  assert.throws(() => validateContinuation(book, id, a.id), /active task/)
   assert.throws(() => runTaskCommand(book, root, report), /task ID/)
+  assert.throws(() => runTaskCommand(book, alice, report), /dispatched task/)
   assert.throws(() => runTaskCommand(book, { ...worker, runId: 'old' }, report), /dispatched task/)
   assert.throws(() => runTaskCommand(book, worker, { ...report, phase: null }))
-  for (const patch of [{ status: 'running' }, { progress: 10 }, { title: '替换' }, { note: '说明' }]) {
+  for (const patch of [{ title: '替换' }, { dependsOn: [] }, { version: 2 }, { revision: 3 }, { status: 'cancelled' }, { status: 'pending' }]) {
     assert.throws(() => runTaskCommand(book, worker, { ...report, ...patch }), /task ID/)
   }
+  for (const status of ['blocked', 'completed']) assert.throws(() => runTaskCommand(book, worker, { ...report, status }), /Omit phase/)
   assert.throws(() => runTaskCommand(book, worker, { ...report, id }), /revision/)
-  book = runTaskCommand(book, worker, report).book
+  const update = fields => runTaskCommand(book, worker, { action: 'update', ...fields }).book
+  book = update({ ...report, status: 'running', progress: 30, note: '开始核对' })
   assert.ok(isTaskBook(book))
   assert.equal(node(book, '未绑定').phase, undefined)
   assert.equal(node(book, a.label).phase, '执行改动')
+  assert.equal(node(book, a.label).progress, 30)
+  assert.equal(node(book, a.label).note, '开始核对')
+  book = update({ progress: 60 })
+  book = update({ note: '再核对一次' })
+  book = update({ status: 'blocked' })
+  assert.equal(node(book, a.label).status, 'blocked')
+  assert.equal(node(book, a.label).progress, 60)
+  assert.equal(node(book, a.label).note, '再核对一次')
+  book = update({ status: 'running' })
+  const completed = update({ status: 'completed', note: '已核对' })
+  assert.equal(node(completed, a.label).status, 'completed')
+  assert.equal(node(completed, a.label).progress, 100)
+  assert.equal(node(completed, a.label).note, '已核对')
   book = write(book, { action: 'update', id, status: 'blocked' })
+  assert.throws(() => validateDispatch(book, id), /coordinator has blocked/)
   assert.throws(() => runTaskCommand(book, worker, report), /coordinator has blocked/)
   book = write(book, { action: 'reopen', id })
   book = runTaskCommand(book, worker, { ...report, phase: '验证结果' }).book
   assert.equal(node(book, a.label).phase, '验证结果')
   book = write(book, { action: 'assign', id, owners: [b.id] })
   assert.throws(() => runTaskCommand(book, worker, report), /dispatched task/)
+})
+
+test('重复改派只更新本次运行，空唤醒不回退到更早的未完任务', () => {
+  let book = dispatchTask(empty(), { ...a, runId: 'old' }, 1, undefined, 1)
+  book = settleTask(book, { ...a, status: 'error', runId: 'old' }, 1, 2)
+  for (let n = 1; n <= 8; n++) {
+    const runId = `run-${n}`
+    book = create(book, `任务 ${n}`, { owners: [a.id] })
+    const { id } = book.tasks.at(-1)
+    assert.equal(validateContinuation(book, id, a.id).id, id)
+    book = dispatchTask(book, { ...a, runId }, 1, id, n * 10)
+    const report = { action: 'update', phase: '执行改动', progress: 20, note: runId }
+    assert.throws(() => runTaskCommand(book, { ...alice, runId: 'old' }, report), /dispatched task/)
+    book = runTaskCommand(book, { ...alice, runId, now: n * 10 + 1 }, report).book
+    assert.equal(book.tasks.at(-1).note, runId)
+    assert.equal(settleTask(book, { ...a, status: 'completed', runId: 'old' }, 1), book)
+    book = settleTask(book, { ...a, status: 'completed', runId }, 1, n * 10 + 2)
+    assert.equal(dispatchTask(book, { ...a, runId: 'wake' }, 1), book)
+  }
+  assert.equal(book.tasks[0].status, 'blocked')
+  assert.equal(book.tasks.filter(task => task.status === 'completed').length, 8)
+  assert.ok(isTaskBook(book))
 })
 
 test('共同任务中各代理只看到自己的最后上报，历史快照不引用将来的阶段', () => {

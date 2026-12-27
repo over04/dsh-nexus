@@ -77,6 +77,28 @@ test('timeline overlays reports on actual runs once and keeps live agents missin
   assert.deepEqual(source, before)
 })
 
+test('history preserves settled runs and idle gaps across redispatch, merge and truncated tool history', () => {
+  const source = session()
+  const first = { agentId: 'a', runId: 'one', startedAt: 10, status: 'running' }
+  const next = { agentId: 'a', runId: 'two', startedAt: 60, status: 'running' }
+  const task = { id: 'branch', title: 'Branch', turn: 1, createdAt: 5, updatedAt: 10, runs: [first] }
+  const settled = { ...task, updatedAt: 40, runs: [{ ...first, endedAt: 40, status: 'completed' }] }
+  const again = { ...task, turn: 2, updatedAt: 60, runs: [next] }
+  const merged = { ...again, status: 'merged', mergedInto: 'target', updatedAt: 90, runs: [{ ...next, endedAt: 90, status: 'blocked' }] }
+  source.tasks = { tasks: [merged, { id: 'target', title: 'Target', createdAt: 90, updatedAt: 98 }],
+    history: [task, task, settled, again, merged].map(change => ({ changes: [change] })) }
+  source.activity.startedAt = 0
+  source.activity.workers = [worker('a', 60)]
+  source.activity.events = [report('a', '查阅资料', 20, 30, 'branch'), tool]
+  const before = structuredClone(source)
+  const graph = agentTimeline(source, 150)
+  assert.deepEqual([graph.start, graph.end, graph.peak, graph.rows[1].live], [0, 98, 1, false])
+  assert.deepEqual(graph.rows[1].bars.map(bar => [bar.start, bar.end, bar.phase, bar.taskId]), [
+    [10, 20, undefined, 'branch'], [20, 30, '查阅资料', 'branch'], [30, 40, undefined, 'branch'], [60, 90, undefined, 'branch'],
+  ])
+  assert.deepEqual(source, before)
+})
+
 test('unconfigured phases never turn tool observations into durations or hide actual worker runs', () => {
   const source = session()
   source.config = { phases: [] }

@@ -1,11 +1,11 @@
-import type { ActivityEvent, ActivityWorker } from '../activity.ts'
-import { taskTime } from './board-data.ts'
+import type { ActivityEvent } from '../activity.ts'
+import { agentTime, taskTime } from './board-data.ts'
 import type { SessionView, TaskRow } from './board-data.ts'
 
 interface Branch {
   key: string; id: string; title: string; active: boolean; children: AtlasNode[]
 }
-type Worker = Branch & { kind: 'worker'; worker: ActivityWorker; ordinal: number; time: number }
+type Worker = Branch & { kind: 'worker'; status: ReturnType<SessionView['agentStatus']>; ordinal: number; time: number }
 export type AtlasNode = Worker | Branch & (
   { kind: 'main'; done: number; total: number } |
   { kind: 'task' | 'group'; row: TaskRow; direct: boolean; showOwners: boolean; time: number }
@@ -28,12 +28,12 @@ export function atlasTree({ view, fullRows, now, sort, phase }: AtlasSource): At
   }
   const workers = new Map<string, Worker>()
   for (const worker of view.workers) {
-    const { id, startedAt, endedAt, status } = worker
+    const { id, status } = worker
     if (isMain(id)) continue
     const active = status === 'running'
-    workers.set(id, { kind: 'worker', id, key: `agent:${id}`, title: view.name(id), worker, active, children: [],
-      ordinal: session.activity.workers.findIndex(item => item.id === id) + 1,
-      time: phase ? phaseTime(session.activity.events, id) : Math.max(0, (active ? now : endedAt ?? startedAt) - startedAt) })
+    workers.set(id, { kind: 'worker', id, key: `agent:${id}`, title: view.name(id), active, children: [],
+      status: view.agentStatus(id, status), ordinal: view.ordinals.get(id)!,
+      time: phase ? phaseTime(session.activity.events, id) : agentTime(view, id, now) })
   }
 
   const full = new Map<string, TaskRow>()

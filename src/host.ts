@@ -43,7 +43,7 @@ export interface Assignment {
   verification?: string
   persistentTests?: 'update' | 'none'
   name?: string
-  taskId?: string
+  taskId: string
   provider?: string
   model?: string
   reasoningEffort?: string

@@ -1,5 +1,7 @@
 import type { BoardMessage, BoardSession } from '../dashboard.ts'
-import type { TaskRow } from './board-data.ts'
+import { canReportPhase } from '../phases.ts'
+import type { SessionView, TaskRow } from './board-data.ts'
+import { findTask } from './board-tree.ts'
 
 export type BoardTarget = { kind: 'task' | 'agent'; id: string }
 
@@ -29,7 +31,7 @@ export function decisionNotes(session: BoardSession, target: BoardTarget) {
     const text = task.note?.trim() ?? ''
     if (previous.get(task.id) === text) continue
     previous.set(task.id, text)
-    if (!text || entry.action !== 'update' || (target.kind === 'agent' && entry.actorId !== target.id)) continue
+    if (!text || (entry.action !== 'update' && entry.action !== 'reopen') || (target.kind === 'agent' && entry.actorId !== target.id)) continue
     log.push({ revision: entry.revision, at: entry.at, author: entry.actorId, taskId: task.id, text })
   }
   return log.reverse()
@@ -53,6 +55,24 @@ export function assignedTasks(rows: TaskRow[], agentId: string) {
   }
   rows.forEach(visit)
   return result
+}
+
+// A reusable agent can still own many earlier branches. Only a live dispatch can
+// identify its current task; a label, ownership or an old phase is not a binding.
+export function currentAssignment(view: SessionView, agentId: string) {
+  const worker = view.workers.find(w => w.id === agentId)
+  if (worker?.status !== 'running') return
+  const active = view.runs.get(agentId)?.filter(run => run.status === 'running' && run.startedAt === worker.startedAt)
+  if (active?.length !== 1 || !active[0].taskId) return
+  const row = findTask(view.rows, active[0].taskId)
+  if (!row || row.task.status === 'cancelled' || row.task.status === 'merged' || !row.task.owners.includes(agentId)) return
+  const parent = row.task.parentId ? findTask(view.rows, row.task.parentId) : undefined
+  const phase = canReportPhase(row.task, agentId, view.session.id)
+    ? row.runningPhases.find(event => event.agentId === agentId && event.start >= worker.startedAt)?.phase : undefined
+  // A task snapshot may carry a note from a previous run or a different owner.
+  const updated = row.rounds.some(round => round.versions.some(v => v.at >= worker.startedAt
+    && v.actorId === agentId && v.task.note === row.task.note && v.previous?.note !== v.task.note))
+  return { row, parent, phase, note: updated ? row.task.note : undefined }
 }
 
 type Draft = { text: string; state?: 'sending' | 'failed' }

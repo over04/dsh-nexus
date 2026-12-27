@@ -4,6 +4,9 @@ import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { SessionSettings } from '../src/client/store.ts'
 import { createLiveStore } from '../src/client/live-store.ts'
+import { agentTime, boardSources, projectSession } from '../src/client/board-data.ts'
+import { currentAssignment } from '../src/client/board-records.ts'
+import { agentTimeline } from '../src/client/board-timeline.ts'
 import { cardDefinition } from '../src/client/surfaces.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { isTaskBook, taskSnapshot } from '../src/tasks.ts'
@@ -39,6 +42,91 @@ function delivery(file) {
     files: { files: [{ path: file }] },
     boundary: { items: [{ title: 'Only A', text: 'Kept the current setting', reason: 'Local only' }] },
   } } })
+}
+
+// Exercise the client selectors against live native activations and a fresh host over the same storage.
+export async function verifyLiveBoard({ withHost, createSession, route, cwd, version }) {
+  const id = 'nexus-live-board', name = 'reader', phase = '核查范围'
+  const signal = new AbortController().signal
+  const input = join(cwd, 'evidence.txt')
+  await writeFile(input, 'Review')
+  let workerId, taskId, first
+  async function view(ctx) {
+    const api = ctx.connection.createSharedFetchHandler('/api')
+    const response = await api.fetch(new Request(`http://localhost/api/nexus/dispatch?view=live&sessionId=${id}`), ctx.connection.browserPeer)
+    assert.equal(response.status, 200)
+    const [session] = boardSources({ ...await response.json(), sessionId: id }, 'Review')
+    return projectSession(session, { query: '' }, 'Lead')
+  }
+  await withHost(async (ctx, adapter) => {
+    const handle = await createSession(ctx, id, 'nexus')
+    const { agent } = handle
+    const api = ctx.connection.createSharedFetchHandler('/api')
+    const store = new SessionSettings(id, (path, init) => api.fetch(new Request(new URL(path, 'http://localhost'), init), ctx.connection.browserPeer))
+    const command = args => ctx.nexusDispatch.tasks(agent, args, signal)
+    const create = async (title, extra) => {
+      const { revision } = await command({ action: 'list' })
+      const { changes } = await command({ action: 'create', title, revision, ...extra })
+      return changes.at(-1).id
+    }
+    const ready = Promise.withResolvers(), release = Promise.withResolvers()
+    adapter.respond = async req => {
+      if (req.sessionId === id) return text('Received')
+      if (taskId) { ready.resolve(req.sessionId); await release.promise }
+      return text('Checked')
+    }
+    try {
+      await store.load()
+      await store.load({ models: [route] })
+      await store.load({ board: { ...defaultBoard, phases: [{ name: phase, description: '核查文件' }] } })
+      assert.equal(store.snapshot().error, undefined)
+      const oldGoal = await create('Earlier goal', { kind: 'goal' })
+      first = await create('Earlier review', { parentId: oldGoal })
+      await ctx.nexusDispatch.start(agent, { taskId: first, name, description: 'Earlier review', prompt: 'Review' }, signal)
+      await ctx.subagents.waitForTreeWork(agent)
+      await agent.whenIdle()
+      const parentId = await create('Current goal', { kind: 'goal' })
+      taskId = await create('Current review', { parentId, owners: [name] })
+      const resumed = await ctx.tools.execute({ agent, signal, calls: [call('send_message', { agent: name, message: 'Next', task_id: taskId })] })
+      assert(!resumed.results[0].result.isError, JSON.stringify(resumed.results[0].result.error))
+      workerId = await ready.promise
+      const execute = async calls => (await ctx.tools.execute({ agent: ctx.agents.get(workerId), signal, calls })).results
+      const read = () => call('read', { file_path: input })
+      const [denied] = await execute([read()])
+      assert.match(denied.result.error.message, /phase/i)
+      const [report] = await execute([tasks({ action: 'update', phase, note: 'Reviewing', progress: 45 })])
+      assert(!report.result.isError, JSON.stringify(report.result.error))
+      for (let i = 0; i < 13; i++) {
+        const reads = await execute(Array.from({ length: 30 }, read))
+        assert.equal(reads.filter(row => !row.result.isError).length, 30)
+      }
+      const current = await view(ctx)
+      const active = currentAssignment(current, workerId)
+      assert.equal(active.parent.task.id, parentId)
+      assert.deepEqual([active.row.task.id, active.row.progress, active.phase, active.note], [taskId, 45, phase, 'Reviewing'])
+      release.resolve()
+      await ctx.subagents.waitForTreeWork(agent)
+      await agent.whenIdle()
+    } finally { release.resolve(); store.dispose(); await handle.dispose() }
+  })
+  await withHost(async ctx => {
+    const handle = await ctx.agents.resume({ resumeSessionId: id, agentOptions: { provider: route.provider, model: 'coordinator' },
+      setup: async scope => { await ctx.agentPresets.mount(scope, 'nexus') } })
+    try {
+      const restored = await view(ctx), { activity } = restored.session
+      assert.equal(currentAssignment(restored, workerId), undefined)
+      assert.equal(activity.events.filter(event => !event.phase).length, 384)
+      assert.deepEqual(activity.events.filter(event => event.phase).map(event => event.taskId), [taskId])
+      const runs = restored.runs.get(workerId)
+      assert.deepEqual(runs.map(r => r.taskId), [first, taskId])
+      assert(runs.every(r => r.status === 'completed'))
+      const { bars } = agentTimeline(restored.session, activity.sampledAt, restored.runs).rows.find(row => row.id === workerId)
+      assert(bars.some(b => b.taskId === first && !b.phase))
+      assert(bars.some(b => b.taskId === taskId && b.phase === phase))
+      assert.equal(bars.reduce((sum, b) => sum + b.end - b.start, 0), agentTime(restored, workerId, activity.sampledAt))
+    } finally { await handle.dispose() }
+  })
+  console.log(`DSH ${version}: live assignment, phase guard, 390 reads, two runs and timeline after restart OK`)
 }
 
 export async function verifyExperience({ ctx, adapter, createSession, createUserMessage, route, cwd, version, shell }) {
@@ -179,7 +267,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           const view = latest(agent.id)
           beforeReopen = view.revision
           assert.equal(view.tasks[0].status, 'completed')
-          return tasks({ action: 'reopen', id: taskId, version: view.tasks[0].version })
+          return tasks({ action: 'reopen', id: taskId, version: view.tasks[0].version, note: '复核新改动' })
         }
         case 12: return tasks({ action: 'history', from: beforeReopen })
         case 13: return call('nexus_card', { action: 'read', cardId: 'review' })
@@ -203,13 +291,15 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert.match(JSON.stringify(req.messages), /核对当前设置和改动/)
           assert.match(JSON.stringify(req.messages), /publish a matching card on your task/i)
           assert(!JSON.stringify(req.messages).includes(form.id))
-          assert.equal(req.tools.find(t => t.name === 'nexus_tasks').parameters.properties.phase.type, 'string')
+          const variants = req.tools.find(t => t.name === 'nexus_tasks').parameters.oneOf
+          assert(variants.some(v => v.properties.phase?.type === 'string'))
+          assert(!variants.some(v => v.properties.action.const === 'assign'))
           return tasks({ action: 'update', phase: review.name })
         }
         case 2: {
           const [receipt] = latest(req.sessionId).changes
           assert.deepEqual(receipt, { id: taskId, version: receipt.version })
-          return tasks({ action: 'update', ...receipt, progress: 40 })
+          return tasks({ action: 'update', progress: 40 })
         }
         case 3: return call('read', { file_path: input })
         case 4: return call('write', { file_path: file, content: 'module.exports = 1' })
@@ -323,6 +413,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert.equal(diff.before.status, 'completed')
     assert.equal(diff.after.id, taskId)
     assert.equal(diff.after.status, 'pending')
+    assert.equal(diff.after.note, '复核新改动')
     assert(diff.after.turn > diff.before.turn)
     const current = await live()
     assert(!('sessions' in current))

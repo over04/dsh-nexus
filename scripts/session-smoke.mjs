@@ -13,6 +13,14 @@ const user = (events, value) => events.find(e => e.type === 'user/message' && e.
 const large = 'Large user message for a real DSH compaction. '.repeat(185)
 const answer = 'Verified result.\n' + 'evidence:actual '.repeat(30) + 'end-of-proof'
 
+export async function createTask(ctx, agent, title) {
+  const signal = new AbortController().signal
+  const tasks = args => ctx.nexusDispatch.tasks(agent, args, signal)
+  const { revision } = await tasks({ action: 'list', limit: 1 })
+  const { changes } = await tasks({ action: 'create', revision, title })
+  return changes[0].id
+}
+
 function checkSnapshot(message, version) {
   assert.equal(message.source.kind, 'runtime-context')
   const sections = new Map(message.source.sections.map(s => [s.name, s.text]))
@@ -106,7 +114,9 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
   const tasks = args => ctx.nexusDispatch.tasks(agent, args, signal)
   const list = () => tasks({ action: 'list' })
   let oldTask, newTaskId
-  const delegate = (name, prompt, details = {}) => call('subagent', { name, prompt, description: name, ...details })
+  const delegate = async (name, prompt, details = {}) => call('subagent', {
+    name, prompt, description: name, task_id: await createTask(ctx, agent, name), ...details,
+  })
   const send = (agent, message, task_id) => call('send_message', { agent, message, task_id })
   const contains = (messages, value) => messages.some(m => m.content.some(b => b.text === value))
   try {
@@ -158,13 +168,15 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
       }
       switch (++writerStep) {
         case 1: return send('lead', 'Routine progress')
-        case 2: return send(agent.id, 'Next step')
+        case 2: return call('send_message', { agent: agent.id, message: 'Need decision', reason: 'decision' })
         case 3: return send('probe', 'Wake idle reader')
         case 4: return send('review', 'Check field A')
         case 5: sent.resolve(); return text('Choose A or B?')
         case 6: {
           const { tasks } = await list()
           assert(contains(request.messages, `Nexus task ID: ${newTaskId}`))
+          const scope = contexts(request).at(-1).source.sections.find(s => s.name === 'nexus:collaboration')
+          assert.deepEqual(JSON.parse(scope.text.split('\n').at(-1)).task, { id: newTaskId, title: 'Apply decision' })
           assert.deepEqual(tasks.find(task => task.id === oldTask.id), oldTask)
           const active = tasks.find(task => task.id === newTaskId)
           assert.equal(active.status, 'running')
@@ -178,14 +190,16 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     agent.followup(createUserMessage({ source: { kind: 'user' }, content: [text('Implement the change')] }))
     const last = await done.promise
     await agent.whenIdle()
-    assert.deepEqual(deliveries, [['lead', false], [agent.id, false], ['probe', false], ['review', true], ['writer', true]], JSON.stringify(deliveryErrors))
+    assert.deepEqual(deliveries, [['lead', false], [agent.id, true], ['probe', false], ['review', true], ['writer', true]], JSON.stringify(deliveryErrors))
     assert.equal(starts.length, 4)
     assert.equal(starts[2], starts[3])
     assert.equal(ctx.nexusDispatch.budget(agent.id).used, 3)
     assert.equal(notices(last).length, 4)
     assert.equal(new Set(notices(last).map(m => m.id)).size, 4)
     assert.equal(notices(last).filter(m => m.source.senderSessionId === starts[2]).length, 2)
-    assert(!last.messages.some(m => m.source?.kind === 'agent-message'))
+    const alerts = last.messages.filter(m => m.source?.kind === 'agent-message')
+    assert.equal(alerts.length, 1)
+    assert(contains(alerts, 'Need decision'))
     assert.match(JSON.stringify(last.messages), /completion notice.*assignment once.*end your turn.*do not poll/i)
     assert(contains(workerRequests.findLast(r => r.sessionId === starts[1]).messages, 'Check field A'))
     assert(contains(workerRequests.at(-1).messages, 'Choose A'))
@@ -201,14 +215,15 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     const reports = activity.events.filter(event => event.phase === phase.name)
     assert.deepEqual(reports.map(event => event.taskId), [newTaskId])
     assert.deepEqual(messages.map(m => [m.from, m.to, m.text]), [
+      [starts[2], agent.id, 'Need decision'],
       [starts[2], starts[1], 'Check field A'], [agent.id, starts[2], 'Choose A'],
     ])
-    assert.equal(new Set(messages.map(m => m.id)).size, 2)
+    assert.equal(new Set(messages.map(m => m.id)).size, 3)
     for (const req of workerRequests) {
       const messages = JSON.stringify(req.messages)
       assert.doesNotMatch(messages, /When you finish, use send_message|Send the user a 1–2 sentence update/)
-      assert.match(messages, /active peers.*blockers and decisions to your coordinator in your final reply/i)
-      assert.match(messages, /work only on your assigned branch.*supplied task ID for updates/i)
+      assert.match(messages, /active peers.*lead only for blockers or decisions.*final reply/i)
+      assert.match(messages, /work only on your assigned branch.*update without id or version/i)
       assert(req.tools.some(t => t.name === 'nexus_tasks'))
     }
     const control = await createSession(ctx, 'communication-control', 'standard')
@@ -218,7 +233,7 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
       assert(baseline.contexts.some(s => s.name === 'subagent:identity' && s.text.includes('send_message')))
       assert(!ctx.tools.get('send_message', control.agent).parameters.properties.task_id)
     } finally { await control.dispose() }
-    console.log(`DSH ${version}: peer rules and normal messages unchanged; the same worker ran, reported phase, and completed only its explicitly assigned next task.`)
+    console.log(`DSH ${version}: worker escalation and peer delivery, explicit continuation, phase and settlement OK.`)
   } finally {
     reviewReady.resolve()
     sent.resolve()
@@ -242,7 +257,8 @@ async function runWorker(ctx, agent, s, active) {
     return active ? finish('max-tokens') : text(answer)
   }
   const initial = clock.value
-  next(id, call('subagent', { description: 'Offline inspection', prompt: 'Inspect the workspace', name }), async () => {
+  const task_id = await createTask(ctx, agent, name)
+  next(id, call('subagent', { description: 'Offline inspection', prompt: 'Inspect the workspace', name, task_id }), async () => {
     clock.value++
     if (active) {
       await entered.promise
@@ -277,7 +293,8 @@ async function runWorker(ctx, agent, s, active) {
     }
     const worker = seen(info.id)[0]
     const collaboration = contexts(worker)[0].source.sections.find(s => s.name === 'nexus:collaboration')
-    assert.match(collaboration.text, /work only on your assigned branch.*supplied task ID for updates/i)
+    assert.match(collaboration.text, /work only on your assigned branch.*update without id or version/is)
+    assert.equal(JSON.parse(collaboration.text.split('\n').at(-1)).task.id, task_id)
     for (const name of ['write', 'edit', 'nexus_tasks', 'nexus_card']) assert(worker.tools.some(t => t.name === name), name)
     assert(!worker.tools.some(t => ['ask_user_question', 'subagent'].includes(t.name)))
     const notice = notices(seen(id)[2])
@@ -420,7 +437,8 @@ async function verifyDispatchLimit(ctx, agent, s) {
   const settled = Promise.withResolvers()
   const off = ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) settled.resolve() })
   try {
-    const result = await ctx.nexusDispatch.start(agent, { name: 'last-slot', description: 'Read', prompt: 'Offline check' }, signal)
+    const taskId = await createTask(ctx, agent, 'Read')
+    const result = await ctx.nexusDispatch.start(agent, { name: 'last-slot', description: 'Read', prompt: 'Offline check', taskId }, signal)
     assert.equal(result.remaining, 0)
     await settled.promise
     await agent.whenIdle()

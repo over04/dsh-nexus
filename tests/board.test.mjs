@@ -4,7 +4,8 @@ import { dispatchTask, emptyTaskBook, runTaskCommand, settleTask } from '../src/
 import { defaultBoard, phaseColor } from '../src/phases.ts'
 import { countTasks, findTask, taskPhases } from '../src/client/board-tree.ts'
 import { taskActivity } from '../src/client/task-activity.ts'
-import { boardSources, elapsed, eventCount, projectSession, reopened, roundTime, sessionTime, taskTime, telemetryAt } from '../src/client/board-data.ts'
+import { agentTime, boardSources, elapsed, eventCount, projectSession, reopened, roundTime, sessionTime, taskTime, telemetryAt } from '../src/client/board-data.ts'
+import { explorerAgents } from '../src/client/board-explorer.ts'
 import { phaseOrder } from '../src/client/board-charts.ts'
 import { previewData } from '../src/client/editor-data.ts'
 import { createGraphics } from '../src/client/card-graphics.ts'
@@ -206,6 +207,24 @@ test('cross-turn settlement preserves the event turn without billing the same di
   assert.equal(taskTime(row, 500), 100)
   const phase = projectSession(source, { ...filter, phase: '复核结果' }, 'Lead')
   assert.equal(taskTime(phase.rows[0], 500), 45)
+})
+
+test('agent and task time count each activation once, including nested reports but not idle time or tool observations', () => {
+  const source = fixture()
+  const [goal, job] = source.tasks.tasks
+  source.tasks = settleTask(source.tasks, { id: 'b', status: 'completed' }, 3, 260)
+  source.tasks = dispatchTask(source.tasks, { ...worker('b', 'Beta'), runId: 'again' }, 4, job.id, 300)
+  source.activity.workers[1].startedAt = 300
+  source.activity.events[1].end = 255
+  source.activity.events.push({ ...call('b', '查阅资料', 225, 235), taskId: goal.id, turn: 2 },
+    { agentId: 'b', tool: 'read', taskId: job.id, start: 278, end: 292, turn: 3 })
+  const view = projectSession(source, filter, 'Lead')
+  const [row] = view.rows
+  assert.deepEqual(view.runs.get('b').map(run => [run.startedAt, run.endedAt, run.runId]), [[200, 260, undefined], [300, undefined, 'again']])
+  assert.deepEqual(row.children[0].rounds.map(round => [round.turn, roundTime(round, 330)]), [[1, 40], [2, 60], [3, 0], [4, 30]])
+  assert.equal(agentTime(view, 'b', 330), 90)
+  assert.deepEqual(explorerAgents(view, 330).map(({ id, time }) => [id, time]), [['root', 20], ['a', 40], ['b', 90]])
+  assert.deepEqual([taskTime(row, 330), taskTime(row.children[0], 330), sessionTime(source, 330)], [130, 130, 280])
 })
 
 test('timeline keeps idle gaps on the real axis and shows instantaneous events', () => {

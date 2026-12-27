@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
 import { modelGroups, targetFor, effortOptions } from '../src/client/models.ts'
 import { settingFor } from '../src/shared.ts'
+import { createTask } from './session-smoke.mjs'
 
 const id = 'session-' + randomUUID()
 const account = { provider: 'deepseek-account', model: 'deepseek-v4-pro' }
@@ -184,7 +185,8 @@ export async function verifyModelHttp({ withHost, createSession, load, route, ve
       const settled = Promise.withResolvers()
       ctx.on('subagent/start', info => { if (info.parentSessionId === id) worker = ctx.agents.get(info.id).model.current() })
       ctx.on('subagent/end', info => { if (info.parentSessionId === id) settled.resolve(info.stopReason) })
-      const receipt = await ctx.nexusDispatch.start(restored.agent, { description: 'Check model', prompt: 'Offline', name: 'reader' }, new AbortController().signal)
+      const taskId = await createTask(ctx, restored.agent, 'Check model')
+      const receipt = await ctx.nexusDispatch.start(restored.agent, { description: 'Check model', prompt: 'Offline', name: 'reader', taskId }, new AbortController().signal)
       assert.deepEqual(receipt, { kind: 'activation', name: 'reader', remaining: 0 })
       assert.equal(await settled.promise, 'completed')
       await restored.agent.whenIdle()

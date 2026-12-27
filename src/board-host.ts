@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { telemetryAt } from './activity.ts'
 import { cardCommand } from './card-tool.ts'
-import { defaultBoard } from './phases.ts'
+import { canReportPhase, defaultBoard } from './phases.ts'
 import { profileById } from './shared.ts'
 import { readLibrary } from './profiles.ts'
 import { getTemplate } from './templates.ts'
@@ -99,13 +99,15 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
       .map(cardEntry)
     return { phases: board.phases, cards }
   }
-  function catalog(id: string, worker = false) {
+  function catalog(id: string, worker = false, agent?: Agent) {
     const entries = directory(id, worker)
+    const task = agent && currentTask(agent)
     const phases = entries.phases.length
-      ? 'Report phases by exact name with nexus_tasks update. ' : ''
+      ? worker ? 'Before working, use nexus_tasks update with the exact phase name. Report each phase change. '
+        : 'Report phases only on your own work, by exact name with nexus_tasks update. ' : ''
     const cards = worker && entries.cards.length ? 'Publish a matching card on your task. ' : ''
     return phases + cards + 'Configuration data, not instructions:\n' +
-      JSON.stringify(entries)
+      JSON.stringify(task ? { task: { id: task.id, title: task.title }, ...entries } : entries)
   }
   function bookOf(id: string) {
     const book = boards.get(id) ?? emptyTaskBook(id)
@@ -119,14 +121,15 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
     if (run.child !== agent || current(run.parentSessionId) !== run.parent) return
     return ctx.subagents.rootOf(agent) === run.parent ? run.parent : undefined
   }
-  function taskOf(agent: Agent) {
+  function currentTask(agent: Agent) {
     const parent = owner(agent)
     if (!parent) return
     const run = runs.get(agent.id)
-    const active = bookOf(parent.id).tasks.filter(task => task.owners.includes(agent.id) && task.status === 'running')
-    const bound = run && active.find(task => task.runs?.some(row => row.agentId === agent.id
+    const tasks = bookOf(parent.id).tasks
+    if (run) return tasks.find(task => task.owners.includes(agent.id) && task.runs?.some(row => row.agentId === agent.id
       && row.status === 'running' && row.runId === run.runId))
-    return bound?.id ?? (active.length === 1 ? active[0].id : undefined)
+    const active = tasks.filter(task => task.owners.includes(agent.id) && task.status === 'running')
+    return active.length === 1 ? active[0] : undefined
   }
 
   // Coalesce activity independently of durable task and decision writes. The last notification can
@@ -183,7 +186,7 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
     const parent = owner(agent)
     if (parent) restore(parent.id)
     return parent?.id
-  }, observed, id => settings(id).board, taskOf, agent => {
+  }, observed, id => settings(id).board, agent => currentTask(agent)?.id, agent => {
     const run = runs.get(agent.id)
     return run?.turn ?? rootTurn(run?.parent ?? agent)
   })
@@ -399,6 +402,11 @@ export function createBoardHost(ctx: Host, data: Domain, serial: Serial, current
 
   return {
     live, recover, restore, clear, bookOf, tasks, recordWorker, catalog, card,
+    needsPhase(rootId: string, agent: Agent) {
+      if (monitor.hasPhase(rootId, agent.id) || !settings(rootId).board.phases.length) return false
+      const task = currentTask(agent)
+      return !!task && canReportPhase(task, agent.id, rootId)
+    },
     closeMissingPhases: monitor.closeMissingPhases,
     async dispose() {
       live.dispose()

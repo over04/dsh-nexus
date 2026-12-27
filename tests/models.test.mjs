@@ -229,7 +229,13 @@ async function setup({ saved, mounted = true, defaults = '' } = {}) {
     await emit('subagent/end', { ...run, stopReason })
   }
   host.preStep = () => emit('agent/pre-step', { agent }, () => {})
-  host.start = job => host.api.start(agent, { description: 'task', prompt: 'task', ...job }, new AbortController().signal)
+  let taskNumber = 0
+  host.start = async job => {
+    const signal = new AbortController().signal
+    const { changes } = await host.api.tasks(agent, { action: 'create', title: `task ${++taskNumber}`,
+      revision: tables.get('boards').get(agent.id)?.revision ?? 0 }, signal)
+    return host.api.start(agent, { description: 'task', prompt: 'task', taskId: changes[0].id, ...job }, signal)
+  }
   host.request = change => host.fetch(new Request('http://local/?sessionId=s', change ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId: 's', revision: rows.get('s')?.revision ?? 0, ...change }),

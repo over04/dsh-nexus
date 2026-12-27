@@ -113,7 +113,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
   const liveWorkers = new Map<string, ActiveRun>()
   type Settlement = ClosingText & { status: WorkerStatus; endedAt: number; superseded?: boolean }
   interface Launch {
-    parent: Agent; label: string; taskId?: string; startedAt: number; route?: Route; reasoningEffort?: string
+    parent: Agent; label: string; taskId: string; startedAt: number; route?: Route; reasoningEffort?: string
     runId?: string; settlement?: Settlement; committed?: Promise<void>
   }
   const startingChildren = new Map<string, Launch>()
@@ -310,7 +310,13 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
     if (!isNexus(parent)) throw new Error('Only the Nexus coordinator can use this registration')
     const target = await ctx.subagents.resolveName(parent, address, signal)
     const content = [{ type: 'text' as const, text: message }]
-    if (taskId === undefined) return ctx.subagents.sendMessage(parent, target, content, { signal })
+    if (taskId === undefined) {
+      const active = liveWorkers.get(target)
+      if (!active || active.parent !== parent || active.child.status !== 'running' || ctx.agents.get(target) !== active.child) {
+        throw new Error('To resume an idle worker, assign an open task and pass task_id.')
+      }
+      return ctx.subagents.sendMessage(parent, target, content, { signal: AbortSignal.any([signal, messages.untilIdle(active.child)]) })
+    }
 
     // Hold the task book stable until the native receipt. Lifecycle edges can still arrive;
     // only the activation created by this delivery is staged, without making a durable change.
@@ -459,6 +465,21 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
 
   const workers = new Map<Agent, WorkerBinding>()
   const messages = bindPeerMessages(ctx, workers, liveWorkers)
+  async function sendWorkerMessage(sender: Agent, address: string, message: string, signal: AbortSignal) {
+    const run = liveWorkers.get(sender.id)
+    if (!run || run.child !== sender || coordinator(run.parentSessionId) !== run.parent) throw new Error('Worker is no longer active')
+    const target = await ctx.subagents.resolveName(sender, address, signal)
+    signal.throwIfAborted()
+    if (liveWorkers.get(sender.id) !== run || coordinator(run.parentSessionId) !== run.parent) throw new Error('Assignment changed')
+    if (target !== run.parentSessionId) {
+      const peer = liveWorkers.get(target)
+      if (!peer || peer === run || peer.parent !== run.parent || ctx.agents.get(target) !== peer.child || peer.child.status !== 'running') {
+        throw new Error('Message an active peer only.')
+      }
+      signal = AbortSignal.any([signal, messages.untilIdle(peer.child)])
+    }
+    return ctx.subagents.sendMessage(sender, target, [{ type: 'text', text: message }], { signal })
+  }
   function detachWorker(agent: Agent) {
     const binding = workers.get(agent)
     if (!binding) return
@@ -484,16 +505,19 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
         () => agent.ctx.tools.guard(run => {
           if (run.name === 'send_message') return messages.check(agent, rootId, run)
           if (coordinatorOnlyTools.includes(run.name)) return 'Only the coordinator can perform this action.'
+          if (!['nexus_tasks', 'nexus_card', 'list_agents', 'run_code', 'job_kill', 'terminal_close'].includes(run.name)
+            && dashboard.needsPhase(rootId, agent)) return 'Choose a configured phase first with nexus_tasks update (phase only).'
         }),
         () => {
           // Older registries require every restricted name to exist when the mask is installed.
           const deny = ctx.tools.setRoot ? [...coordinatorOnlyTools] : coordinatorOnlyTools.filter(tool => hasTool(ctx.tools, tool, agent))
           return deny.length ? agent.ctx.tools.restrict({ deny }) : () => {}
         },
-        () => agent.ctx.tools.register(taskTool(dispatch.tasks)),
+        () => agent.ctx.tools.register(taskTool(dispatch.tasks, true)),
         () => agent.ctx.tools.register(cardTool(dispatch, true)),
+        () => agent.ctx.tools.register(sendMessageTool(sendWorkerMessage, true)),
         () => bindTimelineIsolation(agent),
-        () => bindWorkerPrompt(agent, ctx.subagents, () => dashboard.catalog(rootId, true)),
+        () => bindWorkerPrompt(agent, ctx.subagents, () => dashboard.catalog(rootId, true, agent)),
       )
       workers.set(agent, { rootId, dispose })
     } finally {
@@ -681,16 +705,18 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
   // Charge before publication, under the same lock as settings. Never hold it while
   // starting the worker: lifecycle callbacks use this queue too. Ledger eviction,
   // completion and send_message do not touch the lifetime count.
-  function reserveDispatch(agent: Agent, revision: number, signal: AbortSignal, taskId?: string) {
+  function reserveDispatch(agent: Agent, revision: number, signal: AbortSignal, taskId: string) {
     return serial(agent.id, async () => {
       signal.throwIfAborted()
       const row = saved.get(agent.id)
       if (ctx.agents.get(agent.id) !== agent || !isNexus(agent)) throw new Error('Session unavailable')
       if (!row || row.revision !== revision) throw new Error('Worker selection changed; retry with the current session settings')
-      validateDispatch(dashboard.bookOf(agent.id), taskId)
+      if (!taskId) throw new Error('Create a task before dispatch and supply task_id')
+      const task = validateDispatch(dashboard.bookOf(agent.id), taskId)
       checkBudget(row)
       const dispatchCount = dispatchValue.parse((row.dispatchCount ?? 0) + 1)
       await saved.put(agent.id, { ...row, dispatchCount })
+      return task.title
     })
   }
 
@@ -766,12 +792,12 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
       try {
         // Capability checks may outlive the catalog entry or the user's selection.
         if (selected && !useDefault && !await listed(selected)) throw new Error('model-unavailable')
-        await reserveDispatch(agent, revision, signal, job.taskId)
+        const title = await reserveDispatch(agent, revision, signal, job.taskId)
         charged = true
         selected = resolveRoute(config.models, requested, useDefault ? defaultModel() : undefined)
         // An explicit undefined also clears the parent's effort when the selected route is identical.
         const agentOptions = selected ? { ...selected, reasoningEffort: effortChoice } : undefined
-        const initial: Launch = { parent: agent, startedAt: Date.now(), label, taskId: job.taskId, route: selected, reasoningEffort: effortChoice }
+        const initial: Launch = { parent: agent, startedAt: Date.now(), label: title, taskId: job.taskId, route: selected, reasoningEffort: effortChoice }
         startingChildren.set(childId, initial)
 
         const instructions = [job.prompt]
@@ -783,7 +809,7 @@ export async function apply(ctx: Host, config?: z.input<typeof Config>) {
         const result = await startWorker(ctx.subagents, {
           provider: 'spawn', parent: agent, agentPreset: config.preset, signal, delivery: 'parent',
           childId,
-          label, prompt: [{ type: 'text', text: instructions.join('\n\n') }],
+          label, prompt: [{ type: 'text', text: instructions.join('\n\n') }, { type: 'text', text: `Nexus task ID: ${job.taskId}` }],
           ...(job.name ? { name: job.name } : {}),
           ...(maxDepth === undefined ? {} : { maxDepth }),
           ...(agentOptions ? { agentOptions } : {}),

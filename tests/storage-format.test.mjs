@@ -4,6 +4,8 @@ import { apply } from '../src/index.ts'
 import { assembleCard } from '../src/delivery.ts'
 import { isTemplate } from '../src/templates.ts'
 import { defaultBoard } from '../src/phases.ts'
+import { openStorage } from '../src/storage.ts'
+import { activityLimits } from '../src/activity.ts'
 
 const model = { provider: 'provider', model: 'model' }
 const custom = { id: 'release-report', name: '交付核对', sections: [
@@ -226,6 +228,21 @@ test('只有默认预设或未写入全局值的旧库可直接完成版本标�
     assert.equal(JSON.parse(state.raw).unit.version, 3)
     await host.close()
   }
+})
+
+test('阶段超过普通事件上限时可保存并重新载入，累计值允许高于明细条数', async () => {
+  const state = medium({ unit: { name: 'dsh_nexus', version: 3 }, global: '', tables: {} })
+  const data = await openStorage(state)
+  const events = Array.from({ length: activityLimits.events + 1 }, (_, start) => ({
+    agentId: 'main', taskId: 'main:1', label: '检查', tool: 'nexus_tasks', phase: '测试', start, end: start + 1,
+  }))
+  const snapshot = { counts: { 测试: events.length + 1 }, durations: { 测试: events.length + 1 },
+    events, workers: [], files: [], passed: 0, failed: 0, pending: 0 }
+  await data.table('activities').put('main', snapshot)
+  await data.close()
+  const reopened = await openStorage(state)
+  assert.deepEqual(reopened.table('activities').get('main'), snapshot)
+  await reopened.close()
 })
 
 test('删除旧通配规则对任务上报的推断，重启保留独立工具记录', async () => {

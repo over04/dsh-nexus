@@ -1,5 +1,6 @@
 import type { ActivityEvent } from '../activity.ts'
 import type { BoardSession } from '../dashboard.ts'
+import { runHistory, sessionRange } from './board-data.ts'
 
 interface Peak {
   at: number; count: number; phases: Map<string, number>
@@ -12,8 +13,11 @@ export function concurrency(events: ActivityEvent[], now: number, columns = 36) 
 }
 
 function measure(intervals: Interval[], now: number, columns: number) {
-  const start = intervals.length ? Math.min(...intervals.map(event => event.start)) : now
-  const end = intervals.length ? Math.max(...intervals.map(event => Math.max(event.start, event.end ?? now))) : start
+  let start = intervals[0]?.start ?? now, end = start
+  for (const event of intervals) {
+    start = Math.min(start, event.start)
+    end = Math.max(end, event.start, event.end ?? now)
+  }
   const span = end - start
   const size = span > 0 ? columns : 1
   const bars = Array<Peak | undefined>(size).fill(undefined)
@@ -64,19 +68,21 @@ function measure(intervals: Interval[], now: number, columns: number) {
 type Bar = Interval & { end: number; taskId?: string; label: string }
 interface Lane { id: string; live: boolean; bars: Bar[] }
 
-// A dispatch and its worker snapshot describe the same time. Paint a neutral run only
-// where an explicit report does not already account for that agent’s interval.
+// Reported phases take precedence. Leave any other part of a real run unclassified;
+// gaps between runs remain empty, never stretched to the next activation.
 function segments(bars: Bar[]) {
   bars.sort((a, b) => a.start - b.start || Number(!!b.taskId) - Number(!!a.taskId))
   const phases = bars.filter(bar => bar.phase)
   const result = [...phases]
-  let until = -1
+  let until = -1, cursor = 0
   for (const bar of bars) {
     if (bar.phase || bar.end <= until) continue
     let start = Math.max(until, bar.start)
     until = bar.end
-    if (start === bar.end && !phases.some(p => p.start <= start && p.end >= start)) result.push(bar)
-    for (const phase of phases) {
+    while (cursor < phases.length && phases[cursor].end < start) cursor++
+    if (start === bar.end && (!phases[cursor] || phases[cursor].start > start)) result.push(bar)
+    for (let i = cursor; i < phases.length && start < bar.end; i++) {
+      const phase = phases[i]
       if (phase.start >= bar.end) break
       if (phase.end <= start || phase.start === phase.end) continue
       if (phase.start > start) result.push({ ...bar, start, end: phase.start })
@@ -98,7 +104,8 @@ function timeAxis(start: number, end: number) {
   return { step, ticks, width }
 }
 
-export function agentTimeline({ id, activity, tasks, config }: BoardSession, now: number) {
+export function agentTimeline(session: BoardSession, now: number, runs = runHistory(session).runs) {
+  const { id, activity, tasks, config } = session
   const root = activity.coordinatorId ?? id
   const lanes = new Map<string, Lane>()
   function lane(agentId: string): Lane {
@@ -112,24 +119,19 @@ export function agentTimeline({ id, activity, tasks, config }: BoardSession, now
     row.bars.push({ agentId, start, end: Math.max(start, end ?? now), label, taskId, phase })
   }
   if (root) lane(root)
-  for (const worker of activity.workers) {
-    if (worker.status === 'running' || worker.endedAt !== undefined) {
-      add(worker.id, worker.startedAt, worker.status === 'running' ? undefined : worker.endedAt, worker.label)
-    }
+  for (const agent of runs.values()) {
+    for (const run of agent) add(run.agentId, run.startedAt, run.endedAt, run.title, run.taskId)
   }
-  const names = new Map<string, string>()
-  for (const task of tasks?.tasks ?? []) {
-    names.set(task.id, task.title)
-    for (const run of task.runs ?? []) add(run.agentId, run.startedAt, run.endedAt, task.title, task.id)
-  }
-  if (config?.phases.length) for (const event of activity.events) {
+  const names = new Map(tasks?.tasks.map(task => [task.id, task.title]))
+  if (config?.phases.length !== 0) for (const event of activity.events) {
     if (!event.phase) continue
     const taskId = event.taskId && names.has(event.taskId) ? event.taskId : undefined
     add(event.agentId, event.start, event.end, taskId ? names.get(taskId)! : event.label, taskId, event.phase)
   }
   const rows = [...lanes.values()]
   for (const row of rows) row.bars = segments(row.bars)
-  const { start, end, peak } = measure(rows.flatMap(row => row.bars), now, 1)
+  const { peak } = measure(rows.flatMap(row => row.bars), now, 1)
   if (!peak) return
+  const { start, end } = sessionRange(session, now, runs)
   return { root, rows, start, end, peak, ...timeAxis(start, end) }
 }

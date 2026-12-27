@@ -122,7 +122,10 @@ test('派遣仅接收业务字段，转发任务标识、选模和按需验证�
   assert.equal(guard({ ...run, name: 'send_message', arguments: { agent: 'w1' } }), undefined)
 
   const call = tools.get('subagent').execute
-  const job = { description: 'Review', prompt: 'Read the brief' }
+  const task = { description: 'Review', prompt: 'Read the brief' }
+  const job = { ...task, task_id: 't1' }
+  assert(tools.get('subagent').parameters.required.includes('task_id'))
+  assert.throws(() => call(task, run), /task_id/)
   assert.throws(() => call({ ...job, agent_preset: 'other' }, run), /Invalid field/)
   assert.throws(() => call({ ...job, description: 'x'.repeat(1025) }, run), /1024/)
   assert.throws(() => call({ ...job, name: 'lead' }, run), /Invalid worker name/)
@@ -136,10 +139,10 @@ test('派遣仅接收业务字段，转发任务标识、选模和按需验证�
   assert.throws(() => call(job, { ...run, signal: AbortSignal.abort() }), /abort/i)
 
   await call(job, run)
-  assert.deepEqual(calls[0][1], job)
+  assert.deepEqual(calls[0][1], { ...task, taskId: 't1' })
   assert.throws(() => call({ ...job, reasoning_effort: 'medium' }, run), /requires provider and model/)
   await call({ ...job, ...a, name: 'auditor-1', task_id: 't1', reasoning_effort: 'medium' }, run)
-  assert.deepEqual(calls[1][1], { ...a, ...job, name: 'auditor-1', taskId: 't1', reasoningEffort: 'medium' })
+  assert.deepEqual(calls[1][1], { ...a, ...task, name: 'auditor-1', taskId: 't1', reasoningEffort: 'medium' })
   const write = { ...job, verification: 'Check save only', persistent_tests: 'none' }
   assert.throws(() => call({ ...write, persistent_tests: 'all' }, run), /persistent_tests/)
   assert.throws(() => call({ ...job, verification: 'v'.repeat(1025) }, run), /1024/)
@@ -339,7 +342,10 @@ async function harness(config) {
   }
   await apply(ctx, config)
   await emit('agent/created', { agent })
-  const start = (name, options) => api.start(agent, { description: name, prompt: 'Check', name, ...options }, signal)
+  const start = async (name, options) => {
+    const { changes } = await api.tasks(agent, { action: 'create', title: name, revision: book()?.revision ?? 0 }, signal)
+    return api.start(agent, { description: name, prompt: 'Check', name, taskId: changes[0].id, ...options }, signal)
+  }
   const row = name => rows.get(agent.id)?.workers?.find(worker => worker.name === name)
   const stop = () => emit('agent/turn-stopping', { agent, signal, turn: 1 })
   const dispose = async () => { for (const effect of effects.reverse()) await effect() }
@@ -498,11 +504,14 @@ test('原生并行派遣只转发模型、深度、验证和指令，保留任�
   assert.equal(one.payload.delivery, 'parent')
   assert.match(one.payload.prompt[0].text, /Verify only: Check this.*verify temporarily; do not create persistent test files/is)
   assert.equal(two.payload.prompt[0].text, 'Check')
-  assert.deepEqual([...one.tools.keys()], ['nexus_tasks', 'nexus_card'])
+  const task = h.book().tasks.find(item => item.title === 'one')
+  assert.equal(one.payload.prompt[1].text, `Nexus task ID: ${task.id}`)
+  assert.deepEqual([...one.tools.keys()], ['nexus_tasks', 'nexus_card', 'send_message'])
+  assert.deepEqual(one.tools.get('send_message').parameters.properties.reason.enum, ['blocker', 'decision'])
   assert.deepEqual(one.tools.get('nexus_card').parameters.properties.action.enum, ['list', 'read', 'publish', 'update'])
   const catalog = one.prompts.get('nexus:collaboration').text()
-  assert.match(catalog, /assigned branch.*task ID/i)
-  assert.deepEqual(JSON.parse(catalog.split('\n').at(-1)), { phases: [], cards: [] })
+  assert.match(catalog, /assigned branch.*nexus_tasks only/i)
+  assert.deepEqual(JSON.parse(catalog.split('\n').at(-1)), { task: { id: task.id, title: task.title }, phases: [], cards: [] })
   assert.doesNotMatch(catalog, /publish a matching card|report phases/i)
   assert.deepEqual([...one.masks], [{ deny: coordinatorOnlyTools }])
   for (const name of coordinatorOnlyTools) assert.match(one.guard(name), /coordinator/)
@@ -512,6 +521,7 @@ test('原生并行派遣只转发模型、深度、验证和指令，保留任�
   assert.equal(one.guard('send_message', { agent: 'two' }), undefined)
   assert.match(one.guard('send_message', { agent: 'two', task_id: 's:2' }), /only the coordinator/i)
   assert.match(one.guard('send_message', { agent: 'lead' }), /final reply/)
+  assert.equal(one.guard('send_message', { agent: 'lead', reason: 'decision' }), undefined)
   await h.emit('tools/change')
   await h.emit('agent/pre-step', { agent: one.child }, async () => {})
   assert.equal(one.guards.size, 1)
@@ -583,7 +593,8 @@ test('结算先于派遣返回时仅消费一次，同一代理续派不采纳�
   h.agent.inbox.nextTurn.length = 0
   await h.stop()
   assert.equal(h.notices.length, 0)
-  assert.deepEqual(await h.send({ agent: 'fast', message: 'Continue the same task' }), { messageId: 'message-3' })
+  await assert.rejects(h.send({ agent: 'fast', message: 'Continue the same task' }), /task_id/)
+  assert.deepEqual(await send(taskId, 'Continue the same task'), { messageId: 'message-3' })
   const third = h.deliveries[2].activation
   assert.equal(h.book().tasks.find(task => task.id === taskId).runs[0].runId, third.run.runId)
   await third.dispose()
