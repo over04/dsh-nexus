@@ -73,8 +73,8 @@ export function assembleCard(template: Template, input: unknown, activity: Activ
     if (!s || s.kind === 'telemetry' || Object.hasOwn(blocks, s.id)) throw new Error('Unknown, duplicate or host-only section')
     blocks[s.id] = block(s, row)
   }
-  const { counts, durations, passed, failed, pending, warning } = activity
-  const data: Telemetry = { counts, durations, passed, failed, pending, warning }
+  const { counts, durations, passed, failed, pending } = activity
+  const data: Telemetry = { counts, durations, passed, failed, pending, warning: false }
   for (const s of template.sections) {
     if (s.kind === 'telemetry') blocks[s.id] = { kind: 'telemetry', data }
     if (s.required && !Object.hasOwn(blocks, s.id)) throw new Error(`Missing required section: ${s.id}`)

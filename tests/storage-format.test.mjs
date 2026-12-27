@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply } from '../src/index.ts'
 import { assembleCard } from '../src/delivery.ts'
-import { isTemplate, getTemplate } from '../src/templates.ts'
+import { isTemplate } from '../src/templates.ts'
 import { defaultBoard } from '../src/phases.ts'
 
 const model = { provider: 'provider', model: 'model' }
@@ -14,7 +14,8 @@ const custom = { id: 'release-report', name: '交付核对', sections: [
   { id: 'numbers', kind: 'metrics', title: '量化结果', limit: 412, required: false },
   { id: 'checks', kind: 'telemetry', title: '验收工作', limit: 470, required: true },
 ] }
-const ready = { ...getTemplate('round'), id: 'iterations', name: '迭代记录' }
+const ready = { id: 'iterations', name: '迭代记录', description: '记录复核轮次', mode: 'display', sections: [],
+  ui: [{ id: 'history', type: 'rounds', bind: 'rounds' }] }
 const defaults = { preset: 'review', models: [model], dispatchLimit: 9,
   modelSettings: [{ ...model, reasoningEffort: 'high', scenario: '审查' }] }
 const book = { revision: 16, defaultId: 'custom', profiles: [
@@ -111,7 +112,7 @@ test('复用自定义卡片内容，彻底移除时机和交付预选，重启�
   assert.deepEqual(host.nexusDispatch.budget('main'), { used: 5, limit: 9 })
   assert.match(host.nexusDispatch.catalog('other'), /release-report/)
   const card = assembleCard(converted, { sections: [{ id: 'finding', text: '已核对' }] },
-    { counts: {}, durations: {}, passed: 3, failed: 0, pending: 0, warning: false, files: [], workers: [] })
+     { counts: {}, durations: {}, passed: 3, failed: 0, pending: 0, events: [], files: [], workers: [] })
   assert.equal(card.blocks.finding.text, '已核对')
   assert.equal(card.blocks.checks.data.passed, 3)
   await host.close()
@@ -142,12 +143,12 @@ function conflictingTemplates() {
   Object.assign(unit.tables.sessions.main, { profileId: 'progress', templateId: 'progress',
     templateBindings: { final: 'progress', progress: 'progress', decision: 'decision' }, templateOverride: 'decision' })
   unit.tables.sessions.other.templateOverride = 'progress'
-  unit.tables.sessions.builtin = { preset: 'review', revision: 0, models: [], templateId: 'brief',
+  unit.tables.sessions.unconfigured = { preset: 'review', revision: 0, models: [], templateId: 'brief',
     templateBindings: { final: 'brief', progress: 'progress', decision: 'decision' } }
   return unit
 }
 
-test('自定义卡片重名时保留独立标识但删除旧绑定，中断后结果一致', async () => {
+test('旧卡片保留原有标识和名称，废弃绑定移除且迁移中断后结果一致', async () => {
   let complete
   for (const fail of [undefined, 'other', 'global-2', 'global-3']) {
     const original = conflictingTemplates()
@@ -161,22 +162,15 @@ test('自定义卡片重名时保留独立标识但删除旧绑定，中断后�
     const host = await start(state)
     const { global, tables: { sessions } } = JSON.parse(state.raw)
     const { templates, profiles, defaultId } = JSON.parse(global)
-    const [progress, decision, existing, renamed] = templates
     assert.equal(defaultId, 'progress')
     assert.equal(profiles[0].id, 'progress')
     assert.doesNotMatch(global, /templateId|templateOverride|templateBindings/)
-    assert.equal(existing.id, 'custom-progress')
-    assert.equal(existing.name, '任务进度（自定义）')
-    assert.equal(renamed.id, 'my-log')
-    assert.notEqual(renamed.name, '轮次小结')
-    assert.equal(decision.name, '确认记录')
-    assert.notEqual(decision.id, 'decision')
-    assert(!['progress', existing.id].includes(progress.id))
-    assert(!['任务进度', existing.name].includes(progress.name))
+    assert.deepEqual(templates.map(({ id, name }) => ({ id, name })),
+      JSON.parse(original.global).templates.map(({ id, name }) => ({ id, name })))
     for (const row of templates) assert.deepEqual(row.sections, custom.sections)
     assert.equal(sessions.main.profileId, 'progress')
     assert.doesNotMatch(JSON.stringify(sessions), /templateId|templateOverride|templateBindings/)
-    assert.deepEqual(sessions.builtin, { preset: 'review', revision: 0, models: [] })
+    assert.deepEqual(sessions.unconfigured, { preset: 'review', revision: 0, models: [] })
     await host.close()
     complete ??= state.raw
     assert.equal(state.raw, complete)
@@ -197,7 +191,7 @@ test('未来版本、异常记录或模板不覆盖原文，新版本不再接�
     unit => { unit.global = JSON.stringify({ ...book, templates: [{ ...custom, mode: 'future' }] }) },
     unit => { unit.global = JSON.stringify({ ...book, templates: [custom,
       { ...custom, id: 'progress', name: '副本' }, { ...custom, id: 'progress', name: '副本二' }] }) },
-    unit => { unit.global = JSON.stringify({ ...book, templates: [custom, { ...custom, id: 'brief', name: '非法标识' }] }) },
+    unit => { unit.global = JSON.stringify({ ...book, templates: [custom, { ...custom, id: 'another', name: custom.name }] }) },
   ]
   for (const corrupt of invalid) {
     const unit = previous()
@@ -236,7 +230,8 @@ test('只有默认预设或未写入全局值的旧库可直接完成版本标�
 
 test('删除旧通配规则对任务上报的推断，重启保留独立工具记录', async () => {
   const old = { id: 'audit', name: '核查', color: '#abcdef', tools: ['*'], paths: [], commands: [] }
-  const board = { ...defaultBoard, phases: [old] }
+  const board = { ...defaultBoard, phases: [old], repeatEnabled: true, repeatLimit: 1, streakEnabled: true, streakLimit: 1,
+    testShareEnabled: true, testShareLimit: 0.1, idleGapMs: 100, stabilityPatterns: ['*--soak*'] }
   const profile = { ...book.profiles[0], board, templateBindings: { alert: 'round' } }
   const { description, ...view } = ready
   const state = medium({ unit: { name: 'dsh_nexus', version: 2 },
@@ -244,15 +239,21 @@ test('删除旧通配规则对任务上报的推断，重启保留独立工具�
       sessions: { main: { ...expected, board, templateOverride: 'brief' } },
       activities: { main: { counts: { audit: 2 }, durations: { audit: 60 }, phaseNames: { audit: old.name },
         events: [{ tool: 'nexus_tasks', agentId: 'main', label: 'nexus_tasks', phase: 'audit', start: 0, end: 10 },
-          { tool: 'read', agentId: 'main', label: 'a', phase: 'audit', start: 10, end: 60 }],
-        workers: [], files: [], warning: false, passed: 1, failed: 0, pending: 0 } },
+          { tool: 'bash', agentId: 'main', label: 'test', phase: 'audit', start: 10, end: 60,
+            verification: true, outcome: 'passed', attempt: 'repeat', repeatCount: 3 }],
+        workers: [], files: [], warning: true, hints: [{ kind: 'repeat', count: 3, limit: 1 }],
+        usage: { toolMs: 50, verificationMs: 50 }, passed: 1, failed: 0, pending: 0 } },
     } })
   const host = await start(state)
   const { tables, global } = JSON.parse(state.raw)
-  assert.doesNotMatch(state.raw, /templateBindings|templateOverride|commands|paths|tools|abcdef/)
-  assert.deepEqual(tables.sessions.main.board.phases, [{ name: '核查', description: '核查' }])
+  assert.doesNotMatch(state.raw, /templateBindings|templateOverride|commands|paths|tools|abcdef|repeatEnabled|idleGapMs|stabilityPatterns/)
+  const phases = [{ name: '核查', description: '核查' }]
+  assert.deepEqual(tables.sessions.main.board, { phases })
+  assert.deepEqual(JSON.parse(global).profiles[0].board, { phases })
   assert.deepEqual(tables.activities.main.counts, {})
-  assert.deepEqual(tables.activities.main.events, [{ tool: 'read', agentId: 'main', label: 'a', start: 10, end: 60 }])
+  assert.deepEqual(tables.activities.main.events, [{ tool: 'bash', agentId: 'main', label: 'test', start: 10, end: 60,
+    verification: true, outcome: 'passed' }])
+  assert.doesNotMatch(JSON.stringify(tables.activities.main), /"(?:warning|hints|usage|attempt|repeatCount)":/)
   assert.equal(tables.activities.main.passed, 1)
   assert.equal(JSON.parse(global).templates[0].description, ready.name)
   await host.close()

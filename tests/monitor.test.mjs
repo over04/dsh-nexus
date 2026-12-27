@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fileKind, isActivity, telemetryAt } from '../src/activity.ts'
 import { defaultBoard } from '../src/phases.ts'
+import { parseGlobalDefaults } from '../src/shared.ts'
 import { dispatchTask, emptyTaskBook, runTaskCommand, settleTask } from '../src/tasks.ts'
 import { createMonitor } from '../src/monitor.ts'
 
@@ -50,7 +51,7 @@ test('tracks overlapping PTC bindings by token, not wrappers, model text or resu
   const running = view()
   assert.equal(running.sampledAt, 111)
   assert.deepEqual(running.durations, {})
-  assert.deepEqual(running.usage, { toolMs: 17, verificationMs: 11 })
+  assert.deepEqual(running.events.map(e => (e.end ?? running.sampledAt) - e.start), [11, 6])
   assert.deepEqual(running.events.map(e => e.end), [undefined, 111])
   assert.equal(running.pending, 1)
   now = 120
@@ -60,7 +61,7 @@ test('tracks overlapping PTC bindings by token, not wrappers, model text or resu
   const done = view()
   assert.deepEqual(done.events.map(e => [e.agentId, e.tool, e.outcome]), [['c', 'bash', 'failed'], ['c', 'read', 'passed']])
   assert.deepEqual(done.durations, {})
-  assert.equal(done.usage.verificationMs, 20)
+  assert.deepEqual(done.events.map(e => e.end - e.start), [20, 6])
   assert.deepEqual([done.passed, done.failed, done.pending], [0, 1, 0])
   assert.equal(running.events[0].end, undefined)
   assert.doesNotMatch(JSON.stringify(done), /PRIVATE|fiction/)
@@ -86,7 +87,7 @@ test('human turns accumulate per root and keep calls in their start turn across 
   assert.deepEqual(view().files.map(f => f.path), ['/old.js'])
   assert.deepEqual(view().turns, [{ turn: 1, startedAt: 100 }, { turn: 4, startedAt: 120 }])
   assert.deepEqual(view().durations, {})
-  assert.equal(view().usage.toolMs, 20)
+  assert.deepEqual(view().events.filter(e => e.tool === 'write').map(e => e.end - e.start), [20])
   assert.equal(snapshot('o', []).events.length, 1)
   call('read', { file_path: 'new.js' }, ok({}))
   const late = start('bash', { command: 'go test ./...' })
@@ -202,99 +203,7 @@ test('background commands settle by owner and job ID, including jobs finished be
   assert.equal(view().events.at(-1).turn, 1)
 })
 
-test('duration share and per-agent streaks have independent switches and live thresholds', t => {
-  let now = 100
-  t.mock.method(Date, 'now', () => now)
-  const board = { ...defaultBoard, repeatEnabled: false, testShareEnabled: true }
-  const { call, start, end, view, clear } = fixture(undefined, board)
-  const find = start('grep', {}, root)
-  now += 60
-  end(find, ok({}))
-  const check = start('bash', { command: 'npm test' })
-  now += 40
-  assert.equal(view().warning, false)
-  now += 20
-  assert.deepEqual(view().hints, [{ kind: 'share', count: 0.5, limit: 0.4 }])
-  end(check, foreground(0))
-  board.testShareEnabled = false
-  assert.equal(view().warning, false)
-  clear('r')
-  board.streakEnabled = true
-  for (let i = 0; i < 3; i++) {
-    call('bash', { command: 'npm test' }, foreground(0))
-    call('grep', {}, ok({}), root)
-  }
-  assert.deepEqual(view().hints, [{ kind: 'streak', agentId: 'c', count: 3, limit: 3 }])
-  call('grep', {}, ok({}))
-  assert.equal(view().warning, false)
-})
-
-test('passes require the same invocation and unchanged committed inputs before a repeat is flagged', () => {
-  const board = structuredClone(defaultBoard)
-  const { call, claim, view } = fixture(undefined, board)
-  const command = 'node --test tests/a.test.mjs --token PRIVATE_TOKEN'
-  function run(exitCode = 0, args = {}, agent = child) {
-    call('bash', { command, ...args }, foreground(exitCode), agent)
-    return view().events.at(-1).attempt
-  }
-  const edit = (path, before, after, agent = child) => call('edit', { file_path: path }, ok({ path, before, after }), agent)
-  claim(1)
-  assert.equal(run(), 'first')
-  assert.equal(run(0, { command: 'node --test tests/b.test.mjs' }), 'first')
-  assert.equal(run(0, { workdir: 'packages/web' }), 'first')
-  edit('README.md', 'old', 'updated')
-  edit('app.ts', 'no-op', 'no-op')
-  call('write', { file_path: 'app.ts' }, { isError: true })
-  edit('app.ts', 'x', 'y', { ...child, id: 'other-worker', session: { header: { cwd: '/another/tree' } } })
-  claim(3)
-  assert.equal(run(0, { command: '  ' + command.replace(' --test', '  --test') + '; ' }, root), 'repeat')
-  assert.equal(view().warning, false)
-  assert.equal(run(), 'repeat')
-  assert.deepEqual(view().hints, [{ kind: 'repeat', agentId: 'c', count: 2, limit: 2 }])
-  board.repeatEnabled = false
-  assert.equal(view().warning, false)
-  board.repeatEnabled = true
-  edit('src/app.ts', 'first', 'new', root)
-  assert.equal(view().warning, false)
-  assert.equal(run(1), 'changed')
-  assert.equal(run(), 'retry')
-  assert.equal(run(), 'repeat')
-  assert.equal(view().events.at(-1).repeatCount, 1)
-  edit('tests/helper.js', 'before', 'after')
-  assert.equal(run(), 'changed')
-  edit('tsconfig.json', 'before', 'after')
-  assert.equal(run(), 'changed')
-  call('bash', { command }, foreground(null))
-  assert.equal(run(), 'first')
-  assert.doesNotMatch(JSON.stringify(view()), /PRIVATE|another\/tree|--token/)
-})
-
-test('explicit stability runs, failed retries and overlapping attempts never imply a prior pass', () => {
-  const board = { ...defaultBoard, repeatLimit: 1, stabilityPatterns: ['*--soak*'] }
-  const { start, end, call, view } = fixture(undefined, board)
-  const run = (command, description) => call('bash', { command, description }, foreground(0))
-  for (const command of ['npx playwright test --repeat-each=4', 'go test -count=3', 'pytest --count 10', 'npm test -- --soak']) {
-    run(command)
-    run(command)
-    assert.equal(view().events.at(-1).attempt, 'stability')
-  }
-  run('npm test', '稳定性复测')
-  assert.equal(view().events.at(-1).attempt, 'stability')
-  run('go test -count=1')
-  assert.equal(view().events.at(-1).attempt, 'first')
-  const check = start('bash', { command: 'npm test' })
-  run('npm test')
-  assert.equal(view().events.at(-1).attempt, 'first')
-  call('edit', { file_path: 'src/app.ts' }, ok({ path: 'src/app.ts', before: '', after: 'new' }))
-  end(check, foreground(0))
-  run('npm test')
-  assert.equal(view().events.at(-1).attempt, 'changed')
-  assert.equal(view().warning, false)
-  run('npm test')
-  assert.equal(view().warning, true)
-})
-
-test('restore seals live calls at sampled time, preserves input history and does not accept another root', t => {
+test('restore seals live calls at sampled time, preserves tool outcomes and does not accept another root', t => {
   let now = 100
   t.mock.method(Date, 'now', () => now)
   const first = fixture()
@@ -311,7 +220,7 @@ test('restore seals live calls at sampled time, preserves input history and does
   resumed.restore('o', stored)
   assert.equal(resumed.snapshot('o').events.length, 0)
   resumed.restore('r', stored)
-  assert.equal(resumed.view().usage.verificationMs, 35)
+  assert.deepEqual(resumed.view().events.map(e => e.end - e.start), [15, 20])
   assert.equal(resumed.view().events.at(-1).end, 135)
   assert.equal(resumed.view().events.at(-1).outcome, 'unknown')
   assert.equal(resumed.view().workers[0].status, 'aborted')
@@ -319,13 +228,12 @@ test('restore seals live calls at sampled time, preserves input history and does
   resumed.claim(2)
   resumed.call('bash', { command: 'npm test' }, foreground(0))
   resumed.restore('r', stored)
-  assert.equal(resumed.view().events.at(-1).attempt, 'repeat')
   assert.equal(resumed.view().events.at(-1).turn, 2)
-  assert.equal(resumed.view().usage.verificationMs, 35)
+  assert.deepEqual(resumed.view().events.map(e => e.end - e.start), [15, 20, 0])
   assert.deepEqual(resumed.view().durations, {})
+  assert.equal(resumed.view().passed, 2)
   assert.equal(resumed.view().pending, 1)
   assert.equal(isActivity(resumed.view()), true)
-  assert.equal(isActivity({ ...stored, checks: [{ ...stored.checks[0], key: 'raw string' }] }), false)
   const snapshot = { ...stored, counts: { 校验: 1 }, durations: { 校验: 5 } }
   assert.equal(isActivity(snapshot), true)
   assert.equal(isActivity({ ...snapshot, durations: { 校验: -1 } }), false)
@@ -342,7 +250,11 @@ function phaseBoard(...names) {
 test('explicit reports time phase intervals independently of tool calls, preserve historic names and close on settlement', t => {
   let now = 10
   t.mock.method(Date, 'now', () => now)
-  const board = phaseBoard('审阅', '整理文档', '复查 · 结果')
+  const current = phaseBoard('审阅', '整理文档', '复查 · 结果')
+  const legacy = { ...current, repeatEnabled: true, repeatLimit: 1, streakEnabled: true, streakLimit: 1,
+    testShareEnabled: true, testShareLimit: 0.01, idleGapMs: 1, stabilityPatterns: ['*--repeat*'] }
+  const { board } = parseGlobalDefaults(JSON.stringify({ preset: 'standard', models: [], board: legacy }))
+  assert.deepEqual(board, current)
   let book = dispatchTask(emptyTaskBook('r'), { id: child.id, label: 'Review' }, 1, undefined, now)
   const { id } = book.tasks[0]
   const { view, call, start, end, recordTasks } = fixture(undefined, board, () => id)
@@ -363,13 +275,19 @@ test('explicit reports time phase intervals independently of tool calls, preserv
   now = 35
   end(write, ok({ operation: 'create', path: '/tests/one.js', before: null, after: 'new' }))
   assert.equal(view().files[0].taskId, id)
-  const build = start('bash', { command: 'npm run build -- PRIVATE' })
+  const command = { command: 'npm run build -- PRIVATE' }
+  const build = start('bash', command)
   update({ progress: 50 })
   update({ phase: '审阅' })
-  now = 65
+  now = 45
   end(build, foreground(0))
+  for (let i = 0; i < 2; i++) {
+    const repeat = start('bash', command)
+    now += 10
+    end(repeat, foreground(0))
+  }
   assert.equal(view().durations.审阅, 50)
-  assert.equal(view().passed, 1)
+  assert.equal(view().passed, 3)
   assert.deepEqual(view().counts, { 审阅: 1, 整理文档: 0, '复查 · 结果': 0 })
   update({ phase: '整理文档' })
   now = 75
@@ -387,7 +305,10 @@ test('explicit reports time phase intervals independently of tool calls, preserv
   const filtered = telemetryAt(result, result.events.filter(e => e.phase === '复查 · 结果'), now)
   assert.deepEqual(filtered.durations, { 审阅: 0, 整理文档: 0, '复查 · 结果': 35 })
   assert.deepEqual(filtered.counts, { 审阅: 0, 整理文档: 0, '复查 · 结果': 1 })
-  assert.deepEqual(result.usage, { toolMs: 50, verificationMs: 30 })
+  assert.deepEqual(result.events.filter(e => e.tool === 'bash').map(e => [e.end - e.start, e.outcome]),
+    [[10, 'passed'], [10, 'passed'], [10, 'passed']])
+  assert.deepEqual(result.events.filter(e => e.tool === 'write').map(e => e.end - e.start), [20])
+  assert.doesNotMatch(JSON.stringify(result), /"(?:hints|checks|usage|warning|attempt|repeatCount)":/)
   assert.equal(isActivity(result), true)
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/)
 })
@@ -494,7 +415,7 @@ test('activity admission rejects obsolete lookup maps and unexpected fields', ()
 test('a worker can change active subtasks without billing the original assignment or turning test phases into checks', t => {
   let now = 100
   t.mock.method(Date, 'now', () => now)
-  const board = { ...phaseBoard('测试'), streakEnabled: true, streakLimit: 1, testShareEnabled: true }
+  const board = phaseBoard('测试')
   let book = dispatchTask(emptyTaskBook('r'), { id: 'c', label: 'Main' }, 1, undefined, now)
   const parent = book.tasks[0].id
   const host = fixture(undefined, board, () => parent)
@@ -514,7 +435,7 @@ test('a worker can change active subtasks without billing the original assignmen
   now = 150
   host.call('write', { file_path: 'two.ts' }, ok({ path: '/two.ts', before: '', after: 'source' }))
   assert.equal(host.view().files[0].taskId, two.id)
-  assert.deepEqual(host.view().hints, [])
+  assert.equal(host.view().passed + host.view().failed + host.view().pending, 0)
   const restored = fixture()
   restored.restore('r', host.view())
   assert.equal(restored.view().events.filter(e => e.phase).at(-1).outcome, undefined)

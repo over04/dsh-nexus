@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { apply } from '../src/index.ts'
 import { defaultBoard } from '../src/phases.ts'
-import { getTemplate } from '../src/templates.ts'
 import { projectSession, sessionTime, taskTime } from '../src/client/board-data.ts'
 
 const signal = new AbortController().signal
@@ -10,15 +9,26 @@ const decision = { question: '发布渠道', context: '选择产品的分发方�
   { label: '应用商店', description: '等待审核。', impact: ['审核'] },
   { label: '独立下载', description: '自行管理升级。', impact: ['维护'] },
 ] }
-const form = { ...getTemplate('decision'), id: 'decision-a', name: '选项' }
-const brief = getTemplate('brief')
-const delivery = { ...brief, id: 'delivery-a', name: '验收交付', ui: [...brief.ui,
+const form = { id: 'decision-a', name: '选项', description: '确认发布方式', mode: 'interactive', sections: [], ui: [
+  { id: 'pick', type: 'choices', bind: 'options', event: 'select', required: true },
+  { id: 'note', type: 'input', bind: 'note', event: 'note' },
+  { id: 'send', type: 'submit', event: 'confirm' },
+] }
+const progress = { id: 'task-report', name: '核对情况', description: '查看任务的核对情况', mode: 'display', sections: [], ui: [
+  { id: 'note', type: 'text', bind: 'summary' },
+  ...['progress', 'tasks', 'phases'].map(bind => ({ id: bind, type: bind, bind })),
+] }
+const delivery = { id: 'delivery-a', name: '验收交付', description: '说明验收结果', mode: 'display', sections: [
+  { id: 'summary', title: '结论', kind: 'summary', limit: 80, required: true },
+  ...['points', 'boundary'].map(id => ({ id, title: id, kind: 'items', limit: 120, required: true })),
+], ui: [
+  { id: 'conclusion', type: 'heading', bind: 'blocks.summary.text' },
   ...['tasks', 'rounds', 'progress'].map(bind => ({ id: bind, type: bind, bind })),
   { id: 'state-of-work', type: 'badge', bind: 'status' },
 ] }
-function storage() {
+function storage(templates = [form, delivery, progress]) {
   const board = { ...defaultBoard, phases: [{ name: '阅读', description: '核实材料' }] }
-  return { tables: new Map(), global: JSON.stringify({ defaultId: 'initial', revision: 0, templates: [form, delivery],
+  return { tables: new Map(), global: JSON.stringify({ defaultId: 'initial', revision: 0, templates,
     profiles: [{ id: 'initial', name: '主配置', models: [], preset: 'review', board }] }) }
 }
 
@@ -404,7 +414,7 @@ test('清空阶段不改写已有卡片，新任务卡片和交付只保留验�
   const task = await h.create(root, '核对')
   await h.task(root, { action: 'update', id: task.id, version: task.version, phase: '阅读' })
   await (await h.begin(root, 'bash', { command: 'node --test check.mjs' }))({ kind: 'foreground', exitCode: 0 })
-  const send = action => h.api.card(root, { action, cardId: 'progress', ...(action === 'publish' && { taskId: task.id }) }, signal)
+  const send = action => h.api.card(root, { action, cardId: progress.id, ...(action === 'publish' && { taskId: task.id }) }, signal)
   await send('publish')
   const { revision, library } = await (await h.request('sessionId=a')).json()
   const res = await h.request('', { sessionId: 'a', revision, libraryRevision: library.revision, board: defaultBoard })
@@ -431,16 +441,15 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   const call = input => tool.execute(input, { agent: child.agent, signal }).then(JSON.parse)
   const catalog = await call({ action: 'list' })
   assert.deepEqual(catalog.phases, [{ name: '阅读', description: '核实材料' }])
-  assert(!catalog.cards.some(card => card.id === form.id))
-  assert.deepEqual(catalog.cards.find(card => card.id === delivery.id), { id: delivery.id, name: delivery.name, description: delivery.description })
+  assert.deepEqual(catalog.cards, [delivery, progress].map(({ id, name, description }) => ({ id, name, description })))
   const fields = await call({ action: 'read', cardId: delivery.id })
   assert.deepEqual(fields.sections.map(row => row.id), ['summary', 'points', 'boundary'])
-  assert(!('ui' in fields))
+  assert.deepEqual(Object.keys(fields).sort(), ['description', 'id', 'measured', 'mode', 'name', 'optional', 'sections'])
   await assert.rejects(call({ action: 'ask', cardId: form.id, decision }), /Unavailable/)
-  await assert.rejects(h.api.card(child.agent, { action: 'deliver', cardId: 'progress' }, signal), /coordinator/)
+  await assert.rejects(h.api.card(child.agent, { action: 'deliver', cardId: progress.id }, signal), /coordinator/)
   await assert.rejects(call({ action: 'read', cardId: form.id }), /coordinator/)
   await assert.rejects(call({ action: 'read', cardId: 'missing' }), /Unknown card/)
-  const args = { action: 'publish', taskId: task.id, cardId: 'progress', summary: '开始核对' }
+  const args = { action: 'publish', taskId: task.id, cardId: progress.id, summary: '开始核对' }
   await assert.rejects(call({ ...args, taskId: other.id }), /outside/)
   await assert.rejects(call({ ...args, progress: 90 }))
   const { tasks: [assigned] } = await child.task({ action: 'list' })
@@ -475,12 +484,20 @@ test('子代理按介绍读取并发布卡片，更新不重复且移交后立�
   assert(!resumed.table('cards').has('a'))
 })
 
-test('显式选用交付卡片，修改目录不改变历史快照', async t => {
-  const h = await harness()
+test('空目录不提供默认交付，显式配置后可交付且目录更新不改写快照', async t => {
+  const h = await harness(storage([]))
   t.after(h.close)
   const a = await h.root('a')
-  const edit = change => h.request('view=profiles', { profileId: 'initial', revision: 0, libraryRevision: 0, ...change })
+  const edit = (change, revision) => h.request('view=profiles', { profileId: 'initial', revision, libraryRevision: revision, ...change })
+  const listing = () => h.api.card(a, { action: 'list' }, signal)
+  assert.deepEqual(await listing(), { phases: [{ name: '阅读', description: '核实材料' }], cards: [] })
   await assert.rejects(h.api.card(a, { action: 'deliver' }, signal))
+  for (const input of [{ action: 'read' }, { action: 'deliver' }, { action: 'ask', decision }]) {
+    await assert.rejects(h.api.card(a, { ...input, cardId: 'brief' }, signal), /Unknown card/)
+  }
+  assert.equal((await edit({ saveTemplate: delivery }, 0)).status, 200)
+  const { id, name: originalName, description } = delivery
+  assert.deepEqual((await listing()).cards, [{ id, name: originalName, description }])
   const task = await h.create(a, '进度')
   await h.task(a, { action: 'update', id: task.id, version: 1, progress: 50, status: 'running' })
   const current = await h.live('a')
@@ -492,7 +509,7 @@ test('显式选用交付卡片，修改目录不改变历史快照', async t => 
   assert.equal(card.work.tasks[0].id, task.id)
   assert.deepEqual(card.work.rounds.map(row => row.turn), [1])
   const name = '最终验收'
-  assert.equal((await edit({ saveTemplate: { ...delivery, name } })).status, 200)
+  assert.equal((await edit({ saveTemplate: { ...delivery, name } }, 1)).status, 200)
   assert.equal((await h.api.card(a, { action: 'read', cardId: delivery.id }, signal)).name, name)
   assert.equal(card.template.name, delivery.name)
 })

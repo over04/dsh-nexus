@@ -1,5 +1,5 @@
 export const zh = {
-  tplManage: '管理卡片', tplNew: '新建卡片', tplCopy: '复制卡片', tplEdit: '编辑卡片', tplEditCopy: '编辑副本',
+  tplManage: '管理卡片', tplNew: '新建卡片', tplCopy: '复制卡片', tplEdit: '编辑卡片', tplNoCards: '暂无卡片',
   tplName: '卡片名称', tplDescription: '介绍', tplDescriptionHint: '卡片的用途和适用场景', tplUntitled: '新卡片', tplCopyName: '{name} 副本',
   tplDelete: '删除卡片', tplDeleteText: '删除卡片「{name}」？', tplDiscard: '放弃修改',
   tplConfirmDiscard: '卡片尚未保存，是否放弃修改？', tplSaved: '卡片已保存', tplDeleted: '卡片已删除', tplDuplicate: '卡片名称已存在',
@@ -40,7 +40,7 @@ export const zh = {
 }
 
 export const en: Record<keyof typeof zh, string> = {
-  tplManage: 'Manage card', tplNew: 'New card', tplCopy: 'Duplicate card', tplEdit: 'Edit card', tplEditCopy: 'Edit a copy',
+  tplManage: 'Manage card', tplNew: 'New card', tplCopy: 'Duplicate card', tplEdit: 'Edit card', tplNoCards: 'No cards yet',
   tplName: 'Card name', tplDescription: 'Description', tplDescriptionHint: 'What this card is for and when to use it',
   tplUntitled: 'New card', tplCopyName: '{name} copy', tplDelete: 'Delete card', tplDeleteText: 'Delete “{name}”?',
   tplDiscard: 'Discard changes', tplConfirmDiscard: 'Discard unsaved changes to this card?', tplSaved: 'Card saved',

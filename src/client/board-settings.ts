@@ -1,4 +1,4 @@
-import type { ChangeEvent, DragEvent, FocusEvent, FormEvent, KeyboardEvent } from 'react'
+import type { ChangeEvent, DragEvent, FormEvent } from 'react'
 import { defaultBoard, isBoardConfig, phaseColor, phaseDescriptionLimit } from '../phases.ts'
 import type { BoardConfig, PhaseDefinition } from '../phases.ts'
 import { sameJson } from '../shared.ts'
@@ -12,37 +12,16 @@ import type { SessionSettings, SettingsError } from './store.ts'
 export const zh = {
   cfgPhases: '执行阶段', cfgAdd: '添加阶段', cfgEdit: '编辑阶段', cfgDelete: '删除阶段', cfgRemove: '删除阶段「{name}」？',
   cfgManage: '管理阶段', cfgUp: '上移', cfgDown: '下移', cfgDrag: '拖动排序',
-  cfgName: '阶段名称', cfgDescription: '介绍', cfgPhaseInvalid: '阶段名称或介绍无效', cfgInvalid: '最多 32 条规则，每条最多 120 个字符',
+  cfgName: '阶段名称', cfgDescription: '介绍', cfgPhaseInvalid: '阶段名称或介绍无效',
   cfgDuplicate: '阶段名称已存在',
-  cfgAlerts: '测试提醒', cfgRepeat: '重复运行已通过的测试', cfgRepeatHint: '相关代码未变更时，按同一条测试命令计数。',
-  cfgShare: '测试用时占比', cfgShareHint: '按当前会话中所有代理的工具运行用时计算。',
-  cfgStreak: '连续运行测试', cfgStreakHint: '按连续运行的测试次数计数。', cfgMore: '更多设置',
-  cfgIdle: '空闲时段压缩', cfgIdleHint: '时间轴中较长的空闲时段显示为指定长度，设为 0 时不压缩。',
-  cfgStability: '稳定性测试', cfgStabilityHint: '匹配的命令或说明不计入重复运行。每行一项，支持 * 通配符。',
-  cfgAt: '达到', cfgOver: '超过', cfgTimes: '次', cfgSeconds: '秒', cfgCountRange: '请输入 1 至 100 的整数',
-  cfgShareRange: '请输入大于 0 且不超过 100 的百分比', cfgIdleRange: '请输入 0 至 86400 秒，最多三位小数',
 }
 export const en: Record<keyof typeof zh, string> = {
   cfgPhases: 'Execution phases', cfgAdd: 'Add phase', cfgEdit: 'Edit phase', cfgDelete: 'Delete phase', cfgRemove: 'Delete “{name}”?',
   cfgManage: 'Manage phase', cfgUp: 'Move up', cfgDown: 'Move down', cfgDrag: 'Drag to reorder',
-  cfgName: 'Phase name', cfgDescription: 'Description', cfgPhaseInvalid: 'Invalid phase name or description', cfgInvalid: 'Up to 32 rules, 120 characters each',
+  cfgName: 'Phase name', cfgDescription: 'Description', cfgPhaseInvalid: 'Invalid phase name or description',
   cfgDuplicate: 'Phase name already exists',
-  cfgAlerts: 'Test alerts', cfgRepeat: 'Rerunning passed tests', cfgRepeatHint: 'Counts runs of the same command before related code changes.',
-  cfgShare: 'Share of time spent testing', cfgShareHint: 'Based on tool time across all agents in this session.',
-  cfgStreak: 'Consecutive tests', cfgStreakHint: 'Counts tests run in succession.', cfgMore: 'More settings',
-  cfgIdle: 'Compress idle gaps', cfgIdleHint: 'Show longer gaps at this length on the timeline. Set to 0 to keep actual durations.',
-  cfgStability: 'Stability tests', cfgStabilityHint: 'Exclude matching commands or descriptions from repeats. One per line, * matches any text.',
-  cfgAt: 'At', cfgOver: 'Over', cfgTimes: 'runs', cfgSeconds: 's', cfgCountRange: 'Enter a whole number from 1 to 100',
-  cfgShareRange: 'Enter a percentage above 0 and up to 100', cfgIdleRange: 'Enter 0–86,400 seconds with up to three decimal places',
 }
 
-const limits = {
-  repeatLimit: { name: 'cfgRepeat', hint: 'cfgRepeatHint', verb: 'cfgAt', enabled: 'repeatEnabled', error: 'cfgCountRange' },
-  testShareLimit: { name: 'cfgShare', hint: 'cfgShareHint', verb: 'cfgOver', enabled: 'testShareEnabled', error: 'cfgShareRange' },
-  streakLimit: { name: 'cfgStreak', hint: 'cfgStreakHint', verb: 'cfgAt', enabled: 'streakEnabled', error: 'cfgCountRange' },
-  idleGapMs: { name: 'cfgIdle', hint: 'cfgIdleHint', verb: undefined, enabled: undefined, error: 'cfgIdleRange' },
-} as const
-type Limit = keyof typeof limits
 type Action = { kind: 'create' | 'edit' | 'delete'; row: PhaseDefinition; revision: number }
 type Props = { t: Translate; store: SessionSettings; data: Snapshot; busy: boolean }
 type Panel = { t: Translate; board: BoardConfig; busy: boolean; save(board: BoardConfig): Promise<SettingsError | undefined> }
@@ -52,19 +31,6 @@ export function movePhase(board: BoardConfig, from: number, to: number): BoardCo
   const phases = board.phases.slice()
   phases.splice(to, 0, ...phases.splice(from, 1))
   return { ...board, phases }
-}
-
-export function splitPatterns(text: string) {
-  return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
-}
-
-export function boardLimit(board: BoardConfig, key: Limit, input: string): BoardConfig | undefined {
-  const value = input.trim()
-  if (!/^\d+(?:\.\d+)?$/.test(value)) return
-  if (key === 'idleGapMs' && !/^\d+(?:\.\d{1,3})?$/.test(value)) return
-  const n = Number(value)
-  const next = { ...board, [key]: key === 'testShareLimit' ? n / 100 : key === 'idleGapMs' ? Math.round(n * 1000) : n }
-  return isBoardConfig(next) ? next : undefined
 }
 
 export function createBoardSettings(React: typeof import('react')) {
@@ -110,50 +76,6 @@ export function createBoardSettings(React: typeof import('react')) {
         h('label', null, t('cfgDescription'), h('textarea', { rows: 4, required: true, maxLength: phaseDescriptionLimit, readOnly: busy,
           value: description, onChange: (e: ChangeEvent<HTMLTextAreaElement>) => { setError(undefined); setDescription(e.target.value) } }))),
       issue && h('span', { id: form + '-error', className: 'nexus-field-error', role: 'alert' }, issue)))
-  }
-
-  function LimitRow({ t, board, busy, save, field }: Panel & { field: Limit }) {
-    const descriptor = limits[field]
-    const { enabled } = descriptor
-    const [draft, setDraft] = React.useState<string>()
-    const toggle = React.useRef<HTMLButtonElement>(null)
-    const hint = React.useId()
-    const shown = field === 'testShareLimit' ? Number((board[field] * 100).toPrecision(12))
-      : field === 'idleGapMs' ? board[field] / 1000 : board[field]
-    const next = draft === undefined ? board : boardLimit(board, field, draft)
-    function commit(switching = false) {
-      if (!next || busy) return
-      setDraft(undefined)
-      void save(switching && enabled ? { ...next, [enabled]: !board[enabled] } : next)
-    }
-    const unit = field === 'testShareLimit' ? '%' : t(field === 'idleGapMs' ? 'cfgSeconds' : 'cfgTimes')
-    return h('div', { className: 'nexus-alert-row' },
-      h('div', { className: 'nexus-alert-label' }, h('strong', null, t(descriptor.name)),
-        h('span', { id: hint, className: next ? 'nexus-rule-hint' : 'nexus-field-error' }, t(next ? descriptor.hint : descriptor.error))),
-      h('div', { className: 'nexus-alert-input' }, descriptor.verb && t(descriptor.verb),
-        h('input', { type: 'text', inputMode: descriptor.error === 'cfgCountRange' ? 'numeric' : 'decimal', readOnly: busy,
-          value: draft ?? String(shown), 'aria-label': t(descriptor.name), 'aria-invalid': !next, 'aria-describedby': hint,
-          onChange: (e: ChangeEvent<HTMLInputElement>) => setDraft(e.target.value),
-          onBlur: (e: FocusEvent<HTMLInputElement>) => { if (draft !== undefined && (!enabled || e.relatedTarget !== toggle.current)) commit() },
-          onKeyDown: (e: KeyboardEvent<HTMLInputElement>) => {
-            if (e.nativeEvent.isComposing) return
-            if (e.key === 'Enter') { e.preventDefault(); e.currentTarget.blur() }
-            else if (e.key === 'Escape') { e.stopPropagation(); setDraft(undefined) }
-          } }), unit,
-        enabled && h('button', { type: 'button', ref: toggle, className: 'nexus-alert-switch', role: 'switch',
-          'aria-label': t(descriptor.name), 'aria-checked': board[enabled], disabled: busy || !next, onClick: () => commit(true),
-          onBlur: () => { if (draft !== undefined) commit() } })))
-  }
-
-  function Stability({ t, board, busy, save }: Panel) {
-    const [draft, setDraft] = React.useState<string>()
-    const next = draft === undefined ? board : { ...board, stabilityPatterns: splitPatterns(draft) }
-    const valid = isBoardConfig(next)
-    return h('label', { className: 'nexus-stability' }, h('strong', null, t('cfgStability')),
-      h('span', { className: valid ? 'nexus-rule-hint' : 'nexus-field-error' }, t(valid ? 'cfgStabilityHint' : 'cfgInvalid')),
-      h('textarea', { value: draft ?? board.stabilityPatterns.join('\n'), rows: 2, spellCheck: false, readOnly: busy,
-        'aria-invalid': !valid, onChange: (e: ChangeEvent<HTMLTextAreaElement>) => setDraft(e.target.value),
-        onBlur: () => { if (!busy && valid) { setDraft(undefined); void save(next) } } }))
   }
 
   return function BoardSettings({ store, t, data, busy }: Props) {
@@ -205,9 +127,6 @@ export function createBoardSettings(React: typeof import('react')) {
         h('button', { type: 'button', className: 'nexus-action nexus-new', disabled: busy || board.phases.length >= 16,
           'aria-haspopup': 'dialog', onClick: () => open('create', { name: '', description: '' }) }, glyph('M8 3v10 M3 8h10'), t('cfgAdd'))),
       h('ol', { className: 'nexus-phase-list' }, board.phases.map(phase)),
-      action && h(PhaseDialog, { ...panel, revision: data.revision, action, close: () => setAction(undefined) }),
-      h('h4', null, t('cfgAlerts')), h(LimitRow, { ...panel, field: 'repeatLimit' }), h(LimitRow, { ...panel, field: 'testShareLimit' }),
-      h('details', { className: 'nexus-alert-details' }, h('summary', null, t('cfgMore')),
-        h(LimitRow, { ...panel, field: 'streakLimit' }), h(LimitRow, { ...panel, field: 'idleGapMs' }), h(Stability, panel)))
+      action && h(PhaseDialog, { ...panel, revision: data.revision, action, close: () => setAction(undefined) }))
   }
 }

@@ -10,6 +10,7 @@ export interface PublishedCard {
 export interface BoardSession {
   id: string
   title: string
+  cwd?: string
   pendingDecision?: boolean
   activity: Activity
   tasks?: TaskBook

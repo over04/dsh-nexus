@@ -4,12 +4,16 @@ import { createLiveStore } from '../src/client/live-store.ts'
 import { createLiveFeed } from '../src/live.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { emptyTaskBook } from '../src/tasks.ts'
-import { getTemplate } from '../src/templates.ts'
+
+const form = { id: 'pick-scope', name: 'Scope', description: 'Confirm the scope', mode: 'interactive', sections: [], ui: [
+  { id: 'pick', type: 'choices', bind: 'options', event: 'select', required: true },
+  { id: 'send', type: 'submit', event: 'confirm' },
+] }
 
 function project({ id }) {
   return { id, title: `Session ${id}`, tasks: emptyTaskBook(id), config: defaultBoard,
     cards: [],
-    activity: { coordinatorId: id, workers: [], events: [], files: [], counts: {}, durations: {}, passed: 0, failed: 0, pending: 0, warning: false } }
+    activity: { coordinatorId: id, workers: [], events: [], files: [], counts: {}, durations: {}, passed: 0, failed: 0, pending: 0 } }
 }
 
 function subscribe(source) {
@@ -33,14 +37,14 @@ test('one shared live feed upgrades and downgrades comparison mode without leaki
   t.after(() => { store.dispose(); host.dispose() })
   const question = { question: 'Choose', context: 'Scope', options: [
     { label: 'one', description: 'small', impact: ['a'] }, { label: 'two', description: 'large', impact: ['b'] }] }
-  const answer = host.ask(main, question, new AbortController().signal, getTemplate('decision'))
-  const peer = host.ask(other, question, new AbortController().signal, getTemplate('decision')).catch(error => error.name)
+  const answer = host.ask(main, question, new AbortController().signal, form)
+  const peer = host.ask(other, question, new AbortController().signal, form).catch(error => error.name)
   const toolbar = store.source('main'), board = store.source('main', true)
   const toolbarSub = subscribe(toolbar)
   const normal = await toolbarSub.first
   assert.equal(normal.error, undefined)
   assert.equal(normal.update.sessions, undefined)
-  assert.equal(normal.update.decision.template.id, 'decision')
+  assert.deepEqual(normal.update.decision.template, form)
   assert.equal(requests[0].params.has('compare'), false)
   const wide = subscribe(board)
   const compared = await wide.first
@@ -94,7 +98,7 @@ test('rejects mismatched scopes, decisions on comparison rows and invalid publis
     { pendingDecision: 1 }, { sessions: [{ ...foreign, pendingDecision: 'yes' }] },
     { sessions: [{ ...foreign, cards: [{}] }] }, { sessions: [{ ...valid, cards: [] }] },
     { sessions: [{ ...foreign, decision: { id: 'private' } }] }, { sessions: [foreign, foreign] },
-    { cards: [{ card: getTemplate('decision') }] }, { config: { ...defaultBoard, phases: [{ id: 'test', name: '无效', description: '测试' }] } },
+    { cards: [{ card: form }] }, { config: { ...defaultBoard, phases: [{ id: 'test', name: '无效', description: '测试' }] } },
   ]) {
     const store = createLiveStore(async () => Response.json({ ...valid, ...changes }), () => false)
     const sub = subscribe(store.source('main', true))

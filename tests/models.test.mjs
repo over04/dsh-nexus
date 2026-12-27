@@ -6,9 +6,7 @@ import { profileOptions } from '../src/client/settings.ts'
 import { modelCatalog } from '../src/client/catalog.ts'
 import { effortOptions, modelGroups, modelSummary, targetFor } from '../src/client/models.ts'
 import { SessionSettings, settingsTransport } from '../src/client/store.ts'
-import { defaultBoard } from '../src/phases.ts'
 import { initialChoice, maxScenarioLength, parseGlobalDefaults, settingFor } from '../src/shared.ts'
-import { getTemplate } from '../src/templates.ts'
 
 const a = { provider: 'one', model: 'shared' }
 const b = { provider: 'two', model: 'shared' }
@@ -255,21 +253,24 @@ test('设置接口独立保存看板与卡片，目录即时生效且不预选�
   const host = await setup()
   const page = settingsFor(host, ''), session = settingsFor(host)
   t.after(() => { page.dispose(); session.dispose() })
-  await applyOk(page)
-  const template = { ...getTemplate('development'), id: 'review-result', name: '检查结果' }
+  const catalog = () => JSON.parse(host.api.catalog('s').split('\n').at(-1))
+  assert.deepEqual((await applyOk(page)).library.templates, [])
+  assert.deepEqual(catalog().cards, [])
+  const template = { id: 'review-result', name: '检查结果', description: '汇报核对情况', mode: 'display', sections: [],
+    ui: [{ id: 'result', type: 'text', bind: 'summary' }] }
   await applyOk(page, { saveTemplate: template })
-  const board = { ...defaultBoard, repeatLimit: 7, repeatEnabled: false }
+  const board = { phases: [{ name: '复核', description: '复核设置' }] }
   const configured = await applyOk(page, { board })
   assert.deepEqual(configured.library.templates, [template])
   assert.equal(host.rows.size, 0)
   const inherited = await applyOk(session)
   assert.deepEqual(inherited.board, board)
   assert.deepEqual(inherited.library.templates, [template])
-  assert.match(host.api.catalog('s'), /review-result/)
-  assert.doesNotMatch(host.api.catalog('s'), /blocks.summary|sections/)
+  assert.deepEqual(catalog().phases, board.phases)
+  assert.deepEqual(catalog().cards, [{ id: template.id, name: template.name, description: template.description }])
   const removed = await applyOk(page, { deleteTemplate: template.id })
   assert.deepEqual(removed.library.templates, [])
-  assert.doesNotMatch(host.api.catalog('s'), /review-result/)
+  assert.deepEqual(catalog().cards, [])
   assert.deepEqual((await applyOk(session)).board, board)
 })
 

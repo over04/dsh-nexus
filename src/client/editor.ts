@@ -1,6 +1,5 @@
 import type { Template } from '../reply.ts'
-import { builtins } from '../templates.ts'
-import { createWorkCard, displayTemplate } from './cards.ts'
+import { createWorkCard } from './cards.ts'
 import { newTemplate, previewData } from './editor-data.ts'
 import { createPresetMenu } from './menu.ts'
 import { createModal } from './modal.ts'
@@ -37,13 +36,12 @@ export function createEditor(React: typeof import('react')) {
       savedRow.current?.scrollIntoView({ block: 'nearest' })
     }, [saved])
     if (!data?.library) return null
-    const custom = data.library.templates ?? []
-    const builtinCards = builtins.map(row => displayTemplate(row, t))
+    const templates = data.library.templates ?? []
     function start(row?: Template, mode?: Template['mode']) {
       const draft = newTemplate(t, row, mode)
       const original = draft.name
       let suffix = 1
-      while (custom.some(item => item.name.toLowerCase() === draft.name.toLowerCase())) draft.name = original.slice(0, 56) + ' ' + ++suffix
+      while (templates.some(item => item.name.toLowerCase() === draft.name.toLowerCase())) draft.name = original.slice(0, 56) + ' ' + ++suffix
       open(draft)
     }
     async function save(template: Template) {
@@ -67,31 +65,32 @@ export function createEditor(React: typeof import('react')) {
     }
     const phases = data.board?.phases
     const card = (template: Template) => h(Card, { t, template, data: previewData(t, template, phases) })
-    function tile(row: Template, builtin: boolean) {
+    function tile(row: Template) {
       return h('article', { key: row.id, className: 'nxs-tile', ref: row.id === saved ? savedRow : undefined,
         tabIndex: -1, 'aria-label': row.name },
         h('div', { className: 'nxs-thumb' }, h('div', { inert: true, 'aria-hidden': true }, card(row)),
           h('button', { type: 'button', 'aria-label': t('tplPreview') + ' · ' + row.name, 'aria-haspopup': 'dialog', onClick: () => show(row) })),
         h('div', { className: 'nxs-tile-title' }, h('strong', { className: 'nexus-truncate', title: row.name }, row.name),
           h('span', { className: 'nexus-tag' }, t(row.mode === 'interactive' ? 'tplInteractive' : 'tplDisplay')),
-          tool(t(builtin ? 'tplEditCopy' : 'tplEdit') + ' · ' + row.name, 'edit', () => builtin ? start(row) : open(row), busy),
+          tool(t('tplEdit') + ' · ' + row.name, 'edit', () => open(row), busy),
           h(Menu, { label: t('tplManage') + ' · ' + row.name, actions: true, busy, items: [
             { id: 'preview', name: t('tplPreview'), dialog: true }, { id: 'copy', name: t('tplCopy'), dialog: true },
-            ...(!builtin ? [{ id: 'delete', name: t('tplDelete'), dialog: true }] : []),
+            { id: 'delete', name: t('tplDelete'), dialog: true },
           ], choose: id => id === 'preview' ? show(row) : id === 'copy' ? start(row) : remove(row) }, icon('more'))),
         h('p', { className: 'nxs-summary', title: row.description }, row.description))
     }
     return h('div', { className: 'nexus-template-settings', ref: fallbackFocus, tabIndex: -1 },
       h('div', { className: 'nxs-heading' }, h('h4', null, t('configCards')),
-        h('span', { className: 'nexus-caption' }, custom.length + builtinCards.length),
+        h('span', { className: 'nexus-caption' }, templates.length),
         !busy && !error && notice && h('span', { role: 'status', className: 'nxs-notice' }, notice),
         h(Menu, { label: t('tplNew'), busy, actions: true, items: [
           { id: 'display', name: t('tplNewDisplay'), dialog: true }, { id: 'interactive', name: t('tplNewInteractive'), dialog: true },
         ], choose: id => start(undefined, id === 'interactive' ? 'interactive' : 'display') }, icon('add', 14), t('tplNew'))),
-      h('div', { className: 'nxs-tiles' }, custom.map(row => tile(row, false)), builtinCards.map(row => tile(row, true))),
+      templates.length ? h('div', { className: 'nxs-tiles' }, templates.map(tile))
+        : h('p', { className: 'nxs-library-empty' }, t('tplNoCards')),
       preview && h(Modal, { title: preview.name, wide: true, closeLabel: t('close'), onClose: () => show(undefined), fallbackFocus },
         h('p', { className: 'nxs-description' }, preview.description), card(preview)),
-      editing && h(Studio, { key: editing.id, initial: editing, t, busy, custom, phases, save, close: () => open(undefined), fallbackFocus }),
+      editing && h(Studio, { key: editing.id, initial: editing, t, busy, templates, phases, save, close: () => open(undefined), fallbackFocus }),
       deleting && h(Modal, { title: t('tplDelete'), busy, onClose: () => remove(undefined), closeLabel: t('close'), fallbackFocus,
         footer: h(React.Fragment, null,
           h('button', { className: 'nexus-action', type: 'button', disabled: busy, 'data-modal-autofocus': true,

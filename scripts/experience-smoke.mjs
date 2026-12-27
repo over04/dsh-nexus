@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import { SessionSettings } from '../src/client/store.ts'
 import { createLiveStore } from '../src/client/live-store.ts'
 import { cardDefinition } from '../src/client/surfaces.ts'
-import { getTemplate } from '../src/templates.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { isTaskBook, taskSnapshot } from '../src/tasks.ts'
 
@@ -17,6 +16,7 @@ const stop = () => ({ type: 'finish', reason: { kind: 'stop' } })
 const status = session => session.readEvents?.() ?? session.snapshotEvents()
 const catalogPrompt = req => req.messages.filter(m => m.source?.kind === 'runtime-context').at(-1)?.source.sections
   .find(s => s.name === 'nexus:catalog')?.text
+const catalogData = req => JSON.parse(catalogPrompt(req).split('\n').at(-1))
 
 function decision(taskId) {
   return {
@@ -81,35 +81,51 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     return response.json()
   }
   try {
-    await changes()
+    assert.deepEqual((await changes()).library.templates, [])
     await changes({ models: [route] })
-    const custom = { ...getTemplate('development'), id: 'case-one', name: '验收卡片', description: '任务验收后说明工作结果' }
-    const form = { ...getTemplate('decision'), id: 'case-form', name: '验收选项' }
-    form.ui = form.ui.map(node => node.bind === 'note' ? { ...node, required: true } : node)
+    const custom = { id: 'case-one', name: '验收卡片', description: '任务验收后说明工作结果', mode: 'display', sections: [
+      { id: 'summary', kind: 'summary', title: '结论', limit: 100, required: true },
+      { id: 'changes', kind: 'items', title: '改动', limit: 200, required: true },
+      { id: 'files', kind: 'files', title: '文件', limit: 800, required: true },
+      { id: 'boundary', kind: 'items', title: '范围', limit: 200, required: true },
+      { id: 'telemetry', kind: 'telemetry', title: '验证', limit: 100, required: false },
+    ], ui: [
+      { id: 'summary-text', type: 'heading', bind: 'blocks.summary.text' },
+      ...['agents', 'tasks'].map(bind => ({ id: bind, type: bind, bind })),
+    ] }
+    const form = { id: 'case-form', name: '验收选项', description: '确认验收方式', mode: 'interactive', sections: [], ui: [
+      { id: 'pick', type: 'choices', bind: 'options', event: 'select', required: true },
+      { id: 'note', type: 'input', bind: 'note', event: 'note', required: true },
+      { id: 'send', type: 'submit', event: 'confirm' },
+    ] }
+    const progress = { id: 'case-work', name: '核查进度', description: '发布核查中的进度', mode: 'display', sections: [], ui: [
+      { id: 'note', type: 'text', bind: 'summary' }, { id: 'progress', type: 'progress', bind: 'progress' },
+    ] }
     const review = { name: '核查范围', description: '核对当前设置和改动' }
     const check = { name: '验证改动', description: '运行必要的检查' }
     const board = { ...defaultBoard, phases: [review, check] }
-    await changes({ saveTemplate: custom })
-    await changes({ saveTemplate: form })
-    await changes({ board })
     adapter.respond = async req => { requests.push(req); return text('First observation. Second observation.') }
     follow('One short answer')
     await wait(agent.whenIdle())
     assert.equal(requests.length, 1)
-    assert.match(catalogPrompt(requests[0]), /任务验收后说明工作结果/)
-    assert.deepEqual(JSON.parse(catalogPrompt(requests[0]).split('\n').at(-1)).phases, board.phases)
-    assert.doesNotMatch(catalogPrompt(requests[0]), /blocks.summary|边界设计与自主判断/)
+    assert.deepEqual(catalogData(requests[0]), { phases: [], cards: [] })
+    assert.doesNotMatch(catalogPrompt(requests[0]), /publish a matching card|report phases/i)
     assert(requests[0].tools.some(t => t.name === 'nexus_card'))
     assert(requests[0].tools.some(t => t.name === 'nexus_tasks'))
     assert(!requests[0].tools.some(t => ['wait_agent', 'get_subagent_result', 'read', 'write'].includes(t.name)))
     const assignment = requests[0].tools.find(t => t.name === 'subagent').parameters.properties
     assert(assignment.task_id && !assignment.mode && !assignment.isolation)
+    for (const card of [custom, form, progress]) await changes({ saveTemplate: card })
+    await changes({ board })
     const input = join(cwd, 'scope.ts'), file = join(cwd, 'review.cjs')
     await writeFile(input, 'export const scope = 1')
     let rootStep = 0, workerStep = 0, workerRequest, taskId, goalId, beforeReopen
     function coordinator(req) {
       switch (++rootStep) {
-        case 1: return tasks({ action: 'list' })
+        case 1:
+          assert.deepEqual(catalogData(req), { phases: board.phases,
+            cards: [custom, form, progress].map(({ id, name, description }) => ({ id, name, description })) })
+          return tasks({ action: 'list' })
         case 2: return tasks({ action: 'create', revision: latest(agent.id).revision, kind: 'goal', title: 'Check scope' })
         case 3: {
           const { changes, revision } = latest(agent.id)
@@ -172,6 +188,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert(!req.tools.some(t => ['ask_user_question', 'subagent'].includes(t.name)))
           assert.deepEqual(req.tools.find(t => t.name === 'nexus_card').parameters.properties.action.enum, ['list', 'read', 'publish', 'update'])
           assert.match(JSON.stringify(req.messages), /核对当前设置和改动/)
+          assert.match(JSON.stringify(req.messages), /publish a matching card on your task/i)
           assert(!JSON.stringify(req.messages).includes(form.id))
           assert.equal(req.tools.find(t => t.name === 'nexus_tasks').parameters.properties.phase.type, 'string')
           return tasks({ action: 'update', phase: review.name })
@@ -195,7 +212,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
           assert.equal(check.kind, 'foreground')
           assert.equal(check.exitCode, 0, JSON.stringify(check))
           assert.equal(check.sandbox?.mode, 'workspace-write')
-          return call('nexus_card', { action: 'publish', taskId, cardId: 'progress', summary: 'Working' })
+          return call('nexus_card', { action: 'publish', taskId, cardId: progress.id, summary: 'Working' })
         }
         case 9: {
           const { publicationId } = latest(req.sessionId, 'nexus_card')
@@ -233,8 +250,9 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert.equal(rootStep, 9)
     const log = await status(agent.session)
     assert.equal(log.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed')
-    assert.match(JSON.stringify(workerRequest.messages), /Only check review.cjs/)
-    assert.match(JSON.stringify(workerRequest.messages), /Do not create persistent test files/)
+    assert.match(JSON.stringify(workerRequest.messages), /Verify only: Only check review\.cjs/)
+    assert.match(JSON.stringify(workerRequest.messages), /verify temporarily; do not create persistent test files/i)
+    assert.doesNotMatch(JSON.stringify(workerRequest.messages), /do not repeat successful checks/i)
     assert.equal(log.filter(e => e.type === 'user/message' && e.data.source?.kind === 'subagent-settled').length, 1)
     assert(!log.some(e => e.data.source?.kind === 'nexus-format'))
     const results = log.filter(e => e.type === 'tool/result' && e.data.meta?.nexusDelivery === 1)
@@ -270,6 +288,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert(activity.events.every(event => event.agentId === child.id && event.taskId === taskId && event.end >= event.start))
     assert(activity.files.some(item => item.path.endsWith('review.cjs') && item.created && item.kind === 'source'))
     assert.equal(activity.events.at(-1).outcome, 'passed')
+    assert.doesNotMatch(JSON.stringify(activity), /"(?:hints|checks|usage|warning|attempt|repeatCount)":/)
     const metrics = card.blocks.telemetry.data
     assert.deepEqual(metrics.counts, activity.counts)
     assert.deepEqual(metrics.durations, activity.durations)
@@ -277,6 +296,7 @@ export async function verifyExperience({ ctx, adapter, createSession, createUser
     assert.deepEqual(metrics.counts, { 核查范围: 1, 验证改动: 1 })
     assert.equal(metrics.passed, 1)
     assert.equal(metrics.failed + metrics.pending, 0)
+    assert.equal(metrics.warning, false)
     assert(card.work.agents.some(row => row.id === child.id && row.status === 'completed'))
     assert(card.work.tasks.some(row => row.id === taskId && row.status === 'completed'))
     follow('Reopen the review')

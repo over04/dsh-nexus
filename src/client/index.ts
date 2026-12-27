@@ -86,9 +86,7 @@ window.__ModuleLoader__.load({
         if (typeof document === 'undefined' || !document.head) return () => {}
         const style = document.createElement('style')
         style.dataset.nexusStyle = 'true'
-        style.textContent = [css, boardCss, cardsCss, editorCss, decisionCss,
-          '.nexus-board-pane{box-sizing:border-box;min-width:0;height:100%;overflow:auto;overscroll-behavior:contain;padding:14px;color:var(--dsw-alias-label-primary)}',
-        ].join('\n')
+        style.textContent = [css, boardCss, cardsCss, editorCss, decisionCss].join('\n')
         document.head.appendChild(style)
         return () => { style.remove() }
       })

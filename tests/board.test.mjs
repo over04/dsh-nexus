@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { dispatchTask, emptyTaskBook, runTaskCommand, settleTask } from '../src/tasks.ts'
 import { defaultBoard, phaseColor } from '../src/phases.ts'
-import { activityHints } from '../src/verification.ts'
-import { alertText, createTree, selectOwners, taskAlert } from '../src/client/board-tree.ts'
+import { countTasks, findTask, taskPhases } from '../src/client/board-tree.ts'
+import { taskActivity } from '../src/client/task-activity.ts'
 import { boardSources, elapsed, eventCount, projectSession, reopened, roundTime, sessionTime, taskTime, telemetryAt } from '../src/client/board-data.ts'
 import { phaseOrder } from '../src/client/board-charts.ts'
 import { previewData } from '../src/client/editor-data.ts'
@@ -17,9 +17,15 @@ const worker = (id, name) => ({ id, name, status: 'running', startedAt: 200, lab
 function fixture() {
   const actor = { sessionId: 'root', agentId: 'root', now: 50, turn: 1 }
   const goal = runTaskCommand(emptyTaskBook('root'), actor, { action: 'create', title: 'Restore', kind: 'goal', revision: 0 }).book
-  const job = dispatchTask(goal, worker('a', 'Alpha'), 1, undefined, 100)
-  const done = settleTask(job, { id: 'a', status: 'completed', summary: 'Retested' }, 1, 140)
+  let job = runTaskCommand(goal, { ...actor, now: 60 }, { action: 'create', title: 'work', parentId: goal.tasks[0].id, revision: 1 }).book
   const taskId = job.tasks[1].id
+  job = dispatchTask(job, worker('a', 'Alpha'), 1, taskId, 100)
+  const phases = ['查阅资料', '执行检查'].map(name => ({ name, description: name }))
+  for (const [i, phase] of phases.entries()) {
+    job = runTaskCommand(job, { ...actor, agentId: 'a', workerIds: ['a'], phases, now: 105 + i * 5 },
+      { action: 'update', id: taskId, version: 2 + i, phase: phase.name }).book
+  }
+  const done = settleTask(job, { id: 'a', status: 'completed', summary: 'Retested' }, 1, 140)
   const tasks = dispatchTask(done, worker('b', 'Beta'), 2, taskId, 200)
   const events = [{ ...call('a', '执行检查', 110, 125), taskId, turn: 1 },
     { ...call('b', '复核结果', 210), taskId, turn: 2 }, { ...call('root', '查阅资料', 160, 180), turn: 1 },
@@ -28,7 +34,7 @@ function fixture() {
   return { id: 'root', title: 'Sessions', tasks, activity: { coordinatorId: 'root', events, files,
     workers: [{ ...worker('a', 'Alpha'), status: 'completed', startedAt: 100, endedAt: 140 }, worker('b', 'Beta')],
     sampledAt: 225, counts: { 查阅资料: 1, 修改代码: 0, 执行检查: 1, 复核结果: 1 },
-    durations: { 查阅资料: 20, 修改代码: 0, 执行检查: 15, 复核结果: 15 }, passed: 1, failed: 0, pending: 0, warning: false } }
+    durations: { 查阅资料: 20, 修改代码: 0, 执行检查: 15, 复核结果: 15 }, passed: 1, failed: 0, pending: 0 } }
 }
 
 test('one task carries both participants, settled and reopened turns without double-counting runs or groups', () => {
@@ -37,9 +43,18 @@ test('one task carries both participants, settled and reopened turns without dou
   const view = projectSession(source, filter, 'Lead')
   assert.deepEqual([view.total, view.done], [1, 0])
   const [parent] = view.rows, [row] = parent.children
-  assert.deepEqual(row.owners.map(view.name), ['Alpha', 'Beta'])
+  assert.deepEqual(row.owners.map(view.name), ['Lead', 'Alpha', 'Beta'])
   assert.deepEqual(row.rounds.map(r => [r.turn, roundTime(r, 260)]), [[1, 40], [2, 60]])
   assert.equal(row.rounds[1].versions.some(reopened), true)
+  const versions = row.rounds.flatMap(round => round.versions)
+  const dynamic = taskActivity(versions, row.events)
+  assert.deepEqual(dynamic.filter(entry => entry.version.task.version <= 4).map(entry => [entry.version.task.version, entry.changes]), [
+    [4, [{ kind: 'phase', from: '查阅资料', to: '执行检查' }]],
+    [3, [{ kind: 'phase', from: undefined, to: '查阅资料' }]],
+    [2, [{ kind: 'dispatch', ids: ['a'] }]], [1, [{ kind: 'created' }]],
+  ])
+  assert(versions.filter(entry => entry.task.version === 3 || entry.task.version === 4).every(entry => entry.task.status === 'running'))
+  assert.deepEqual(dynamic.flatMap(entry => entry.revisions).sort((a, b) => a.revision - b.revision), versions)
   assert.equal(taskTime(parent, 260), 100)
   assert.equal(sessionTime(source, 260), 210)
   assert.equal(row.events.length, 3)
@@ -66,6 +81,12 @@ test('session, agent and phase filters retain ancestors and scope both the chart
   const scoped = telemetryAt(session.activity, select({ agent: 'a' }).events, 260)
   assert.deepEqual([eventCount(scoped), scoped.passed, scoped.durations.执行检查], [1, 1, 15])
   assert.deepEqual(Object.keys(scoped.durations), Object.keys(scoped.counts))
+  const path = session.activity.files[0].path
+  const changes = [{ at: 115, taskId: session.tasks.tasks[1].id, agentId: 'a', status: 'A' },
+    { at: 211, taskId: session.tasks.tasks[1].id, agentId: 'b', status: 'M' }]
+  session.activity.files = [{ ...session.activity.files[0], agentId: 'b', changes, created: true }]
+  assert.deepEqual(select({ agent: 'a' }).files.map(file => [file.path, file.created, file.changes]), [[path, true, [changes[0]]]])
+  assert.deepEqual(select({ agent: 'b' }).files.map(file => [file.path, file.created, file.changes]), [[path, false, [changes[1]]]])
 })
 
 test('dynamic phases use measured time and extend only the unsampled portion of open calls', () => {
@@ -106,20 +127,12 @@ test('shared tasks show each active agent phase separately and scope them by pha
   const { taskId } = activity.events[1]
   activity.events.push({ ...call('a', '交付检查', 220), taskId, turn: 2 })
   activity.workers[0] = worker('a', 'Alpha')
+  session.config = { ...defaultBoard, phases: ['复核结果', '交付检查'].map(name => ({ name, description: name })) }
   const view = projectSession(session, filter, 'Lead')
-  const labels = []
-  const { Tree } = createTree({ useEffect() {}, useState: value => [value, () => {}], useRef: () => ({}),
-    createElement(type, props, ...children) {
-      if (typeof type === 'function') return type(props)
-      if (props?.className === 'nx-phase-status') {
-        assert.equal(props.style?.color, undefined)
-        labels.push([props.title, children[0].style.backgroundColor])
-      }
-      return props
-    },
-  })
-  Tree({ t: key => en[key], view, sort: '', now: 260, follow: true })
-  assert.deepEqual(labels, [['复核结果 · Beta · 50ms', phaseColor('复核结果')], ['交付检查 · Alpha · 40ms', phaseColor('交付检查')]])
+  const row = view.rows[0].children[0]
+  assert.deepEqual(row.runningPhases.map(({ phase, agentId }) => [phase, view.name(agentId)]), [['复核结果', 'Beta'], ['交付检查', 'Alpha']])
+  assert.deepEqual(taskPhases(row, view), ['复核结果', '交付检查'])
+  assert.deepEqual(taskPhases(row, { ...view, session: { ...session, config: defaultBoard } }), [])
   const select = changes => projectSession(session, { ...filter, ...changes }, 'Lead').rows[0].children[0].runningPhases
   assert.deepEqual(select({ phase: '交付检查' }).map(r => r.agentId), ['a'])
   assert.deepEqual(select({ agent: 'b' }).map(r => r.phase), ['复核结果'])
@@ -128,16 +141,11 @@ test('shared tasks show each active agent phase separately and scope them by pha
 test('concurrency shows a simultaneous peak rather than counting all workers or nested calls in a bucket', () => {
   const events = [call('a', '查阅资料', 0, 100), call('a', '修改代码', 10, 40), call('b', '执行检查', 20, 30), call('c', '查阅资料', 70, 100)]
   events.push({ agentId: 'extra', tool: 'read', start: 0, end: 2000 })
-  const chart = concurrency(events, 100, 0, 1)
+  const chart = concurrency(events, 100, 1)
   assert.equal(chart.peak, 2)
   assert.deepEqual(Object.fromEntries(chart.bars[0].phases), { 修改代码: 1, 执行检查: 1 })
-  const gap = [call('a', '修改代码', 0, 10), call('a', '执行检查', 1000, 1000)]
-  const squeezed = concurrency(gap, 1010, 90, 10)
-  assert.equal(squeezed.saved, 900)
-  assert.equal(squeezed.breaks.length, 1)
-  assert.equal(squeezed.bars.filter(Boolean).length, 2)
-  assert.equal(concurrency(gap, 1010, 0).saved, 0)
-  assert.equal(concurrency([], 1010, 90).peak, 0)
+  assert.deepEqual([chart.start, chart.end], [0, 100])
+  assert.equal(concurrency([], 1010).peak, 0)
 })
 
 test('comparison copies never provide the actionable session data', () => {
@@ -154,41 +162,37 @@ test('comparison copies never provide the actionable session data', () => {
   assert.equal(list[1], remote)
 })
 
-test('owner actions toggle a multi-owner detail or focus one contributor, never both', () => {
-  const row = projectSession(fixture(), filter, 'Lead').rows[0].children[0]
-  const actions = []
-  const act = owners => selectOwners(owners, id => actions.push(id), () => actions.push('toggle'))
-  act(row.owners)
-  act(row.owners)
-  act(row.owners.slice(1))
-  act([])
-  assert.deepEqual(actions, ['toggle', 'toggle', 'b'])
+test('task details resolve the logical task across owners and filters without counting rounds as tasks', () => {
+  const session = fixture()
+  const full = projectSession(session, filter, 'Lead')
+  const view = projectSession(session, { ...filter, agent: 'b' }, 'Lead')
+  const [goal, task] = session.tasks.tasks
+  assert.equal(countTasks(full.rows), 2)
+  assert.equal(findTask(full.rows, goal.id), full.rows[0])
+  assert.deepEqual(findTask(full.rows, task.id).owners, ['root', 'a', 'b'])
+  assert.deepEqual(findTask(view.rows, task.id).owners, ['b'])
+  assert.equal(findTask(full.rows, 'another-session:1'), undefined)
 })
 
-test('verification badges remain independent of phase timing and published cards', () => {
+test('recorded verification outcomes remain independent of phase timing and published cards', () => {
   const session = fixture()
   const { activity } = session
   const first = activity.events.at(-1)
-  const retry = { ...first, attempt: 'repeat', repeatCount: 1, start: 126, end: 130 }
-  const last = { ...retry, repeatCount: 2, start: 131, end: 137 }
-  activity.events = [first, retry, last]
-  activity.passed = 3
-  const history = { events: activity.events, open: new Map(), checks: new Map([['check', last]]) }
-  activity.hints = activityHints(history, { toolMs: 40, verificationMs: 25 }, { ...defaultBoard, streakEnabled: true, testShareEnabled: true })
+  const failed = { ...first, outcome: 'failed', start: 126, end: 130 }
+  const last = { ...first, start: 131, end: 137 }
+  activity.events = [first, failed, last]
+  activity.passed = 2
+  activity.failed = 1
+  activity.counts = {}
+  activity.durations = {}
   const view = projectSession(session, filter, 'Lead')
-  assert.deepEqual(activity.hints.map(hint => alertText(hint, key => zh[key])), ['通过后复跑 2 次', '连续测试 3 次', '测试用时占比 62.5%'])
   assert.equal(session.cards, undefined)
-  const [repeat, streak, ratio] = activity.hints
-  assert.equal(taskAlert(view, [last]), repeat)
-  activity.hints = [streak, ratio]
-  assert.equal(taskAlert(view, [last]), streak)
-  assert.equal(taskAlert(view, [first]), undefined)
-  activity.hints = [ratio]
-  assert.equal(taskAlert(view, view.events), undefined)
+  const telemetry = telemetryAt(activity, view.events, 260)
+  assert.deepEqual([telemetry.passed, telemetry.failed, eventCount(telemetry)], [2, 1, 0])
   delete session.tasks
   const sessionOnly = projectSession(session, filter, 'Lead')
   assert.equal(sessionOnly.rows.length, 0)
-  assert.equal(alertText(ratio, key => en[key]), 'Testing time: 62.5%')
+  assert.deepEqual(sessionOnly.events, [first, failed, last])
 })
 
 test('cross-turn settlement preserves the event turn without billing the same dispatch twice', () => {
@@ -204,13 +208,13 @@ test('cross-turn settlement preserves the event turn without billing the same di
   assert.equal(taskTime(phase.rows[0], 500), 45)
 })
 
-test('compressed ticks and hover timestamps map back to real call times, including instantaneous calls', () => {
+test('timeline keeps idle gaps on the real axis and shows instantaneous events', () => {
   const calls = [call('a', '查阅资料', 0, 2000), call('b', '修改代码', 12000, 13000)]
-  const chart = concurrency(calls, 14000, 1000, 8)
-  assert.deepEqual(chart.ticks, [0, 1000, 2000, 12000, 13000])
-  assert.equal(chart.bars[7].at, 12500)
-  assert.equal(chart.bars[4], undefined)
-  const pulse = concurrency([call('a', '执行检查', 100, 100), call('b', '执行检查', 200, 240)], 250, 0, 7)
+  const chart = concurrency(calls, 14000, 8)
+  assert.deepEqual(chart.ticks, [0, 3250, 6500, 9750, 13000])
+  assert.equal(chart.bars[7].at, 12000)
+  assert.deepEqual(chart.bars.slice(2, 7), Array(5).fill(undefined))
+  const pulse = concurrency([call('a', '执行检查', 100, 100), call('b', '执行检查', 200, 240)], 250, 7)
   assert.deepEqual(pulse.bars.map(bar => bar?.count ?? 0), [1, 0, 0, 0, 0, 1, 1])
 })
 

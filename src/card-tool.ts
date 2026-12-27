@@ -32,13 +32,13 @@ export function cardTool(dispatch: Dispatch, worker = false): Tool {
   const string = { type: 'string' }
   return {
     name: 'nexus_card', host: 'independent',
-    description: 'Choose cards by description. Read a card for its fields. Publish or replace your own task cards with factual content; measured fields are supplied automatically.' +
-      (worker ? '' : ' Ask for unresolved choices with an interactive card, or deliver a display card as the final answer. Never request system permissions.'),
+    description: 'List cards, read fields, or publish and update your task cards. Measured fields are automatic.' +
+      (worker ? '' : ' Never use cards to request system permissions.'),
     parameters: { type: 'object', required: ['action'], additionalProperties: false, properties: {
       action: { type: 'string', enum: actions },
-      cardId: { ...string, description: 'Catalog ID. Required except for list and update.' },
-      taskId: { ...string, description: 'Required for publish. With list, show your publications for this task.' },
-      publicationId: { ...string, description: 'Update: ID returned by publish. Send all replacement fields.' },
+      cardId: { ...string, description: 'Configured card ID. Required except for list and update.' },
+      taskId: { ...string, description: 'Required to publish; with list, show your publications for the task.' },
+      publicationId: { ...string, description: 'Update: published ID; send all replacement fields.' },
       title: string, summary: string, reason: string, sections: sectionSchema,
       ...(!worker && { decision: decisionSchema }),
     } },

@@ -33,7 +33,7 @@ const properties = {
 export function taskTool(execute: Execute): Tool {
   return {
     name: 'nexus_tasks', host: 'independent',
-    description: 'Track session goals and tasks. List before versioned edits and reread on conflicts. Only the coordinator manages goals and owners. Workers edit their assigned branches.',
+    description: 'Track goals and tasks. List before versioned edits; reread on conflict. Coordinators manage goals and owners; workers edit assigned branches.',
     parameters: { type: 'object', properties, required: ['action'], additionalProperties: false },
     isConcurrencySafe: () => false,
     output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: String(value) }] },

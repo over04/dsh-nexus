@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Nexus · Coordinator",
-    "description": "Nexus delegates work, tracks tasks across sessions and presents decisions and results using customizable cards."
+    "description": "Nexus delegates work and shows task activity, agents and files across sessions. Use configured cards for decisions and results."
   }
 }

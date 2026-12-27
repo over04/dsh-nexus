@@ -1,18 +1,19 @@
 import { activityLimits, fileKind, isActivity } from './activity.ts'
-import type { Activity, ActivityCheck, ActivityEvent, ActivityFile, ActivityWorker } from './activity.ts'
+import type { Activity, ActivityEvent, ActivityFile, ActivityWorker, FileStatus } from './activity.ts'
+import { normalPath, pathKey } from './file-path.ts'
 import type { Agent } from './host.ts'
 import { defaultBoard, isBoardConfig, isPhaseName } from './phases.ts'
 import type { TaskBook } from './tasks.ts'
 import type { BoardConfig } from './phases.ts'
-import { activityHints, beginCall, changedFile, finishCheck } from './verification.ts'
-import type { OpenCall } from './verification.ts'
+
+interface OpenCall { event: ActivityEvent; masked?: boolean }
 
 interface Run {
   readonly agent?: Agent
   readonly name: string
   readonly token: symbol
   readonly arguments: unknown
-  readonly host?: { readonly id: string; readonly cwd: string }
+  readonly host?: { readonly cwd: string }
 }
 
 export interface MonitorHost {
@@ -119,13 +120,12 @@ function newSession(saved?: Activity) {
   return {
     startedAt: saved?.startedAt ?? events[0]?.start ?? Date.now(), truncated: !!saved?.truncated,
     turns: (saved?.turns ?? []).map(turn => ({ ...turn })), events, workers,
-    files: new Map<string, ActivityFile>(files.map(file => [file.path, { ...file }])),
+    files: new Map<string, ActivityFile>(files.map(file => [file.path, structuredClone(file)])),
+    fileChanges: files.reduce((sum, file) => sum + (file.changes?.length ?? 0), 0),
     pathChars: files.reduce((sum, file) => sum + file.path.length, 0),
-    checks: new Map<string, ActivityCheck>((saved?.checks ?? []).map(check => [check.key, { ...check }])),
     open: new Map<symbol | string, OpenCall>(),
     active: new Map<string, ActivityEvent & { phase: string }>(),
     counts: { ...saved?.counts }, durations: { ...saved?.durations },
-    usage: { toolMs: saved?.usage?.toolMs ?? 0, verificationMs: saved?.usage?.verificationMs ?? 0 },
     passed: saved?.passed ?? 0, failed: saved?.failed ?? 0, pending: saved?.pending ?? 0,
   }
 }
@@ -149,26 +149,45 @@ function closePhase(session: Session, agentId: string, at: number) {
   return true
 }
 
-function addUsage(usage: Session['usage'], event: ActivityEvent, end: number) {
-  const elapsed = Math.max(0, end - event.start)
-  usage.toolMs += elapsed
-  if (event.verification) usage.verificationMs += elapsed
-}
-
-function addFile(session: Session, call: OpenCall, path: unknown, created: boolean) {
+function addFile(session: Session, call: OpenCall, path: unknown, status?: FileStatus, cwd?: string, created = status === 'A') {
   if (typeof path !== 'string' || !path || /[\x00-\x1f\x7f]/.test(path)) return
   const { agentId, taskId } = call.event
-  const kind = fileKind(path)
-  changedFile(session, call, path, kind)
-  const existing = session.files.get(path)
+  const actual = cwd ? normalPath(path, cwd) : path
+  const key = pathKey(normalPath(actual))
+  const kind = fileKind(actual)
+  let existing = session.files.get(key)
   if (!existing) {
-    if (session.files.size >= maxFiles || path.length > 4096 || session.pathChars + path.length > maxPathChars) {
+    if (session.files.size >= maxFiles || actual.length > 4096 || session.pathChars + actual.length > maxPathChars) {
       session.truncated = true
       return
     }
-    session.pathChars += path.length
+    session.pathChars += actual.length
   }
-  session.files.set(path, { path, created: created || !!existing?.created, agentId, kind, ...(taskId ? { taskId } : {}) })
+  let changes = existing?.changes ?? []
+  if (changes.length >= activityLimits.changesPerFile) {
+    changes = changes.slice(1)
+    session.fileChanges--
+    session.truncated = true
+  } else if (session.fileChanges >= activityLimits.fileChanges) {
+    let oldest: [string, ActivityFile] | undefined
+    for (const item of session.files) {
+      const first = item[1].changes?.[0]
+      if (first && (!oldest || first.at < oldest[1].changes![0].at)) oldest = item
+    }
+    if (oldest) {
+      const [oldKey, file] = oldest
+      const { changes: history, ...old } = file
+      const remaining = history!.slice(1)
+      session.files.set(oldKey, remaining.length ? { ...old, changes: remaining } : old)
+      if (oldKey === key) { existing = session.files.get(key); changes = remaining }
+      session.fileChanges--
+      session.truncated = true
+    }
+  }
+  const change = { at: Date.now(), agentId, ...(taskId ? { taskId } : {}), ...(status ? { status } : {}) }
+  session.files.set(key, { path: existing?.path ?? actual, created: created || !!existing?.created, kind,
+    agentId, ...(taskId ? { taskId } : {}), changes: [...changes, change] })
+  session.fileChanges++
 }
 
 // `changes` holds only committed effects, even for a move whose source removal failed.
@@ -180,7 +199,10 @@ function patchOutcome(session: Session, call: OpenCall, value: unknown): Outcome
     if (!record(op) || !(op.status === 'completed' || (op.status === 'failed' && op.kind === 'move')) || !Array.isArray(op.changes)) continue
     for (const change of op.changes) {
       if (!record(change) || change.before === change.after) continue
-      addFile(session, call, change.path, op.kind === 'add' && change.before === null && typeof change.after === 'string')
+      const status = change.before === null && typeof change.after === 'string' ? 'A'
+        : typeof change.before === 'string' && change.after === null ? 'D'
+        : typeof change.before === 'string' && typeof change.after === 'string' ? 'M' : undefined
+      addFile(session, call, change.path, status, undefined, op.kind === 'add' && status === 'A')
     }
   }
   return complete ? 'passed' : 'failed'
@@ -203,10 +225,12 @@ function toolOutcome(session: Session, call: OpenCall, run: Run, result: unknown
   }
   if (tool === 'apply_patch') return patchOutcome(session, call, value)
   if ((tool === 'write' || tool === 'edit') && record(value) && value.before !== value.after) {
-    addFile(session, call, value.path, tool === 'write' && value.operation === 'create')
+    addFile(session, call, value.path, tool === 'write' && value.operation === 'create' ? 'A' : 'M')
   }
   if (tool === 'str_replace_editor' && record(run.arguments) && run.arguments.command !== 'view') {
-    addFile(session, call, run.arguments.path, run.arguments.command === 'create')
+    const command = run.arguments.command
+    const status = command === 'create' ? 'A' : command === 'str_replace' || command === 'insert' ? 'M' : undefined
+    addFile(session, call, run.arguments.path, status, run.host?.cwd ?? run.agent?.session?.header?.cwd)
   }
   return 'passed'
 }
@@ -216,8 +240,6 @@ function finish(session: Session, key: symbol | string, call: OpenCall, outcome:
   const event = call.event
   event.end = Math.max(event.start, end)
   event.outcome = outcome
-  addUsage(session.usage, event, event.end)
-  finishCheck(session, call)
   if (event.verification && outcome !== 'unknown') {
     session[outcome]++
     session.pending--
@@ -234,22 +256,14 @@ function project(coordinatorId: string, session: Session, workers: ActivityWorke
     counts[name] = count
     durations[name] = session.durations[name]
   }
-  const usage = { ...session.usage }
-  const unconfirmed = new Set<string>()
-  for (const { event, key } of session.open.values()) {
-    addUsage(usage, event, sampledAt)
-    if (key) unconfirmed.add(key)
-  }
   for (const event of session.active.values()) durations[event.phase] += Math.max(0, sampledAt - event.start)
-  const hints = activityHints(session, usage, board)
   const roster = new Map(session.workers.map(worker => [worker.id, worker]))
   for (const worker of workers) roster.set(worker.id, worker)
   return {
-    coordinatorId, sampledAt, startedAt: session.startedAt, counts, durations, usage,
-    hints, warning: hints.length > 0, passed: session.passed, failed: session.failed, pending: session.pending,
+    coordinatorId, sampledAt, startedAt: session.startedAt, counts, durations,
+    passed: session.passed, failed: session.failed, pending: session.pending,
     turns: session.turns.map(turn => ({ ...turn })), events: session.events.map(event => ({ ...event })),
-    files: Array.from(session.files.values(), file => ({ ...file })),
-    checks: [...session.checks.values()].filter(check => !unconfirmed.has(check.key)).map(check => ({ ...check })),
+    files: Array.from(session.files.values(), file => structuredClone(file)),
     workers: [...roster.values()].slice(-maxWorkers).map(({ id, name, label: title, status, startedAt, endedAt }) => ({
       id, name: label(name), label: label(title), status, startedAt, ...(endedAt === undefined ? {} : { endedAt }),
     })),
@@ -360,7 +374,6 @@ export function createMonitor(
     if (!agent || typeof token !== 'symbol' || run.name === 'run_code') return next()
     const id = locate(agent)
     if (!id) return next()
-    const board = boardFor(id)
     const args = record(run.arguments) ? run.arguments : {}
     const action = observation(run.name, args)
     if (!action) return next()
@@ -380,8 +393,7 @@ export function createMonitor(
       const task = session.active.get(agent.id)?.taskId ?? taskOf?.(agent)
       if (task) event.taskId = task
     } catch { /* No attribution is better than an ambiguous task. */ }
-    session.open.set(token, beginCall(session, event, masked, board, args, run.host?.id ?? '',
-      run.host?.cwd ?? agent.session?.header?.cwd ?? ''))
+    session.open.set(token, { event, masked })
     appendEvent(session, event)
     if (event.verification) session.pending++
     notify(id)

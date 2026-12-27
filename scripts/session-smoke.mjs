@@ -22,7 +22,7 @@ function checkSnapshot(message, version) {
   assert.equal(sections.get('smoke:optional'), `optional:${version}`)
   assert.equal(sections.get('smoke:required'), `required:${version}`)
   assert.deepEqual([...sections.keys()].filter(key => key.startsWith('nexus:')), ['nexus:dispatch-limit', 'nexus:catalog'])
-  assert.match(sections.get('nexus:catalog'), /nexus_card/)
+  assert.deepEqual(JSON.parse(sections.get('nexus:catalog').split('\n').at(-1)), { phases: [], cards: [] })
   assert.match(sections.get('nexus:dispatch-limit'), /unlimited/)
   assert(!message.content.some(b => b.text?.includes('Worker ledger:')))
 }
@@ -144,14 +144,14 @@ export async function verifyCommunication({ ctx, adapter, createSession, createU
     assert.equal(new Set(notices(last).map(m => m.id)).size, 4)
     assert.equal(notices(last).filter(m => m.source.senderSessionId === starts[2]).length, 2)
     assert(!last.messages.some(m => m.source?.kind === 'agent-message'))
-    assert.match(JSON.stringify(last.messages), /end your turn.*completion notices.*do not poll/i)
+    assert.match(JSON.stringify(last.messages), /completion notice.*assignment once.*end your turn.*do not poll/i)
     assert(contains(workerRequests.findLast(r => r.sessionId === starts[1]).messages, 'Check field A'))
     assert(contains(workerRequests.at(-1).messages, 'Choose A'))
     for (const req of workerRequests) {
       const messages = JSON.stringify(req.messages)
       assert.doesNotMatch(messages, /When you finish, use send_message|Send the user a 1–2 sentence update/)
-      assert.match(messages, /active peers.*report blockers and decisions only to the coordinator/i)
-      assert.match(messages, /nexus_tasks.*assigned branch only/)
+      assert.match(messages, /active peers.*blockers and decisions to your coordinator in your final reply/i)
+      assert.match(messages, /work only on your assigned branch.*supplied task ID for updates/i)
       assert(req.tools.some(t => t.name === 'nexus_tasks'))
     }
     const control = await createSession(ctx, 'communication-control', 'standard')
@@ -212,13 +212,13 @@ async function runWorker(ctx, agent, s, active) {
     for (const req of seen(id)) {
       assert.equal(contexts(req).length, 1)
       checkSnapshot(contexts(req)[0], initial)
-      const persona = req.messages.filter(m => m.role === 'system').flatMap(m => m.content).find(b => b.text?.includes('You are Nexus'))
+      const persona = req.messages.filter(m => m.role === 'system').flatMap(m => m.content).find(b => /nexus_tasks.*task_id/.test(b.text ?? ''))
       assert(persona)
-      assert.match(persona.text, /end your turn.*completion notices.*do not poll/i)
+      assert.match(persona.text, /completion notice.*assignment once.*end your turn.*do not poll/i)
     }
     const worker = seen(info.id)[0]
     const collaboration = contexts(worker)[0].source.sections.find(s => s.name === 'nexus:collaboration')
-    assert.match(collaboration.text, /nexus_tasks.*assigned branch only/)
+    assert.match(collaboration.text, /work only on your assigned branch.*supplied task ID for updates/i)
     for (const name of ['write', 'edit', 'nexus_tasks', 'nexus_card']) assert(worker.tools.some(t => t.name === name), name)
     assert(!worker.tools.some(t => ['ask_user_question', 'subagent'].includes(t.name)))
     const notice = notices(seen(id)[2])
@@ -356,7 +356,7 @@ async function verifyDispatchLimit(ctx, agent, s) {
   assert.equal(s.seen(agent.id).length, 0)
   await s.send(agent, 'Budget start')
   assert.match(read().get('nexus:dispatch-limit'), /: 1[.]/)
-  assert.match(read().get('nexus:dispatch-balance'), /Used: 0; remaining: 1/)
+  assert.equal(read().get('nexus:dispatch-balance'), 'New-worker slots left: 1.')
   const signal = new AbortController().signal
   const settled = Promise.withResolvers()
   const off = ctx.on('subagent/end', info => { if (info.parentSessionId === agent.id) settled.resolve() })
@@ -375,7 +375,7 @@ async function verifyDispatchLimit(ctx, agent, s) {
   assert.equal(agent.status, 'idle')
   assert.equal(snapshots(await s.send(agent, 'Read edited budget')).length, 2)
   assert.match(read().get('nexus:dispatch-limit'), /: 3[.]/)
-  assert.match(read().get('nexus:dispatch-balance'), /Used: 1; remaining: 2/)
+  assert.equal(read().get('nexus:dispatch-balance'), 'New-worker slots left: 2.')
   assert.equal(snapshots(await s.send(agent, 'Same limit')).length, 2)
   assert.equal(await update(null), 1)
   assert.equal(snapshots(await s.send(agent, 'Unlimited again')).length, 3)

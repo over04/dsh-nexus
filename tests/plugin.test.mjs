@@ -25,9 +25,12 @@ test('跨代工具入口仅挂载于 Nexus 预设，不改变宿主默认工具�
   assert.deepEqual(roots, [{ id: 'nexus-tools', name: 'dsh-nexus/tools' }])
   const { prefix } = plugins.find(row => row.id === 'persona').config
   assert.match(prefix, /nexus_tasks.*task_id/i)
-  assert.match(prefix, /nexus_card ask.*group related questions.*reuse confirmed choices/i)
-  assert.match(prefix, /end your turn.*completion notices.*do not poll/i)
-  assert.match(prefix, /plain text.*nexus_card deliver/i)
+  assert.match(prefix, /reuse|reusing/i)
+  assert.match(prefix, /idle agents.*nexus_tasks assign.*send_message.*task ID/i)
+  assert.match(prefix, /do not spawn without slots/i)
+  assert.match(prefix, /completion notice.*assignment once.*end your turn.*do not poll/i)
+  assert.match(prefix, /matching configured card.*interactive for decisions.*display for delivery.*otherwise use text/i)
+  assert.match(prefix, /group related decisions.*reuse confirmed answers/i)
 })
 
 test('主代理开放协调、决策和交付工具，条件选模不变，子代理不参与用户决策', () => {
@@ -94,14 +97,14 @@ test('派遣仅接收业务字段，转发任务标识、选模和按需验证�
   const limit = contexts.get('nexus:dispatch-limit'), balance = contexts.get('nexus:dispatch-balance')
   assert.equal(limit.required, true)
   assert.match(limit.text({ session: run.agent }), /: 3[.]/)
-  assert.equal(balance.text({ session: run.agent }), 'Used: 2; remaining: 1.')
+  assert.equal(balance.text({ session: run.agent }), 'New-worker slots left: 1.')
   assert.deepEqual([...tools.keys()].sort(), ['list_subagent_models', 'nexus_card', 'nexus_tasks', 'subagent'])
   assert.deepEqual(JSON.parse(await tools.get('nexus_tasks').execute({ action: 'list' }, run)), {
     agent: 'parent', action: 'list',
   })
-  assert.match(tools.get('subagent').description, /completion arrives automatically.*end your turn/i)
+  assert.match(tools.get('subagent').description, /new worker/i)
   const fields = tools.get('subagent').parameters.properties
-  assert.match(fields.prompt.description, /constraints, known findings and acceptance criteria/)
+  assert.match(fields.prompt.description, /constraints and acceptance criteria/i)
   assert.deepEqual(Object.keys(fields).sort(), ['description', 'model', 'name', 'persistent_tests', 'prompt', 'provider', 'reasoning_effort', 'task_id', 'verification'])
   assert.deepEqual(Object.keys(tools.get('subagent').output.schema.properties).sort(), ['kind', 'name', 'remaining'])
   assert.match(limit.text({ session: { id: 'other' } }), /unlimited/)
@@ -354,14 +357,14 @@ test('原生并行派遣只转发模型、深度、验证和指令，保留任�
   assert.equal(one.payload.maxDepth, 2)
   assert.equal(one.payload.parent, h.agent)
   assert.equal(one.payload.delivery, 'parent')
-  assert.match(one.payload.prompt[0].text, /Check this.*temporary verification/s)
+  assert.match(one.payload.prompt[0].text, /Verify only: Check this.*verify temporarily; do not create persistent test files/is)
   assert.equal(two.payload.prompt[0].text, 'Check')
   assert.deepEqual([...one.tools.keys()], ['nexus_tasks', 'nexus_card'])
   assert.deepEqual(one.tools.get('nexus_card').parameters.properties.action.enum, ['list', 'read', 'publish', 'update'])
   const catalog = one.prompts.get('nexus:collaboration').text()
-  assert.match(catalog, /nexus_tasks.*nexus_card/s)
-  assert.match(catalog, /任务进度/)
-  assert.doesNotMatch(catalog, /方案选择|blocks.summary/)
+  assert.match(catalog, /assigned branch.*task ID/i)
+  assert.deepEqual(JSON.parse(catalog.split('\n').at(-1)), { phases: [], cards: [] })
+  assert.doesNotMatch(catalog, /publish a matching card|report phases/i)
   assert.deepEqual([...one.masks], [{ deny: coordinatorOnlyTools }])
   for (const name of coordinatorOnlyTools) assert.match(one.guard(name), /coordinator/)
   for (const name of ['read', 'edit', 'bash', 'run_code', 'nexus_tasks', 'plugin_manager', 'schedule_list']) {

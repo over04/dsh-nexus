@@ -1,13 +1,13 @@
+import type { SyntheticEvent } from 'react'
 import type { ActivityEvent, Telemetry } from '../activity.ts'
 import { defaultBoard, phaseColor } from '../phases.ts'
 import type { BoardConfig } from '../phases.ts'
-import { elapsed, share } from './board-data.ts'
 import { concurrency } from './board-timeline.ts'
 import type { Translate } from './models.ts'
 
 export const tones = {
   active: 'var(--dsw-alias-state-business-primary)', done: 'var(--dsw-alias-state-success-primary)',
-  test: 'var(--dsw-alias-state-warn-primary)', muted: 'var(--dsw-alias-label-secondary)',
+  muted: 'var(--dsw-alias-label-secondary)',
 }
 
 export function clock(timestamp: number) {
@@ -15,20 +15,15 @@ export function clock(timestamp: number) {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
 }
 
-export function phaseOrder(data: Telemetry, config: BoardConfig = defaultBoard) {
+export function phaseOrder(data: Pick<Telemetry, 'counts'>, config: BoardConfig = defaultBoard) {
   if (!config.phases.length) return []
   const names = new Set([...config.phases.map(p => p.name), ...Object.keys(data.counts)])
   return [...names].filter(name => data.counts[name] > 0)
 }
 
-interface ChartProps {
-  t: Translate; phases: string[]; data: Telemetry; events: ActivityEvent[]; now: number
-  idleGapMs: number; phase: string; choosePhase(name: string): void
-}
-
 export function createCharts(React: typeof import('react')) {
   const h = React.createElement
-  function ring(phases: string[], data: Telemetry) {
+  function ring(phases: string[], data: Pick<Telemetry, 'durations'>) {
     if (!phases.length) return null
     const total = Object.values(data.durations).reduce((sum, value) => sum + value, 0)
     let offset = 0
@@ -42,37 +37,27 @@ export function createCharts(React: typeof import('react')) {
       }))
   }
 
-  function Summary({ t, phases, data, events, now, idleGapMs, phase, choosePhase }: ChartProps) {
-    const total = Object.values(data.durations).reduce((sum, value) => sum + value, 0)
-    const timeline = React.useMemo(() => concurrency(events, now, idleGapMs), [events, now, idleGapMs])
-    const { bars, breaks, start, end, saved, peak } = timeline
-    const description = [t('boardPeak'), peak, clock(start), '–', clock(end)].join(' ')
-    return h('div', { className: 'nexus-board-insights' },
-      h('div', { className: 'nx-distribution' },
-        h('div', { className: 'nx-doughnut' }, ring(phases, data), t('boardWork'), h('strong', null, elapsed(total))),
-        h('div', { className: 'nx-legend' }, phases.map(name => {
-          const time = data.durations[name] ?? 0
-          return h('button', { type: 'button', key: name, className: 'nx-plain', 'aria-pressed': phase === name,
-            onClick: () => choosePhase(phase === name ? '' : name) },
-          h('span', { className: 'nexus-truncate', title: name }, h('i', { className: 'nx-dot', style: { backgroundColor: phaseColor(name) } }), name),
-          h('span', null, elapsed(time)), h('span', null, share(time, total)))
-        }))),
-      peak > 0 && h('div', { className: 'nx-timeline' },
-        h('div', { className: 'nx-inline' }, h('strong', null, t('boardTimeline')), h('span', null, t('boardPeak')),
-          saved > 0 && h('span', { className: 'nx-pill' }, t('boardSaved').replace('{n}', elapsed(saved)))),
-        h('div', { className: 'nx-chart', role: 'img', 'aria-label': description },
-          h('span', { className: 'nx-axis-y' }, h('span', null, peak), h('span', null, 0)),
-          h('div', { className: 'nx-bars' }, bars.map((bar, index) => {
-            if (!bar) return h('span', { key: index })
-            const labels = [...bar.phases].map(([name, count]) => `${name} ${count}`)
-            return h('span', { key: index, title: [clock(bar.at), ...labels].join(' · ') },
-              phases.map(name => {
-                const count = bar.phases.get(name) ?? 0
-                return count > 0 && h('i', { key: name, style: { height: `${100 * count / peak}%`, backgroundColor: phaseColor(name) } })
-              }))
-          }), breaks.map(gap => h('i', { key: gap.start, className: 'nx-break', style: { left: `${gap.position}%` },
-            title: `${clock(gap.start)} – ${clock(gap.end)}` }, '//')))),
-        h('div', { className: 'nx-axis-x' }, timeline.ticks.map((at, i) => h('span', { key: i }, clock(at))))))
+  type TimelineProps = { t: Translate; events: ActivityEvent[]; now: number }
+  function TimelineBody({ t, events, now }: TimelineProps) {
+    const { bars, ticks, start, end, peak } = React.useMemo(() => concurrency(events, now), [events, now])
+    if (!peak) return null
+    const points = bars.map((bar, i) => {
+      const active = bar && [...bar.phases.values()].reduce((sum, count) => sum + count, 0)
+      return `${(i * 100 / Math.max(1, bars.length - 1)).toFixed(2)},${(24 - 22 * (active ?? 0) / peak).toFixed(2)}`
+    }).join(' ')
+    const label = `${t('boardPeak')} ${peak} · ${clock(start)} – ${clock(end)}`
+    return h('div', { className: 'nx-time-chart' },
+      h('svg', { viewBox: '0 0 100 26', preserveAspectRatio: 'none', role: 'img', 'aria-label': label },
+        h('polyline', { points, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, vectorEffect: 'non-scaling-stroke' })),
+      h('div', { className: 'nx-time-axis', 'aria-hidden': true }, ticks.map((time, i) => h('span', { key: i }, clock(time)))),
+      h('p', null, t('boardPeak'), ' ', peak))
   }
-  return { ring, Summary }
+
+  function Timeline(props: TimelineProps) {
+    const [open, setOpen] = React.useState(false)
+    if (!props.events.some(event => event.phase)) return null
+    return h('details', { className: 'nx-session-timeline', onToggle: (e: SyntheticEvent<HTMLDetailsElement>) => setOpen(e.currentTarget.open) },
+      h('summary', null, props.t('boardTimeline')), open && h(TimelineBody, props))
+  }
+  return { ring, Timeline }
 }

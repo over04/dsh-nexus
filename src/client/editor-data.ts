@@ -37,7 +37,7 @@ function copyNodes(rows: CardNode[], ids: Map<string, string>): CardNode[] {
 }
 
 export function newTemplate(t: Translate, source?: Template, mode: Template['mode'] = 'display'): Template {
-  const id = randomId('custom')
+  const id = randomId('card')
   const name = source ? t('tplCopyName').replace('{name}', () => source.name.slice(0, 54)) : t('tplUntitled')
   if (source) {
     const sections = source.sections.map(row => ({ ...row, id: randomId('section') }))

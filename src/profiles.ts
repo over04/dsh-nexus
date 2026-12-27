@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { isBoardConfig } from './phases.ts'
+import { isBoardConfig, stripRetiredBoardSettings } from './phases.ts'
 import type { BoardConfig } from './phases.ts'
 import type { Template } from './reply.ts'
 import {
@@ -8,7 +8,7 @@ import {
   parseGlobalDefaults, profileById, upsertTemplate, validTemplates,
 } from './shared.ts'
 import type { Choice, GlobalDefaults, Preset, Profile, ProfileLibrary } from './shared.ts'
-import { builtins, isTemplate } from './templates.ts'
+import { isTemplate } from './templates.ts'
 
 export const id = z.string().min(1).max(1024)
 export const effort = z.string().max(64)
@@ -19,14 +19,15 @@ export const routes = z.array(route).refine(items => !items.some((item, i) => co
 const revision = z.int().nonnegative()
 export const dispatchValue = z.int().nonnegative()
 export const board = z.custom<BoardConfig>(isBoardConfig)
+export const storedBoard = z.preprocess(stripRetiredBoardSettings, board)
 const profileName = z.string().trim().min(1).max(maxProfileName).regex(/^[^\u0000-\u001f\u007f]+$/)
 const profile = z.strictObject({
   id, name: profileName.or(z.literal('')), preset: id, models: routes, modelSettings: z.array(setting).optional(),
-  dispatchLimit: dispatchValue.optional(), board: board.optional(),
+  dispatchLimit: dispatchValue.optional(), board: storedBoard.optional(),
   followParent: z.boolean().optional(), reasoningEffort: id.max(64).optional(),
 })
 const library = z.strictObject({
-  revision, defaultId: id, profiles: z.array(profile).min(1), templates: z.custom<Template[]>(validTemplates).optional(),
+  revision, defaultId: id, profiles: z.array(profile).min(1), templates: z.custom<Template[]>(validTemplates).default([]),
 }).refine(book => !!profileById(book) && new Set(book.profiles.map(p => p.id)).size === book.profiles.length)
 export const storedSettings = z.union([library, profile.omit({ id: true, name: true })])
 const action = z.discriminatedUnion('kind', [
@@ -40,8 +41,8 @@ export const mutation = z.strictObject({
   sessionId: id.optional(), revision, libraryRevision: revision.optional(), profileId: id.optional(),
   profile: action.optional(), preset: id.optional(), models: routes.optional(), setting: setting.optional(),
   board: board.optional(),
-  saveTemplate: z.custom<Template>(t => isTemplate(t) && !builtins.some(b => b.id === t.id)).optional(),
-  deleteTemplate: id.refine(value => !builtins.some(b => b.id === value)).optional(),
+  saveTemplate: z.custom<Template>(isTemplate).optional(),
+  deleteTemplate: id.optional(),
   dispatchLimit: dispatchValue.nullish(),
   followParent: z.boolean().optional(), reasoningEffort: effort.optional(),
 }).refine(v => {
@@ -62,7 +63,7 @@ export function readLibrary(raw: string | null, presets: Preset[]): ProfileLibra
   }
   const defaults = parseGlobalDefaults(raw)
   const { preset } = initialChoice(defaults, presets, defaults.models)
-  return { revision: 0, defaultId: initialProfileId, profiles: [{ ...defaults, id: initialProfileId, name: '', preset }] }
+  return { revision: 0, defaultId: initialProfileId, profiles: [{ ...defaults, id: initialProfileId, name: '', preset }], templates: [] }
 }
 
 interface Update { library: ProfileLibrary; profileId: string; config: GlobalDefaults }

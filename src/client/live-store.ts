@@ -15,8 +15,9 @@ interface Update extends Omit<BoardSession, 'id' | 'title'> {
 interface View { update?: Update; error?: boolean }
 const initial: View = {}
 
-function validData({ activity, tasks, config, cards, pendingDecision }: Record<string, unknown>, id: string) {
+function validData({ activity, tasks, config, cards, cwd, pendingDecision }: Record<string, unknown>, id: string) {
   return isActivity(activity) && (activity.coordinatorId === undefined || activity.coordinatorId === id)
+    && (cwd === undefined || (typeof cwd === 'string' && cwd.length > 0 && cwd.length <= 4096 && !/[\x00-\x1f\x7f]/.test(cwd)))
     && (pendingDecision === undefined || typeof pendingDecision === 'boolean')
     && (tasks === undefined || (isTaskBook(tasks) && tasks.sessionId === id))
     && (config === undefined || isBoardConfig(config))

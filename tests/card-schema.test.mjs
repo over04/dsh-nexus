@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { phaseColor } from '../src/phases.ts'
-import { builtins, bindingsFor, isTemplate, getTemplate, validateFields } from '../src/templates.ts'
+import { bindingsFor, isTemplate, getTemplate, validateFields } from '../src/templates.ts'
 import { valueAt, visible } from '../src/card-schema.ts'
 import { createCardView } from '../src/client/card-view.ts'
 import { createCard, createWorkCard, zh } from '../src/client/cards.ts'
@@ -9,19 +9,30 @@ import { collectAnswer, zh as decisionZh } from '../src/client/decision.ts'
 
 const work = (...ui) => ({ id: 'overview', mode: 'display', name: '进度', description: '说明进度', sections: [], ui })
 const label = { id: 'title', type: 'heading', bind: 'title' }
-const base = getTemplate('decision')
+const base = { id: 'scope-confirmation', mode: 'interactive', name: '确认范围', description: '确认检查范围', sections: [], ui: [
+  { id: 'pick', type: 'choices', bind: 'options', event: 'select', required: true },
+  { id: 'note', type: 'input', bind: 'note', event: 'note' },
+  { id: 'send', type: 'submit', event: 'confirm' },
+] }
 const extra = (...controls) => ({ ...base, ui: [...base.ui, ...controls] })
 const options = [{ label: 'A', description: '方案一', impact: [], recommended: true },
   { label: 'B', description: '方案二', impact: [] }, { label: 'C', description: '方案三', impact: [], excluded: '未启用' }]
 
 test('按卡片 ID 精确读取定义，介绍必填且没有默认卡片', () => {
-  for (const t of builtins) assert(isTemplate(t), t.id)
-  const view = work(label)
-  assert.equal(getTemplate(view.id, [view]), view)
-  assert.throws(() => getTemplate('missing'), /Unknown card/)
+  const view = { ...work(label), id: 'development' }
+  for (const card of [view, base]) {
+    assert(isTemplate(card))
+    assert.throws(() => getTemplate(card.id, []), /Unknown card/)
+    assert.equal(getTemplate(card.id, [base, view]), card)
+  }
+  for (const id of ['Development', 'missing']) assert.throws(() => getTemplate(id, [view]), /Unknown card/)
   for (const description of [undefined, '', '  ', 'a'.repeat(1001)]) assert(!isTemplate({ ...view, description }))
-  assert(!isTemplate({ ...view, moment: 'progress' }))
-  assert(bindingsFor(getTemplate('development'), 'files').includes('blocks.files'))
+  for (const extra of [{ moment: 'progress' }, { source: 'user' }, { builtin: false }]) {
+    assert(!isTemplate({ ...view, ...extra }))
+  }
+  const sections = [{ id: 'summary', kind: 'summary', title: '说明', limit: 80, required: true },
+    { id: 'files', kind: 'files', title: '文件', limit: 120, required: false }]
+  assert(bindingsFor({ ...view, sections }, 'files').includes('blocks.files'))
   assert(!bindingsFor(view, 'heading').includes('blocks.summary.text'))
 })
 

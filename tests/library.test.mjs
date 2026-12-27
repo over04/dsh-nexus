@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { boardLimit, movePhase, splitPatterns } from '../src/client/board-settings.ts'
+import { movePhase } from '../src/client/board-settings.ts'
 import { SessionSettings } from '../src/client/store.ts'
 import { defaultBoard } from '../src/phases.ts'
 import { editProfile, mutation, readLibrary } from '../src/profiles.ts'
 import { initialChoice, matchesConfig, parseGlobalDefaults, serializeGlobalDefaults } from '../src/shared.ts'
-import { builtins, getTemplate } from '../src/templates.ts'
+import { getTemplate } from '../src/templates.ts'
 
 const presets = [{ id: 'standard' }]
 const library = readLibrary('', presets)
 const initial = { ...initialChoice('', presets), library, profileId: library.defaultId, presets, locked: false }
-const custom = { ...builtins[0], id: 'custom-review', name: 'Review' }
+const custom = { id: 'development', name: 'Review', description: '交代检查结论', mode: 'display', sections: [
+  { id: 'result', kind: 'summary', title: '结论', limit: 80, required: true },
+  { id: 'evidence', kind: 'items', title: '依据', limit: 120, required: false },
+], ui: [{ id: 'body', type: 'group', children: [
+  { id: 'heading', type: 'heading', bind: 'blocks.result.text' },
+  { id: 'list', type: 'list', bind: 'blocks.evidence' },
+] }] }
 const phases = ['整理资料', '起草方案', '交叉检查'].map(name => ({ name, description: name + '的介绍' }))
 
 function edit(before, change) {
@@ -26,7 +32,9 @@ function apply(before, change) {
   return { ...config, profileId, library, revision: before.revision + 1, presets, locked: false }
 }
 
-test('独立保存、更新与删除卡片，不改动会话或预设配置', () => {
+test('空卡片库中的普通 ID 可独立保存、更新和删除，不改动会话或预设', () => {
+  assert.deepEqual(library.templates, [])
+  assert.throws(() => getTemplate(custom.id, library.templates), /Unknown card/)
   const added = apply(initial, { saveTemplate: custom })
   const edited = { ...custom, description: '复核工作完成时使用。' }
   const saved = apply(added, { saveTemplate: edited })
@@ -35,7 +43,10 @@ test('独立保存、更新与删除卡片，不改动会话或预设配置', ()
   assert(matchesConfig(saved, initial))
   const restored = readLibrary(JSON.stringify(saved.library), presets)
   assert.deepEqual(getTemplate(edited.id, restored.templates), edited)
-  const switched = apply(saved, { saveTemplate: { ...getTemplate('decision'), id: edited.id, name: edited.name } })
+  const switched = apply(saved, { saveTemplate: { ...edited, mode: 'interactive', sections: [], ui: [
+    { id: 'pick', type: 'choices', bind: 'options', event: 'select', required: true },
+    { id: 'send', type: 'submit', event: 'confirm' },
+  ] } })
   assert.equal(switched.library.templates[0].mode, 'interactive')
   const removed = apply(switched, { deleteTemplate: edited.id })
   assert.deepEqual(removed.library.templates, [])
@@ -43,16 +54,16 @@ test('独立保存、更新与删除卡片，不改动会话或预设配置', ()
   assert.equal(edit(removed, { deleteTemplate: edited.id }), 'invalid')
 })
 
-test('内置卡片只读，拒绝旧选择器、空介绍、混合写入和重名', () => {
+test('卡片配置拒绝来源标记、旧选择器、无效定义、混合写入和重名', () => {
   for (const patch of [
-    { templateOverride: 'brief' }, { templateOverride: null }, { saveTemplate: builtins[0] },
+    { templateOverride: 'brief' }, { templateOverride: null }, { saveTemplate: { ...custom, source: 'user' } },
     { templateId: 'brief', libraryRevision: undefined }, { saveTemplate: custom, libraryRevision: undefined },
     { saveTemplate: custom, templateId: custom.id }, { templateOverride: 'brief', sessionId: 's', models: [] },
     { saveTemplate: { ...custom, description: '   ' } }, { saveTemplate: { ...custom, sections: [] } },
   ]) assert(!mutation.safeParse({ revision: 0, libraryRevision: 0, ...patch }).success)
   const saved = apply(initial, { saveTemplate: custom })
   assert.equal(edit(saved, { saveTemplate: { ...custom, id: 'other', name: 'review' } }), 'duplicate')
-  assert.throws(() => readLibrary(JSON.stringify({ ...library, templates: [builtins[0]] }), presets))
+  assert.throws(() => readLibrary(JSON.stringify({ ...library, templates: [custom, { ...custom, name: '冲突标识' }] }), presets))
   assert.throws(() => readLibrary(JSON.stringify({ ...library, profiles: [{ ...library.profiles[0], templateId: 'missing' }] }), presets))
 })
 
@@ -105,13 +116,12 @@ test('独立回读拒绝错序板块和子节点、介绍、预设和看板偏�
   }
 })
 
-test('看板阶段、阈值及开关随预设保存，不改变模型、配额或未选预设', () => {
+test('看板阶段随预设保存，读取旧配置时保留阶段、模型、配额和未选预设', () => {
   const route = { model: 'example', provider: 'provider' }
   const dispatch = apply(initial, { models: [route], dispatchLimit: 0 })
   const created = apply(dispatch, { profile: { kind: 'create', name: '检查' } })
   const phase = { name: '检查', description: '复核当前改动' }
-  const board = { ...defaultBoard, phases: [phase], repeatEnabled: false, repeatLimit: 5,
-    streakEnabled: true, testShareEnabled: true, testShareLimit: 0.55, stabilityPatterns: ['*--repeat*'], idleGapMs: 0 }
+  const board = { phases: [phase] }
   const configured = apply(created, { board })
   assert.equal(configured.library.profiles[0].board, undefined)
   assert.deepEqual(configured.library.profiles[1].board, board)
@@ -119,8 +129,14 @@ test('看板阶段、阈值及开关随预设保存，不改变模型、配额�
   assert.equal(configured.dispatchLimit, 0)
   assert(!matchesConfig(configured, created))
   const defaults = apply(configured, { profile: { kind: 'default' } })
-  const restored = readLibrary(JSON.stringify(defaults.library), presets)
+  const legacyBoard = { ...board, repeatEnabled: true, repeatLimit: 5, streakEnabled: true, streakLimit: 2,
+    testShareEnabled: true, testShareLimit: 0.55, stabilityPatterns: ['*--repeat*'], idleGapMs: 60_000 }
+  const profiles = defaults.library.profiles.map(row => row.id === defaults.library.defaultId ? { ...row, board: legacyBoard } : row)
+  const raw = JSON.stringify({ ...defaults.library, profiles })
+  const restored = readLibrary(raw, presets)
+  assert.deepEqual(restored.profiles, defaults.library.profiles)
   assert.deepEqual(initialChoice(JSON.stringify(restored), presets, [route]).board, board)
+  assert.deepEqual(parseGlobalDefaults(raw).board, board)
   assert.deepEqual(parseGlobalDefaults(serializeGlobalDefaults(defaults)).board, board)
   const detached = { ...configured, dispatchLimit: 4 }
   const local = apply(detached, { board: defaultBoard })
@@ -128,30 +144,21 @@ test('看板阶段、阈值及开关随预设保存，不改变模型、配额�
   assert.deepEqual(local.board, defaultBoard)
 })
 
-test('规则及阈值按实际单位处理，排序不修改原阶段列表', () => {
-  assert.deepEqual(splitPatterns(' read  \r\n\n  foo *\n '), ['read', 'foo *'])
+test('排序只移动指定阶段且不修改原阶段列表', () => {
   const moved = movePhase({ ...defaultBoard, phases }, 0, 2)
   assert.deepEqual(moved.phases.map(row => row.name), ['起草方案', '交叉检查', '整理资料'])
   assert.equal(phases[0].name, '整理资料')
   assert.equal(movePhase(moved, 1, -1), moved)
-  assert.equal(boardLimit(moved, 'testShareLimit', '45.5').testShareLimit, 0.455)
-  assert.equal(boardLimit(moved, 'idleGapMs', '1.003').idleGapMs, 1003)
-  assert.equal(boardLimit(moved, 'idleGapMs', '0').idleGapMs, 0)
-  assert.equal(boardLimit(moved, 'repeatLimit', '100').repeatLimit, 100)
-  for (const [key, value] of [['testShareLimit', '0'], ['testShareLimit', '100.1'], ['streakLimit', '2.2'],
-    ['repeatLimit', ''], ['repeatLimit', '1e1'], ['repeatLimit', '-1'], ['idleGapMs', '0.0001'], ['idleGapMs', '86401']]) {
-    assert.equal(boardLimit(moved, key, value), undefined)
-  }
 })
 
 test('预设变更要求版本并拒绝非授权字段、已删除的绑定、无效看板和混合卡片操作', () => {
   for (const change of [
     { board: defaultBoard, libraryRevision: undefined }, { templateBindings: {}, libraryRevision: undefined },
-    { deleteTemplate: custom.id, libraryRevision: undefined }, { deleteTemplate: 'decision' },
+    { deleteTemplate: custom.id, libraryRevision: undefined },
     { deleteTemplate: custom.id, saveTemplate: custom }, { deleteTemplate: custom.id, board: defaultBoard },
     { templateBindings: { final: 'brief' }, templateId: 'data' }, { templateBindings: { other: 'progress' } },
     { templateBindings: { progress: '' } }, { templateBindings: [] }, { board: { ...defaultBoard, phases: [{ ...phases[0], id: 'invented' }] } },
-    { board: { ...defaultBoard, repeatLimit: 0 } }, { board: { ...defaultBoard, testShareLimit: 40 } },
+    { board: { ...defaultBoard, repeatLimit: 2 } }, { board: { ...defaultBoard, idleGapMs: 0 } },
     { board: { ...defaultBoard, phases: [phases[0], { ...phases[0], description: '同名不同介绍' }] } },
     { mode: 'write', board: defaultBoard }, { isolation: 'shared', models: [] },
   ]) assert(!mutation.safeParse({ revision: 0, libraryRevision: 0, ...change }).success, JSON.stringify(change))

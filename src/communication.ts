@@ -15,9 +15,9 @@ export function bindWorkerPrompt(agent: Agent, subagents: Host['subagents'], cat
     name: 'nexus:collaboration', order: 122, required: true, interpolate: false,
     text: () => {
       const lines = [
-        'Use nexus_tasks to read and update your assigned branch only. Do not change another agent’s branch.',
-        'Coordinate with active peers. Report blockers and decisions only to the coordinator in your final reply; never ask or decide for the user.',
-        'Include conclusions, changes and evidence. Verify only affected paths and do not repeat successful checks.',
+        'Work only on your assigned branch; use the supplied task ID for updates. Coordinate with active peers.',
+        'Return results, changes, evidence, blockers and decisions to your coordinator in your final reply. Never ask or decide for the user.',
+        'Verify affected paths only.',
       ]
       if (catalog) lines.push(catalog())
       return lines.join('\n')

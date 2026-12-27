@@ -665,10 +665,10 @@ export async function apply(ctx: Host) {
         startingChildren.set(childId, initial)
 
         const instructions = [job.prompt]
-        if (job.verification) instructions.push('Minimum verification only: ' + job.verification)
+        if (job.verification) instructions.push('Verify only: ' + job.verification)
         if (job.persistentTests) instructions.push(job.persistentTests === 'update'
-          ? 'Add or update only the focused persistent tests required by the assignment.'
-          : 'Use temporary verification only. Do not create persistent test files.')
+          ? 'Add or update only required focused tests.'
+          : 'Verify temporarily; do not create persistent test files.')
         signal.throwIfAborted()
         const result = await startWorker(ctx.subagents, {
           provider: 'spawn', parent: agent, agentPreset: config.preset, signal, delivery: 'parent',

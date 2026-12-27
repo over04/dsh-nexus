@@ -1,7 +1,7 @@
-import { isBoardConfig } from './phases.ts'
+import { isBoardConfig, stripRetiredBoardSettings } from './phases.ts'
 import type { BoardConfig } from './phases.ts'
 import type { Template } from './reply.ts'
-import { builtins, isTemplate, record } from './templates.ts'
+import { isTemplate, record } from './templates.ts'
 
 export const path = '/api/nexus/dispatch'
 export const presetId = 'nexus'
@@ -65,9 +65,8 @@ export function profileById(library: ProfileLibrary, id = library.defaultId) {
 
 export function validTemplates(value: unknown): value is Template[] {
   if (!Array.isArray(value) || !value.every(isTemplate)) return false
-  const all = [...builtins, ...value]
-  return new Set(all.map(t => t.id)).size === all.length
-    && new Set(all.map(t => t.name.trim().toLowerCase())).size === all.length
+  return new Set(value.map(t => t.id)).size === value.length
+    && new Set(value.map(t => t.name.trim().toLowerCase())).size === value.length
 }
 
 export function upsertTemplate(template: Template, templates: Template[] = []) {
@@ -218,8 +217,9 @@ export function parseGlobalDefaults(raw: string | null | undefined): GlobalDefau
     const effort = typeof obj.reasoningEffort === 'string' ? obj.reasoningEffort : undefined
     const modelSettings = Array.isArray(obj.modelSettings) ? obj.modelSettings.filter(isModelSetting)
       .filter((row, i, all) => all.findIndex(other => sameRoute(row, other)) === i) : []
+    const board = stripRetiredBoardSettings(obj.board)
     return configOf({ preset, models, modelSettings, reasoningEffort: effort, followParent: obj.followParent === true,
-      ...(isBoardConfig(obj.board) ? { board: obj.board } : {}),
+      ...(isBoardConfig(board) ? { board } : {}),
       ...(isDispatchValue(obj.dispatchLimit) ? { dispatchLimit: obj.dispatchLimit } : {}) })
   } catch {
     return { preset: '', models: [] }

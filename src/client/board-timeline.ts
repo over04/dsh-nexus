@@ -1,4 +1,3 @@
-import { compressTimeline } from '../activity.ts'
 import type { ActivityEvent } from '../activity.ts'
 
 interface Peak {
@@ -6,24 +5,15 @@ interface Peak {
 }
 
 // The chart measures only explicit phase intervals, never inferred activity from overlapping tool calls.
-export function concurrency(events: ActivityEvent[], now: number, idleGapMs: number, columns = 36) {
+export function concurrency(events: ActivityEvent[], now: number, columns = 36) {
   const intervals = events.filter(event => event.phase)
-  const range = compressTimeline(intervals, now, idleGapMs)
-  const { start, end, span, offset, gaps } = range
+  const start = intervals.length ? Math.min(...intervals.map(event => event.start)) : now
+  const end = intervals.length ? Math.max(...intervals.map(event => Math.max(event.start, event.end ?? now))) : start
+  const span = end - start
   const size = span > 0 ? columns : 1
   const bars = Array<Peak | undefined>(size).fill(undefined)
-  const index = (time: number) => span > 0 ? offset(time) * size / span : 0
-  const breaks = gaps.map(gap => ({ ...gap, position: (index(gap.start) + index(gap.end)) * 50 / size }))
-  function timestamp(position: number) {
-    let time = start + span * position
-    for (const gap of gaps) {
-      if (time < gap.start) break
-      const length = gap.end - gap.start
-      if (time < gap.start + idleGapMs) return gap.start + length * (time - gap.start) / idleGapMs
-      time += length - idleGapMs
-    }
-    return time
-  }
+  const index = (time: number) => span > 0 ? (time - start) * size / span : 0
+  const timestamp = (position: number) => start + span * position
   const times = new Map<number, { start: ActivityEvent[]; end: ActivityEvent[] }>()
   function point(at: number) {
     const entry = times.get(at) ?? { start: new Array<ActivityEvent>(), end: new Array<ActivityEvent>() }
@@ -63,5 +53,5 @@ export function concurrency(events: ActivityEvent[], now: number, idleGapMs: num
     sample(at, order[i + 1] ?? at)
   }
   const ticks = (span >= 4000 ? [0, .25, .5, .75, 1] : [0, 1]).map(timestamp)
-  return { bars, breaks, ticks, start, end, peak, saved: end - start - span }
+  return { bars, ticks, start, end, peak }
 }

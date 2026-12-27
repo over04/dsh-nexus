@@ -100,8 +100,8 @@ export function createLiveFeed({ current, project, peers, serial, decisions: hos
       if (since === target.revision) return new Response(null, { status: 204, headers })
       // Resolve membership after the wait. Never forward private decisions or wake a cold Agent.
       const sessions = compare ? peers(id).map(peer => {
-        const { id, title, activity, tasks, config, cards } = project(peer)
-        return { id, title, activity, tasks, config, cards, pendingDecision: !!decisions.pending(id) }
+        const { id, title, cwd, activity, tasks, config, cards } = project(peer)
+        return { id, title, cwd, activity, tasks, config, cards, pendingDecision: !!decisions.pending(id) }
       }) : undefined
       if (sessions && channel.compare) channel.compare.members = new Set(sessions.map(row => row.id))
       const decision = decisions.pending(id)

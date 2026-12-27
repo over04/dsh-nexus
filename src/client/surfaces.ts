@@ -131,14 +131,14 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     }, [notice])
     if (!update) return seat === 'dock' ? null : error ? h('span', { role: 'alert', className: 'nexus-field-error' }, t('liveError'))
       : h('span', { className: 'nexus-model-loader', role: 'status', 'aria-label': t('loading') })
-    const { activity, decision, tasks, config, cards: publications, sessions } = update
+    const { activity, decision, tasks, config, cwd, cards: publications, sessions } = update
     function currentWorker(id: string) {
       const live = source.snapshot()
       const start = activity.workers.find(worker => worker.id === id)?.startedAt
       if (!live.error && id !== sessionId) return live.update?.activity.workers.find(worker => worker.id === id && worker.startedAt === start)
     }
     const props = {
-      activity, t, sessionId, title: update.title, tasks, config, cards: publications, sessions, expanded: modal,
+      activity, t, sessionId, title: update.title, tasks, config, cwd, cards: publications, sessions, expanded: modal,
       pendingDecision: !!decision,
       expand: seat === 'panel' ? () => setModal(true) : undefined,
       open() {
@@ -158,6 +158,13 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
           workspace.openSession({ parentSessionId: sessionId, childSessionId: id, mode: 'continuable' })
           setModal(false)
         } catch { setNotice('visitError') }
+      },
+      visitSession() {
+        try {
+          if (!workspace || source.snapshot().error) throw new Error()
+          workspace.openSession(sessionId)
+          setModal(false)
+        } catch { setNotice('boardMainError') }
       },
       visitMain(target: string) {
         try {
@@ -183,9 +190,9 @@ export function createSurfaces(React: typeof import('react'), ctx: Client, local
     function frame(body: ReactNode) {
       const content = h(React.Fragment, null, (error || notice) && h('div', { role: 'alert', className: 'nexus-field-error' },
         t(notice ?? 'liveError')), body)
-      if (!modal) return h('div', { className: 'nexus-board-pane' }, content)
+      if (!modal) return h('div', { className: 'nexus-board-pane nexus-board-frame' }, content)
       return h(Portal, null, h(Modal, { wide: true, className: 'nexus-board-dialog', title: `${t('boardTitle')} · ${t('boardPanorama')}`,
-        closeLabel: t('close'), onClose: () => setModal(false) }, content))
+        closeLabel: t('close'), onClose: () => setModal(false) }, h('div', { className: 'nexus-board-frame' }, content)))
     }
     if (seat === 'panel') return h(Board, { ...props, frame })
     return h(React.Fragment, null, seat === 'trigger' ? h(Trigger, props) : h(Anchor, props),

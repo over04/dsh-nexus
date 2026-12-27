@@ -16,10 +16,10 @@ const fields = {
   },
   prompt: {
     type: 'string',
-    description: 'Goal, constraints, known findings and acceptance criteria.',
+    description: 'Assignment, constraints and acceptance criteria.',
   },
   task_id: { type: 'string', description: 'Existing nexus_tasks branch to assign to this agent.' },
-  verification: { type: 'string', description: 'Minimum verification for the specific behavior or affected paths.' },
+  verification: { type: 'string', description: 'Minimum verification for affected behavior or paths.' },
   persistent_tests: { type: 'string', enum: ['update', 'none'],
     description: 'update: add or update focused tests; none: verify temporarily without creating test files.' },
   name: {
@@ -97,7 +97,7 @@ export function apply(ctx: PresetContext) {
       const id = session?.id ?? agent?.session.id
       if (!id) return ''
       const { limit } = ctx.nexusDispatch.budget(id)
-      return `Session subagent limit: ${limit ?? 'unlimited'}.`
+      return `New-worker limit: ${limit ?? 'unlimited'}.`
     },
   })
   ctx.systemPrompt.context({
@@ -107,7 +107,7 @@ export function apply(ctx: PresetContext) {
       if (!id) return ''
       const { limit, used } = ctx.nexusDispatch.budget(id)
       if (limit === undefined) return ''
-      return `Used: ${used}; remaining: ${Math.max(0, limit - used)}.`
+      return `New-worker slots left: ${Math.max(0, limit - used)}.`
     },
   })
   ctx.tools.guard((run) => {
@@ -120,7 +120,7 @@ export function apply(ctx: PresetContext) {
   })
   ctx.tools.register({
     name: 'subagent', host: 'independent',
-    description: 'Delegate a task to a new subagent. Completion arrives automatically. End your turn when only waiting remains.',
+    description: 'Start a new worker.',
     parameters: { type: 'object', properties: fields, required: ['description', 'prompt'], additionalProperties: false },
     isConcurrencySafe: () => true,
     output: {

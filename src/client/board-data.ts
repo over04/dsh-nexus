@@ -1,4 +1,4 @@
-import type { Activity, ActivityEvent, ActivityFile, Telemetry } from '../activity.ts'
+import type { Activity, ActivityEvent, ActivityFile, ActivityFileChange, Telemetry } from '../activity.ts'
 import type { BoardSession } from '../dashboard.ts'
 import type { TaskNode, TaskRun } from '../tasks.ts'
 
@@ -40,6 +40,7 @@ export function activePhases(events: ActivityEvent[]) {
 
 export interface TaskVersion {
   task: TaskNode; previous?: TaskNode; revision: number; at: number; actorId?: string
+  action?: string; reportedPhase?: string; related?: readonly TaskNode[]
 }
 export interface TaskRound {
   turn: number; versions: TaskVersion[]; events: ActivityEvent[]; runs: TaskRun[]
@@ -65,7 +66,8 @@ function versionsByTask({ tasks: book }: BoardSession) {
   for (const entry of book?.history ?? []) {
     for (const task of entry.changes) {
       const versions = index.get(task.id)
-      versions?.push({ task, previous: versions.at(-1)?.task, at: entry.at, actorId: entry.actorId, revision: entry.revision })
+      versions?.push({ task, previous: versions.at(-1)?.task, at: entry.at, actorId: entry.actorId, revision: entry.revision,
+        action: entry.action, related: entry.changes, reportedPhase: entry.changes[0] === task ? entry.reportedPhase : undefined })
     }
   }
   return index
@@ -151,6 +153,18 @@ function totals(rows: TaskRow[]) {
   return { done, total, progress }
 }
 
+function selectFiles(files: ActivityFile[], include: (file: Pick<ActivityFileChange, 'agentId' | 'taskId'>) => boolean) {
+  return files.flatMap(file => {
+    if (!file.changes) return include(file) ? [file] : []
+    const changes = file.changes.filter(include)
+    if (changes.length === file.changes.length) return [file]
+    const latest = changes.at(-1)
+    if (!latest) return []
+    return [{ ...file, changes, agentId: latest.agentId, taskId: latest.taskId,
+      created: changes.some(change => change.status === 'A') }]
+  })
+}
+
 export function projectSession(session: BoardSession, filter: BoardFilter, coordinator: string) {
   const { activity, tasks: book } = session
   const nodes = book?.tasks ?? []
@@ -206,7 +220,7 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
     const done = Number(task.status === 'completed')
     const total = Number(task.status !== 'cancelled' && task.status !== 'merged' && !branches.has(task.id))
     const stats = children.length ? totals(children) : { done: done * total, total, progress: done ? 100 : task.progress ?? 0 }
-    const files = activity.files.filter(f => f.taskId === task.id && owners.has(f.agentId))
+    const files = ownMatch ? selectFiles(activity.files, f => f.taskId === task.id && owners.has(f.agentId)) : []
     return [{ task, ...stats, owners: [...owners], children, rounds: groupRounds(versions, ownEvents, owners, phase),
       runningPhases: activePhases(ownEvents),
       events: [...ownEvents, ...children.flatMap(c => c.events)], files: [...files, ...children.flatMap(c => c.files)] }]
@@ -215,7 +229,7 @@ export function projectSession(session: BoardSession, filter: BoardFilter, coord
   const events = filtered ? activity.events.filter(e => matches.has(e)) : activity.events
   const workers = activity.workers.filter(w => !filtered || members.has(w.id)
     || (!status && !phase && (!agent || agent === w.id) && (bySession || byAgent(w.id))))
-  const files = activity.files.filter(f => !filtered || (members.has(f.agentId) && (!f.taskId || visible.has(f.taskId))))
+  const files = filtered ? selectFiles(activity.files, f => members.has(f.agentId) && (!f.taskId || visible.has(f.taskId))) : activity.files
   // Auto-scroll has one target; the status column lists every active report for its task.
   let followEvent: ActivityEvent | undefined
   for (const event of events) if (event.end === undefined && (!followEvent?.phase || event.phase)) followEvent = event
@@ -228,10 +242,10 @@ export type SessionView = ReturnType<typeof projectSession>
 
 // Use the current feed (never its comparison copy) for the session with actionable controls.
 export function boardSources(source: Omit<BoardSession, 'id' | 'title'> & { sessionId?: string; sessions?: BoardSession[] }, label: string) {
-  const { activity, tasks, config, cards, pendingDecision, sessions = [] } = source
+  const { activity, tasks, config, cards, cwd, pendingDecision, sessions = [] } = source
   const id = source.sessionId ?? tasks?.sessionId ?? activity.coordinatorId ?? ''
   const title = sessions.find(session => session.id === id)?.title || label
-  const current: BoardSession = { id, title, activity, tasks, config, cards, pendingDecision }
+  const current: BoardSession = { id, title, activity, tasks, config, cards, cwd, pendingDecision }
   return [current, ...sessions.filter(session => session.id !== id)]
 }
 

@@ -325,14 +325,21 @@ async function verify(ctx, agent, adapter) {
   await agent.whenIdle()
 
   // Coordinator system instructions stay in place; worker outcomes are never prompt providers.
-  const assembled = await ctx.systemPrompt.assemble({ scope: agent })
+  const assembled = await ctx.systemPrompt.assemble({ scope: agent, agent, session: agent.session })
   assert.equal(assembled.sections.length, 1)
   assert.equal(assembled.sections[0].name, 'deployment:persona-prefix')
   const prompt = assembled.sections[0].text
   assert.match(prompt, /nexus_tasks.*task_id/i)
-  assert.match(prompt, /nexus_card ask.*nexus_card deliver/)
-  assert.match(prompt, /end your turn.*completion notices.*do not poll/i)
-  assert(assembled.contexts.some(c => c.name === 'nexus:catalog' && c.text.includes('nexus_card')))
+  assert.match(prompt, /reuse|reusing/i)
+  assert.match(prompt, /idle agents.*assign.*send_message.*task ID.*do not spawn without slots/i)
+  assert.match(prompt, /matching configured card.*interactive for decisions.*display for delivery.*otherwise use text/i)
+  assert.match(prompt, /completion notice.*assignment once.*end your turn.*do not poll/i)
+  assert.doesNotMatch(prompt, /without repeating (it )?in prose/i)
+  if (process.argv.includes('--prompt-evidence')) {
+    console.log(prompt.split('\n').filter(line => /matching configured card|do not spawn without slots/i.test(line)).join('\n'))
+  }
+  const cardCatalog = assembled.contexts.find(c => c.name === 'nexus:catalog')?.text
+  assert.deepEqual(JSON.parse(cardCatalog.split('\n').at(-1)), { phases: [], cards: [] })
   const notices = await settlements(agent.session)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].source.senderSessionId, child.id)

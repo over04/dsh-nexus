@@ -2,11 +2,12 @@ import { z } from 'zod'
 import { isActivity } from './activity.ts'
 import type { Activity } from './activity.ts'
 import type { Host } from './host.ts'
-import { board, dispatchValue, effort, id, route, routes, setting, storedSettings } from './profiles.ts'
+import { board, dispatchValue, effort, id, route, routes, setting, storedBoard, storedSettings } from './profiles.ts'
+import { stripRetiredBoardSettings } from './phases.ts'
 import { primitives } from './reply.ts'
 import type { CardNode, Section, Template } from './reply.ts'
 import { taskBookSchema } from './task-tool.ts'
-import { builtins, isTemplate, record } from './templates.ts'
+import { isTemplate, record } from './templates.ts'
 import { isPublishedCards } from './card-data.ts'
 import type { PublishedCard } from './dashboard.ts'
 
@@ -38,6 +39,19 @@ export const choice = z.strictObject({
   reasoningEffort: id.max(64).optional(),
   workers: z.array(workerRecord).optional(),
 })
+const storedChoice = choice.extend({ board: storedBoard.optional() })
+
+function stripRetiredActivity(value: unknown) {
+  if (!record(value) || !Array.isArray(value.events)) return value
+  const { warning, usage, hints, checks, ...rest } = value
+  const events = value.events.map(event => {
+    if (!record(event)) return event
+    const { attempt, repeatCount, ...observed } = event
+    return observed
+  })
+  return { ...rest, events }
+}
+const activity = z.preprocess(stripRetiredActivity, z.custom<Activity>(isActivity))
 
 const settings = z.string().refine(raw => {
   if (!raw.startsWith('{')) return raw.length <= 1024 && !/[\s{}[\]"]/.test(raw)
@@ -46,8 +60,8 @@ const settings = z.string().refine(raw => {
 const spec = {
   name: 'dsh_nexus', version: 3, global: { schema: settings, initial: '' },
   tables: {
-    sessions: { valueSchema: choice }, boards: { valueSchema: taskBookSchema },
-    activities: { valueSchema: z.custom<Activity>(isActivity) }, decisions: { valueSchema: z.string() },
+    sessions: { valueSchema: storedChoice }, boards: { valueSchema: taskBookSchema },
+    activities: { valueSchema: activity }, decisions: { valueSchema: z.string() },
     cards: { valueSchema: z.custom<PublishedCard[]>(isPublishedCards) },
   },
 }
@@ -71,39 +85,13 @@ function sectionNode(section: Section, index: number): CardNode {
   }
 }
 
-function reserve(used: Set<string>, candidate: (n: number) => string) {
-  let n = 1, value = candidate(n)
-  while (used.has(value.toLowerCase())) value = candidate(++n)
-  used.add(value.toLowerCase())
-  return value
-}
-
-// Existing section-only cards can share IDs with newer built-in views.
-function resolveConflicts(templates: Template[]) {
-  const ids = new Set(templates.map(t => t.id))
-  const names = new Set(templates.map(t => t.name.toLowerCase()))
-  if (ids.size !== templates.length || names.size !== templates.length) throw new Error('Duplicate Nexus templates')
-  for (const t of builtins) { ids.add(t.id); names.add(t.name.toLowerCase()) }
-  const added = builtins.filter(t => !t.sections.length)
-  for (const t of templates) {
-    if (!t.sections.length) continue
-    const { id, name } = t
-    if (added.some(item => item.id === id)) {
-      t.id = reserve(ids, n => 'custom-' + id + (n === 1 ? '' : '-' + n))
-    }
-    if (added.some(item => item.name.toLowerCase() === name.toLowerCase())) {
-      t.name = reserve(names, n => name + (n === 1 ? '（自定义）' : `（自定义 ${n}）`))
-    }
-  }
-}
-
 // Remove retired settings before strict validation. No bindings or matching rules are copied into descriptions.
 function clearSettings(value: unknown) {
   if (!record(value)) return value
   const { templateBindings, templateId, templateOverride, ...row } = value
   if (record(row.board) && Array.isArray(row.board.phases)) {
-    row.board = { ...row.board, phases: row.board.phases.map(p => record(p)
-      ? { name: p.name, description: p.description ?? p.name } : p) }
+    row.board = stripRetiredBoardSettings({ ...row.board, phases: row.board.phases.map(p => record(p)
+      ? { name: p.name, description: p.description ?? p.name } : p) })
   }
   return row
 }
@@ -122,7 +110,6 @@ function convertSettings(raw: string) {
       const row = template.parse(item)
       return { ...row, description: row.name, mode: 'display', ui: row.sections.map(sectionNode) }
     })
-    resolveConflicts(templates)
     value.templates = templates
   }
   storedSettings.parse(value)
@@ -153,7 +140,7 @@ function clearInferredActivity(value: unknown) {
 }
 
 async function cleanStorage(storage: Storage) {
-  const sessions = z.preprocess(clearSettings, z.object({ ...choice.shape, workers: z.array(z.object(workerRecord.shape)).optional() }))
+  const sessions = z.preprocess(clearSettings, z.object({ ...storedChoice.shape, workers: z.array(z.object(workerRecord.shape)).optional() }))
   const source = await storage.open({ ...spec, version: 2, compatibleVersions: [1], global: { schema: z.string(), initial: '' },
     tables: { ...spec.tables, sessions: { valueSchema: sessions },
       boards: { valueSchema: z.preprocess(clearReportedState, taskBookSchema) },

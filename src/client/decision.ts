@@ -2,7 +2,6 @@ import type { DocumentPortal } from './index.ts'
 import type { Decision, DecisionAnswer, DecisionSelection } from '../decision-types.ts'
 import type { CardNode, Template } from '../reply.ts'
 import { isTemplate } from '../templates.ts'
-import { displayTemplate } from './cards.ts'
 import { createCardView } from './card-view.ts'
 import { choice } from './card-controls.ts'
 import type { Draft, Form } from './card-controls.ts'
@@ -36,7 +35,7 @@ export function collectAnswer(decision: Decision, template: Template, drafts: Dr
   return { id: decision.id, ...result[0], ...(result.length > 1 ? { related: result.slice(1) } : {}) }
 }
 
-// Essential request text stays visible even if a custom layout only specifies its controls.
+// Essential request text stays visible even if the layout only specifies its controls.
 function includes(rows: CardNode[], key: string): boolean {
   return rows.some(n => !n.when && n.type !== 'fold' && (n.bind === key || (n.children && includes(n.children, key))))
 }
@@ -104,7 +103,7 @@ export function createDecision(React: typeof import('react')) {
   return function DecisionView(props: Props) {
     const { template } = props.decision
     if (template.mode !== 'interactive' || !isTemplate(template)) return null
-    return h(Prompt, { ...props, template: displayTemplate(template, props.t), key: props.decision.id })
+    return h(Prompt, { ...props, template, key: props.decision.id })
   }
 }
 

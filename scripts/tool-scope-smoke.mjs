@@ -65,7 +65,7 @@ export async function verifyToolScope({ ctx, adapter, load, createSession, creat
     if (!legacy) for (const name of [cua, direct, late]) assert.equal(ctx.tools.get(name, agent), undefined)
     assert.deepEqual(await send(agent), expected)
     const request = requests.at(-1)
-    assert(request.messages.some(m => m.role === 'system' && m.content.some(b => b.text?.includes('You are Nexus'))))
+    assert(request.messages.some(m => m.role === 'system' && m.content.some(b => /nexus_tasks.*task_id/.test(b.text ?? ''))))
     assert(!JSON.stringify(request.messages).includes(marker), 'Native planning text leaked to coordinator')
     for (const tool of request.tools) {
       const native = ctx.tools.get(tool.name, agent)

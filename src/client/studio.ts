@@ -2,7 +2,7 @@ import type { ChangeEvent, DragEvent, KeyboardEvent, MouseEvent, ReactNode, RefO
 import type { PhaseDefinition } from '../phases.ts'
 import { cardTypes } from '../reply.ts'
 import type { CardNode, CardType, Template } from '../reply.ts'
-import { builtins, isContainer, isControl, maxNodes } from '../templates.ts'
+import { isContainer, isControl, maxNodes } from '../templates.ts'
 import { createWorkCard } from './cards.ts'
 import { canInsert, components, duplicateNode, newNode, previewData, templateIssue } from './editor-data.ts'
 import { createModal } from './modal.ts'
@@ -13,7 +13,7 @@ import { dropSlot, insertSlot, outline, parseSource, placeNode, recordEdit, repl
 import type { Entry, Slot } from './studio-model.ts'
 
 interface Props {
-  initial: Template; custom: Template[]; phases?: PhaseDefinition[]; t: Translate; busy: boolean
+  initial: Template; templates: Template[]; phases?: PhaseDefinition[]; t: Translate; busy: boolean
   save(template: Template): Promise<string | undefined>; close(): void; fallbackFocus: RefObject<HTMLElement | null>
 }
 type Source = { type: CardType } | { id: string }
@@ -50,7 +50,7 @@ export function createStudio(React: typeof import('react')) {
   const Card = createWorkCard(React)
   const Modal = createModal(React)
   const Inspector = createInspector(React)
-  return function Studio({ t, initial, custom, phases, busy, save, close, fallbackFocus }: Props) {
+  return function Studio({ t, initial, templates, phases, busy, save, close, fallbackFocus }: Props) {
     const [history, setHistory] = React.useState(() => {
       const history = startHistory(initial)
       const focus = outline(initial.ui).find(e => e.node.type === (initial.mode === 'interactive' ? 'choices' : 'phases'))
@@ -81,12 +81,12 @@ export function createStudio(React: typeof import('react')) {
     const interactive = template.mode === 'interactive'
     const designing = !preview && !schema
     const data = React.useMemo(() => previewData(t, template, phases), [t, template, phases])
-    const stored = custom.find(item => item.id === initial.id)
+    const stored = templates.find(item => item.id === initial.id)
     const original = React.useRef(stored)
     const stale = original.current !== stored && JSON.stringify(stored) !== JSON.stringify(original.current)
     const prepared = { ...template, name: template.name.trim(), description: template.description.trim() }
     const problem = templateIssue(prepared)
-    const duplicate = [...builtins, ...custom].some(row => row.id !== initial.id && row.name.toLowerCase() === prepared.name.toLowerCase())
+    const duplicate = templates.some(row => row.id !== initial.id && row.name.toLowerCase() === prepared.name.toLowerCase())
     const issue = parseError ?? (stale ? t('stale') : duplicate ? t('tplDuplicate') : problem ? t(problem) : undefined)
     const dirty = !!parseError || (template !== initial && JSON.stringify(template) !== JSON.stringify(initial))
     const [checkDescription, setCheckDescription] = React.useState(!!initial.description)

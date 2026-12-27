@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cardTypes } from '../src/reply.ts'
-import { bindingsFor, builtins, getTemplate, isTemplate, maxDepth, maxNodes, validateFields } from '../src/templates.ts'
-import { displayTemplate, en as cardEn, zh as cardZh } from '../src/client/cards.ts'
+import { bindingsFor, isTemplate, maxDepth, maxNodes, validateFields } from '../src/templates.ts'
+import { en as cardEn, zh as cardZh } from '../src/client/cards.ts'
 import { en, zh } from '../src/client/editor.ts'
 import { bindingName, canInsert, components, duplicateNode, newNode, newSection,
   newTemplate, previewCard, previewData, setRole, templateIssue } from '../src/client/editor-data.ts'
@@ -14,6 +14,11 @@ const stack = (id, ...children) => ({ id, type: 'stack', children })
 const ids = nodes => nodes.map(n => n.id)
 
 const draft = (mode = 'display') => ({ ...newTemplate(t, undefined, mode), description: '工作内容及适用场景' })
+function phaseDraft() {
+  const card = draft()
+  card.sections.push({ ...newSection(t, 'telemetry'), id: 'checks' })
+  return card
+}
 
 test('新建卡片只选展示或交互，名称和介绍为必填字段，介绍支持多行', () => {
   assert.equal(zh.tplNew, '新建卡片')
@@ -37,33 +42,28 @@ test('新建卡片只选展示或交互，名称和介绍为必填字段，介�
   }
 })
 
-test('内置卡片名称与介绍本地化，副本保持用户填写的介绍', () => {
-  const english = key => en[key] ?? cardEn[key] ?? key
-  for (const card of builtins) {
-    const localized = displayTemplate(card, english)
-    assert.equal(displayTemplate(card, t).description, card.description)
-    assert(localized.description && localized.description !== card.description)
-    const copy = newTemplate(english, localized)
-    assert.equal(copy.description, localized.description)
-    copy.description = card.description
-    assert.equal(displayTemplate(copy, english).description, card.description)
-  }
-})
-
 test('阶段预览使用用户配置的名称，不预置隐藏阶段或改写卡片', () => {
-  const card = getTemplate('development')
+  const card = phaseDraft()
   assert.deepEqual(previewData(t, card).phases.counts, {})
   const phases = [{ name: '撰写初稿', description: '完成初稿' }, { name: '校对·终稿', description: '核对最终内容' }]
   const data = previewData(t, card, phases)
   assert.deepEqual(data.phases.counts, { 撰写初稿: 1, '校对·终稿': 1 })
-  assert.deepEqual(data.blocks.telemetry.data, data.phases)
+  assert.deepEqual(data.blocks.checks.data, data.phases)
   assert(!JSON.stringify(card).includes('撰写初稿'))
 })
 
 test('展示及交互卡片复制时重建嵌套标识、内容字段和条件绑定，示例数据不随卡片保存', () => {
-  for (const template of builtins) {
-    const copy = newTemplate(t, template)
+  const english = key => en[key] ?? cardEn[key] ?? key
+  const display = { ...phaseDraft(), id: 'progress', name: '核查进度' }
+  const [heading] = display.ui
+  heading.when = { bind: 'blocks.checks.data.passed', op: 'eq', value: 4 }
+  display.ui = [stack('frame', heading)]
+  const form = { ...draft('interactive'), id: 'decision', name: '确认范围' }
+  for (const template of [display, form]) {
+    const copy = newTemplate(english, template)
     assert(isTemplate(copy), template.name)
+    assert.equal(copy.name, en.tplCopyName.replace('{name}', template.name))
+    assert.equal(copy.description, template.description)
     assert.notEqual(copy.id, template.id)
     assert.notEqual(copy.ui, template.ui)
     const old = outline(template.ui).map(e => e.node.id)
@@ -73,22 +73,21 @@ test('展示及交互卡片复制时重建嵌套标识、内容字段和条件�
     const { blocks } = previewCard(t, copy)
     assert.deepEqual(Object.keys(blocks), ids(copy.sections))
     assert.deepEqual(copy, before)
+    if (template.mode === 'display') {
+      const [copied] = copy.ui[0].children
+      assert.equal(copied.bind, 'blocks.' + copy.sections[0].id + '.text')
+      assert.equal(copied.when.bind, 'blocks.' + copy.sections[1].id + '.data.passed')
+    }
   }
-  const original = draft()
-  original.sections.push(newSection(t, 'telemetry'))
-  original.ui[0].when = { bind: 'blocks.' + original.sections[1].id + '.data.passed', op: 'eq', value: 4 }
-  const copy = newTemplate(t, original)
-  assert.equal(copy.ui[0].bind, 'blocks.' + copy.sections[0].id + '.text')
-  assert.equal(copy.ui[0].when.bind, 'blocks.' + copy.sections[1].id + '.data.passed')
-  assert(isTemplate(copy))
 })
 
-test('组件库遵守绑定来源和交互约束，内置文案不重复覆盖', () => {
+test('组件库遵守绑定来源和交互约束，中英文界面文案键不重复', () => {
   assert.deepEqual(Object.keys(zh), Object.keys(en))
   assert.deepEqual(Object.keys(zh).filter(key => key in cardZh), [])
   assert.deepEqual(Object.keys(en).filter(key => key in cardEn), [])
   const covered = new Set()
-  for (const template of [draft('interactive'), draft(), newTemplate(t, getTemplate('progress'))]) {
+  const interactive = draft('interactive')
+  for (const template of [interactive, draft(), phaseDraft()]) {
     for (const type of cardTypes) {
       assert(zh[components[type]] && en[components[type]])
       if (!canInsert(template, type)) continue
@@ -99,7 +98,6 @@ test('组件库遵守绑定来源和交互约束，内置文案不重复覆盖',
     }
     for (const path of bindingsFor(template)) assert(bindingName(t, template, path))
   }
-  const interactive = getTemplate('decision')
   assert(!canInsert(interactive, 'submit'))
   assert(!canInsert(interactive, 'phases'))
   const ui = interactive.ui.filter(n => n.type !== 'submit')
