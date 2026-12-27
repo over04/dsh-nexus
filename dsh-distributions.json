@@ -61,7 +61,14 @@
       "version": "0.0.1-dev.9",
       "source": "d9419fd929e6a69f786e36a89e5fc3c24c468396",
       "commit": "97b55707b39627f42f3ec3087ffea6b536f64afb",
+      "channel": "dev",
       "publishedAt": 1798375243
+    },
+    {
+      "version": "0.0.1-dev.10",
+      "source": "f8f95f887a193322349b7ac50930b53c58818771",
+      "commit": "a632689e624cd23259976a5ac510e9ad49f7d330",
+      "publishedAt": 1798377434
     }
   ]
 }
